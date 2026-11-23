@@ -4,11 +4,11 @@ use axum::{Json, extract::State};
 use serde_json::{Value, json};
 
 use crate::error::AppError;
+use crate::response::ApiResponse;
 use crate::state::AppState;
 
-/// 健康检查：GET /api/health
-/// 同时做一次缓存读写探测，验证缓存依赖连通。
-pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+/// 健康检查：缓存读写探测，验证缓存依赖连通
+pub async fn health(State(state): State<AppState>) -> Result<Json<ApiResponse<Value>>, AppError> {
     const PROBE_KEY: &str = "health:probe";
     state
         .cache
@@ -22,10 +22,10 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, AppErr
         .await
         .map_err(AppError::Cache)?;
 
-    Ok(Json(json!({
+    Ok(Json(ApiResponse::ok(json!({
         "status": "ok",
         "service": state.config.service.name,
         "version": state.config.service.version,
         "cache": probe.is_some(),
-    })))
+    }))))
 }

@@ -6,32 +6,51 @@ use axum::{
 use serde_json::json;
 
 use crate::cache::CacheError;
+use crate::response::ApiResponse;
 
 /// 统一应用错误类型。
-/// 当前骨架覆盖缓存等基础设施错误；业务错误类型随模块演进在此扩展。
+/// 约定：401 使用 HTTP 401（触发前端刷新令牌），其余业务错误以 HTTP 200 + 非 200 code 返回，
+/// 便于前端直接展示后端 message。
 #[derive(Debug)]
 pub enum AppError {
-    Internal(anyhow::Error),
+    BadRequest(String),
+    Unauthorized(String),
+    Forbidden(String),
+    NotFound(String),
     Cache(CacheError),
+    Internal(anyhow::Error),
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::Internal(e) => {
-                tracing::error!(error = %e, "内部错误");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-            }
+        let (status, code, message) = match self {
+            AppError::BadRequest(m) => (StatusCode::OK, 400u16, m),
+            AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, 401, m),
+            AppError::Forbidden(m) => (StatusCode::OK, 403, m),
+            AppError::NotFound(m) => (StatusCode::OK, 404, m),
             AppError::Cache(e) => {
                 tracing::error!(error = %e, "缓存错误");
-                (StatusCode::INTERNAL_SERVER_ERROR, "cache error")
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    500,
+                    "基础设施异常".to_string(),
+                )
+            }
+            AppError::Internal(e) => {
+                tracing::error!(error = %e, "内部错误");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    500,
+                    "服务内部错误".to_string(),
+                )
             }
         };
-        (
-            status,
-            Json(json!({ "code": status.as_u16(), "message": message })),
-        )
-            .into_response()
+        let body = ApiResponse {
+            code,
+            message,
+            data: json!(null),
+        };
+        (status, Json(body)).into_response()
     }
 }
 

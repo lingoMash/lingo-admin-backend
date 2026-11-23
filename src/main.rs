@@ -1,7 +1,12 @@
 mod api;
+mod auth;
+mod bootstrap;
 mod cache;
 mod config;
+mod domain;
 mod error;
+mod infra;
+mod response;
 mod router;
 mod state;
 
@@ -10,18 +15,26 @@ use std::sync::Arc;
 
 use cache::Cache;
 use config::AppConfig;
+use domain::Store;
 use state::AppState;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
     let config = AppConfig::load(std::env::var_os("APP_CONFIG").as_deref().map(Path::new))?;
     init_tracing(&config.log.level);
 
     let cache = build_cache(&config).await?;
 
+    // 数据访问层：连接池、迁移、启动引导
+    let pool = infra::db::connect(&config.database).await?;
+    sqlx::migrate!("./sql").run(&pool).await?;
+    let store: Arc<dyn Store> = Arc::new(infra::db::PgStore::new(pool));
+    bootstrap::run(store.as_ref()).await?;
+
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(config, cache));
+    let app = router::build(AppState::new(config, cache, store));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);

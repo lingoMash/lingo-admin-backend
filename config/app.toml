@@ -12,3 +12,13 @@ version = "0.1.0"
 [cache]
 backend = "memory"
 redis_url = "redis://127.0.0.1:6379"
+
+# 连接串与密钥经环境变量注入（DATABASE_URL / JWT_SECRET），此处留空
+[database]
+url = ""
+max_connections = 10
+
+[auth]
+jwt_secret = ""
+access_ttl_minutes = 30
+refresh_ttl_days = 7
