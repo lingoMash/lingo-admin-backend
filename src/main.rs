@@ -1,11 +1,14 @@
 mod api;
+mod cache;
 mod config;
 mod error;
 mod router;
 mod state;
 
 use std::path::Path;
+use std::sync::Arc;
 
+use cache::Cache;
 use config::AppConfig;
 use state::AppState;
 use tracing_subscriber::EnvFilter;
@@ -15,8 +18,10 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::load(std::env::var_os("APP_CONFIG").as_deref().map(Path::new))?;
     init_tracing(&config.log.level);
 
+    let cache = build_cache(&config).await?;
+
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(config));
+    let app = router::build(AppState::new(config, cache));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);
@@ -24,6 +29,28 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// 装配根：按配置构造缓存实现（规范 04：形态差异只出现在装配根）。
+async fn build_cache(config: &AppConfig) -> anyhow::Result<Arc<Cache>> {
+    match config.cache.backend.as_str() {
+        "memory" => {
+            let cache: Arc<Cache> = Arc::new(Cache::Memory(cache::MemoryCache::new()));
+            Ok(cache)
+        }
+        #[cfg(feature = "redis-cache")]
+        "redis" => {
+            let cache: Arc<Cache> = Arc::new(Cache::Redis(
+                cache::RedisCache::connect(&config.cache.redis_url).await?,
+            ));
+            Ok(cache)
+        }
+        #[cfg(not(feature = "redis-cache"))]
+        "redis" => anyhow::bail!(
+            "配置 cache.backend=redis，但当前编译未启用 redis-cache feature（cargo build --features redis-cache）"
+        ),
+        other => anyhow::bail!("未知缓存后端: {other}，可选值 memory | redis"),
+    }
 }
 
 fn init_tracing(level: &str) {

@@ -8,3 +8,7 @@ level = "info"
 [service]
 name = "lingo-admin"
 version = "0.1.0"
+
+[cache]
+backend = "memory"
+redis_url = "redis://127.0.0.1:6379"

@@ -1,13 +1,31 @@
+use std::time::Duration;
+
 use axum::{Json, extract::State};
 use serde_json::{Value, json};
 
+use crate::error::AppError;
 use crate::state::AppState;
 
 /// 健康检查：GET /api/health
-pub async fn health(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
+/// 同时做一次缓存读写探测，验证缓存依赖连通。
+pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    const PROBE_KEY: &str = "health:probe";
+    state
+        .cache
+        .set(PROBE_KEY, &"ok", Duration::from_secs(5))
+        .await
+        .map_err(AppError::Cache)?;
+    let probe: Option<String> = state.cache.get(PROBE_KEY).await.map_err(AppError::Cache)?;
+    state
+        .cache
+        .delete(PROBE_KEY)
+        .await
+        .map_err(AppError::Cache)?;
+
+    Ok(Json(json!({
         "status": "ok",
         "service": state.config.service.name,
         "version": state.config.service.version,
-    }))
+        "cache": probe.is_some(),
+    })))
 }

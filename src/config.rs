@@ -8,6 +8,7 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub log: LogConfig,
     pub service: ServiceConfig,
+    pub cache: CacheConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +26,15 @@ pub struct LogConfig {
 pub struct ServiceConfig {
     pub name: String,
     pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CacheConfig {
+    /// 缓存后端：memory | redis
+    pub backend: String,
+    /// redis 连接串（backend=redis 时使用；仅 redis-cache feature 编译时读取）
+    #[cfg_attr(not(feature = "redis-cache"), allow(dead_code))]
+    pub redis_url: String,
 }
 
 impl AppConfig {

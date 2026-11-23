@@ -5,13 +5,14 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::cache::CacheError;
+
 /// 统一应用错误类型。
-/// 当前骨架仅覆盖内部错误；业务错误类型随模块演进在此扩展。
-// 骨架预留：首个业务模块接入后即投入使用。
-#[allow(dead_code)]
+/// 当前骨架覆盖缓存等基础设施错误；业务错误类型随模块演进在此扩展。
 #[derive(Debug)]
 pub enum AppError {
     Internal(anyhow::Error),
+    Cache(CacheError),
 }
 
 impl IntoResponse for AppError {
@@ -20,6 +21,10 @@ impl IntoResponse for AppError {
             AppError::Internal(e) => {
                 tracing::error!(error = %e, "内部错误");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            }
+            AppError::Cache(e) => {
+                tracing::error!(error = %e, "缓存错误");
+                (StatusCode::INTERNAL_SERVER_ERROR, "cache error")
             }
         };
         (
