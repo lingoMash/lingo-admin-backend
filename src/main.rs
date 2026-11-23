@@ -51,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
         logs: store,
     });
     bootstrap::run(repos.users.as_ref(), repos.depts.as_ref()).await?;
+    bootstrap::reconcile_tools(&system, &service::tool_catalog::catalog()).await?;
     let audit = Arc::new(AuditService::new(system));
 
     let listen_addr = config.listen_addr();

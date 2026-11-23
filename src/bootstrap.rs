@@ -1,5 +1,34 @@
 use crate::auth::hash_password;
-use crate::domain::{DeptRepository, UserCreateInput, UserRepository};
+use crate::domain::{DeptRepository, ToolSpec, UserCreateInput, UserRepository};
+use crate::infra::db::SystemChannel;
+
+/// 启动对账：代码注册表与库内工具对齐。
+///
+/// 只描述能力，不产生任何授权；补登工具默认 registered 且无角色可调用。
+pub async fn reconcile_tools(system: &SystemChannel, code: &[ToolSpec]) -> anyhow::Result<()> {
+    let report = system.reconcile_tools(code).await?;
+    if !report.inserted.is_empty() {
+        tracing::info!(
+            count = report.inserted.len(),
+            tools = ?report.inserted,
+            "补登工具（无任何授权）"
+        );
+    }
+    if !report.disabled.is_empty() {
+        tracing::warn!(
+            count = report.disabled.len(),
+            tools = ?report.disabled,
+            "停用已下线工具"
+        );
+    }
+    tracing::info!(
+        refreshed = report.refreshed.len(),
+        inserted = report.inserted.len(),
+        disabled = report.disabled.len(),
+        "工具注册表对账完成"
+    );
+    Ok(())
+}
 
 /// 启动引导：首次运行时创建超级管理员，避免把密码哈希写进 SQL。
 pub async fn run(users: &dyn UserRepository, depts: &dyn DeptRepository) -> anyhow::Result<()> {

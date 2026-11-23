@@ -52,11 +52,13 @@ const SQL_LIST_REGISTERED: &str = concat!(
 const SQL_FIND_TOOL: &str = concat!("SELECT ", tool_columns!(), " FROM sys_tool WHERE id = $1");
 const SQL_LIST_FOR_USER: &str = concat!(
     "SELECT DISTINCT ",
-    tool_columns!(),
-    " FROM sys_tool t
+    "t.id, t.name, t.description, t.input_schema, t.output_schema, t.exposure, t.route, ",
+    "t.source, t.version, t.status, t.super_only
+             FROM sys_tool t
              JOIN sys_role_tool rt ON rt.tool_id = t.id
+             JOIN sys_role r ON r.id = rt.role_id AND r.status = 1
              JOIN sys_user_role ur ON ur.role_id = rt.role_id
-             WHERE ur.user_id = $1 AND t.status = 'registered'
+             WHERE ur.user_id = $1 AND t.status = 'registered' AND t.super_only = FALSE
              ORDER BY t.name"
 );
 

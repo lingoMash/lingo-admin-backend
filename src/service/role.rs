@@ -906,3 +906,102 @@ mod tests {
         assert_eq!(result, [1, 2, 3, 4].into_iter().collect());
     }
 }
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::domain::ScopeCondition;
+    use crate::infra::db::{PgStore, test_db};
+
+    #[tokio::test]
+    async fn super_only_tool_is_rejected_from_role_grants() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = RoleService::new(&store, &store, &store, &store);
+
+        let dept_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_dept (id, pid, name, sort, status, ancestors)
+             VALUES ($1, NULL, $2, 0, 1, '0')",
+        )
+        .bind(dept_id)
+        .bind(format!("测试部门{dept_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let role_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_role (id, code, name, data_scope, status)
+             VALUES ($1, $2, '测试角色', 'self', 1)",
+        )
+        .bind(role_id)
+        .bind(format!("pg_role_{role_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let super_tool_id = ids.next_id().unwrap();
+        let normal_tool_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_tool
+                (id, name, description, input_schema, source, version, status, super_only)
+             VALUES
+                ($1, $3, '超管专用工具', '{}'::jsonb, 'manual', '0.1.0', 'registered', TRUE),
+                ($2, $4, '普通工具', '{}'::jsonb, 'manual', '0.1.0', 'registered', FALSE)",
+        )
+        .bind(super_tool_id)
+        .bind(normal_tool_id)
+        .bind(format!("pg_super_{super_tool_id}"))
+        .bind(format!("pg_normal_{normal_tool_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: Some(dept_id),
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+
+        let denied = service
+            .replace_grants(&caller, role_id, &[], &[super_tool_id])
+            .await;
+        assert!(
+            matches!(denied, Err(AppError::Forbidden(_))),
+            "super_only 工具不得进入角色授权集"
+        );
+
+        service
+            .replace_grants(&caller, role_id, &[], &[normal_tool_id])
+            .await
+            .unwrap();
+        let (granted,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sys_role_tool WHERE role_id = $1 AND tool_id = $2",
+        )
+        .bind(role_id)
+        .bind(normal_tool_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(granted, 1);
+
+        // 停用角色不再授予工具
+        sqlx::query("UPDATE sys_role SET status = 0 WHERE id = $1")
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let granted_tools = store.tool_ids_of_user(caller.user_id).await.unwrap();
+        assert!(
+            !granted_tools.contains(&normal_tool_id),
+            "停用角色不得继续授权"
+        );
+    }
+}
