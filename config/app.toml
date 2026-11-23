@@ -22,3 +22,7 @@ max_connections = 10
 jwt_secret = ""
 access_ttl_minutes = 30
 refresh_ttl_days = 7
+
+[snowflake]
+worker_id = 1
+datacenter_id = 1

@@ -20,6 +20,23 @@ pub struct Menu {
     pub status: i16,
 }
 
+/// 菜单写入参数（目录 / 菜单 / 按钮共用）
+#[derive(Debug, Clone)]
+pub struct MenuInput {
+    pub pid: Option<i64>,
+    /// dir | menu | button
+    pub kind: String,
+    pub name: String,
+    pub title: String,
+    pub path: Option<String>,
+    pub component_path: Option<String>,
+    pub icon: Option<String>,
+    pub sort: i32,
+    pub tool_id: Option<i64>,
+    pub meta: serde_json::Value,
+    pub status: i16,
+}
+
 #[async_trait]
 pub trait MenuRepository: Send + Sync {
     /// 全部导航节点（目录 / 菜单），用于超管
@@ -27,4 +44,20 @@ pub trait MenuRepository: Send + Sync {
 
     /// 用户经角色授权可见的导航节点（目录 / 菜单）
     async fn list_navigation_for_user(&self, user_id: i64) -> anyhow::Result<Vec<Menu>>;
+
+    /// 菜单管理：全部节点（目录 / 菜单 / 按钮）
+    async fn list_menus(&self) -> anyhow::Result<Vec<Menu>>;
+
+    async fn find_menu(&self, id: i64) -> anyhow::Result<Option<Menu>>;
+
+    async fn menu_name_exists(&self, name: &str, exclude_id: Option<i64>) -> anyhow::Result<bool>;
+
+    async fn create_menu(&self, input: &MenuInput) -> anyhow::Result<Menu>;
+
+    async fn update_menu(&self, id: i64, input: &MenuInput) -> anyhow::Result<Option<Menu>>;
+
+    async fn delete_menu(&self, id: i64) -> anyhow::Result<bool>;
+
+    /// 直接子节点数量（删除前校验）
+    async fn count_menu_children(&self, id: i64) -> anyhow::Result<i64>;
 }

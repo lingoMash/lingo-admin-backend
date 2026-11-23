@@ -1,0 +1,548 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::auth::hash_password;
+use crate::domain::{
+    DeptRepository, RoleRepository, ToolRepository, User, UserCreateInput, UserPageQuery,
+    UserProfileInput, UserRepository, UserRole, UserUpdateInput,
+};
+use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool, in_dept_subtree};
+use crate::service::role::assignable_role_ids;
+
+/// 超级管理员角色编码，命中时跳过工具授权判定。
+const SUPER_ROLE_CODE: &str = "super";
+/// 新增用户所需的工具。
+const TOOL_USER_CREATE: &str = "user.create";
+/// 编辑用户资料、部门、角色与状态所需的工具。
+const TOOL_USER_UPDATE: &str = "user.update";
+/// 删除用户所需的工具。
+const TOOL_USER_DELETE: &str = "user.delete";
+/// 重置用户密码所需的工具。
+const TOOL_RESET_PASSWORD: &str = "user.reset_password";
+
+const USER_NAME_MIN: usize = 3;
+const USER_NAME_MAX: usize = 32;
+const NICKNAME_MAX: usize = 32;
+const EMAIL_MAX: usize = 128;
+const TEL_MAX: usize = 32;
+const REMARK_MAX: usize = 500;
+const PASSWORD_MIN: usize = 6;
+const PASSWORD_MAX: usize = 64;
+
+/// 新增用户草稿。
+#[derive(Debug, Clone)]
+pub struct UserCreateDraft {
+    pub user_name: String,
+    pub password: String,
+    pub nickname: Option<String>,
+    pub gender: Option<i16>,
+    pub email: Option<String>,
+    pub tel: Option<String>,
+    pub remark: Option<String>,
+    pub dept_id: i64,
+    pub role_ids: Vec<i64>,
+    pub status: i16,
+}
+
+/// 编辑用户草稿：资料全量覆盖，部门 / 角色 / 状态按需变更。
+#[derive(Debug, Clone)]
+pub struct UserEditDraft {
+    pub profile: UserProfileInput,
+    pub dept_id: Option<i64>,
+    pub role_ids: Option<Vec<i64>>,
+    pub status: Option<i16>,
+}
+
+/// 用户列表项：附带部门名称与角色。
+#[derive(Debug, Clone)]
+pub struct UserListItem {
+    pub user: User,
+    pub dept_name: Option<String>,
+    pub roles: Vec<UserRole>,
+}
+
+/// 用户分页结果。
+#[derive(Debug, Clone)]
+pub struct UserPageView {
+    pub total: i64,
+    pub list: Vec<UserListItem>,
+}
+
+/// 用户领域服务：数据范围、超管保护、部门与角色连接集中在此。
+pub struct UserService<'a> {
+    users: &'a dyn UserRepository,
+    roles: &'a dyn RoleRepository,
+    tools: &'a dyn ToolRepository,
+    depts: &'a dyn DeptRepository,
+}
+
+impl<'a> UserService<'a> {
+    pub fn new(
+        users: &'a dyn UserRepository,
+        roles: &'a dyn RoleRepository,
+        tools: &'a dyn ToolRepository,
+        depts: &'a dyn DeptRepository,
+    ) -> Self {
+        Self {
+            users,
+            roles,
+            tools,
+            depts,
+        }
+    }
+
+    /// 分页查询：数据范围与部门筛选同时生效。
+    pub async fn page(
+        &self,
+        caller: &CallerContext,
+        mut query: UserPageQuery,
+        dept_id: Option<i64>,
+    ) -> Result<UserPageView, AppError> {
+        if let Some(dept_id) = dept_id {
+            if self.depts.find(dept_id).await?.is_none() {
+                return Ok(UserPageView {
+                    total: 0,
+                    list: Vec::new(),
+                });
+            }
+            query.dept_ids = Some(self.depts.subtree_ids(dept_id).await?);
+        }
+
+        let page = self.users.page(&query, &caller.scope).await?;
+        if page.list.is_empty() {
+            return Ok(UserPageView {
+                total: page.total,
+                list: Vec::new(),
+            });
+        }
+
+        let user_ids: Vec<i64> = page.list.iter().map(|user| user.id).collect();
+        let role_rows = self.roles.roles_of_users(&user_ids).await?;
+        let mut roles_by_user: HashMap<i64, Vec<UserRole>> = HashMap::new();
+        for row in role_rows {
+            roles_by_user.entry(row.user_id).or_default().push(row);
+        }
+
+        let dept_ids: Vec<i64> = page
+            .list
+            .iter()
+            .map(|user| user.dept_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let dept_names: HashMap<i64, String> = self
+            .depts
+            .list_by_ids(&dept_ids)
+            .await?
+            .into_iter()
+            .map(|dept| (dept.id, dept.name))
+            .collect();
+
+        let list = page
+            .list
+            .into_iter()
+            .map(|user| UserListItem {
+                dept_name: dept_names.get(&user.dept_id).cloned(),
+                roles: roles_by_user.remove(&user.id).unwrap_or_default(),
+                user,
+            })
+            .collect();
+
+        Ok(UserPageView {
+            total: page.total,
+            list,
+        })
+    }
+
+    /// 新增用户：部门与角色都必须落在调用者可授权范围内。
+    pub async fn create(
+        &self,
+        caller: &CallerContext,
+        draft: &UserCreateDraft,
+    ) -> Result<User, AppError> {
+        ensure_tool(caller, self.tools, TOOL_USER_CREATE).await?;
+
+        let user_name = validate_user_name(&draft.user_name)?;
+        validate_password(&draft.password)?;
+        if self.users.user_name_taken(&user_name).await? {
+            return Err(AppError::BadRequest("用户名已存在".into()));
+        }
+        if draft.status != 0 && draft.status != 1 {
+            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        }
+
+        let profile = normalize_profile(&UserProfileInput {
+            nickname: draft.nickname.clone(),
+            gender: draft.gender,
+            email: draft.email.clone(),
+            tel: draft.tel.clone(),
+            remark: draft.remark.clone(),
+        })?;
+
+        self.ensure_dept_assignable(caller, draft.dept_id).await?;
+        let role_ids = clean_ids(&draft.role_ids);
+        self.ensure_roles_assignable(caller, &role_ids).await?;
+
+        let password_hash = hash_password(&draft.password)?;
+        Ok(self
+            .users
+            .create(&UserCreateInput {
+                user_name,
+                password_hash,
+                nickname: profile.nickname,
+                gender: profile.gender,
+                email: profile.email,
+                tel: profile.tel,
+                remark: profile.remark,
+                dept_id: draft.dept_id,
+                role_ids,
+                status: draft.status,
+                create_by: Some(caller.user_id),
+            })
+            .await?)
+    }
+
+    /// 编辑用户：资料全量覆盖，部门 / 角色 / 状态可选变更。
+    pub async fn update(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        draft: &UserEditDraft,
+    ) -> Result<User, AppError> {
+        self.ensure_can_manage(caller, id, TOOL_USER_UPDATE).await?;
+        let profile = normalize_profile(&draft.profile)?;
+
+        if let Some(dept_id) = draft.dept_id {
+            self.ensure_dept_assignable(caller, dept_id).await?;
+        }
+        if let Some(status) = draft.status {
+            if status != 0 && status != 1 {
+                return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+            }
+            if id == caller.user_id && status == 0 {
+                return Err(AppError::BadRequest("不能禁用当前登录账号".into()));
+            }
+        }
+
+        let mut role_ids = None;
+        if let Some(submitted) = &draft.role_ids {
+            let clean = clean_ids(submitted);
+            let current: Vec<i64> = {
+                let mut ids: Vec<i64> = self
+                    .roles
+                    .roles_of_user(id)
+                    .await?
+                    .into_iter()
+                    .map(|role| role.id)
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            if clean != current {
+                self.ensure_roles_assignable(caller, &clean).await?;
+            }
+            role_ids = Some(clean);
+        }
+
+        self.users
+            .update(
+                id,
+                &UserUpdateInput {
+                    profile,
+                    dept_id: draft.dept_id,
+                    role_ids,
+                    status: draft.status,
+                },
+                caller.user_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::Forbidden("无权修改该用户".into()))
+    }
+
+    /// 启停用户。
+    pub async fn update_status(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        status: i16,
+    ) -> Result<(), AppError> {
+        self.ensure_can_manage(caller, id, TOOL_USER_UPDATE).await?;
+        if status != 0 && status != 1 {
+            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        }
+        if id == caller.user_id && status == 0 {
+            return Err(AppError::BadRequest("不能禁用当前登录账号".into()));
+        }
+        if !self.users.update_status(id, status, caller.user_id).await? {
+            return Err(AppError::Forbidden("无权修改该用户".into()));
+        }
+        Ok(())
+    }
+
+    /// 逻辑删除用户；账号立即不可登录，日志保留。
+    pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        self.ensure_can_manage(caller, id, TOOL_USER_DELETE).await?;
+        if id == caller.user_id {
+            return Err(AppError::BadRequest("不能删除当前登录账号".into()));
+        }
+        if !self.users.soft_delete(id, caller.user_id).await? {
+            return Err(AppError::Forbidden("无权删除该用户".into()));
+        }
+        Ok(())
+    }
+
+    /// 管理员重置指定用户的登录密码。
+    pub async fn reset_password(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        password: &str,
+    ) -> Result<(), AppError> {
+        self.ensure_can_manage(caller, id, TOOL_RESET_PASSWORD)
+            .await?;
+        validate_password(password)?;
+        let password_hash = hash_password(password)?;
+        if !self
+            .users
+            .update_password(id, &password_hash, caller.user_id)
+            .await?
+        {
+            return Err(AppError::Forbidden("无权修改该用户".into()));
+        }
+        Ok(())
+    }
+
+    /// 校验目标用户存在、在数据范围内、具备工具授权且未触碰超管保护。
+    async fn ensure_can_manage(
+        &self,
+        caller: &CallerContext,
+        target_id: i64,
+        tool_name: &str,
+    ) -> Result<(), AppError> {
+        self.users
+            .find_by_id(target_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+
+        if self
+            .users
+            .find_by_id_scoped(target_id, &caller.scope)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::Forbidden("无权操作该用户".into()));
+        }
+
+        if !caller.is_super {
+            ensure_tool(caller, self.tools, tool_name).await?;
+            if self.roles.has_role_code(target_id, SUPER_ROLE_CODE).await? {
+                return Err(AppError::Forbidden("无权修改超级管理员".into()));
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn ensure_dept_assignable(
+        &self,
+        caller: &CallerContext,
+        dept_id: i64,
+    ) -> Result<(), AppError> {
+        if self.depts.find(dept_id).await?.is_none() {
+            return Err(AppError::BadRequest("部门不存在".into()));
+        }
+        if !caller.is_super && !in_dept_subtree(caller, dept_id) {
+            return Err(AppError::Forbidden("无权把用户调整到该部门".into()));
+        }
+        Ok(())
+    }
+
+    async fn ensure_roles_assignable(
+        &self,
+        caller: &CallerContext,
+        role_ids: &[i64],
+    ) -> Result<(), AppError> {
+        if role_ids.is_empty() {
+            return Ok(());
+        }
+        let assignable = assignable_role_ids(self.roles, caller).await?;
+        if role_ids.iter().any(|id| !assignable.contains(id)) {
+            return Err(AppError::Forbidden("存在不可分配的角色".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 用户名：3-32 位，字母、数字与下划线。
+fn validate_user_name(value: &str) -> Result<String, AppError> {
+    let user_name = value.trim();
+    if !(USER_NAME_MIN..=USER_NAME_MAX).contains(&user_name.chars().count()) {
+        return Err(AppError::BadRequest(format!(
+            "用户名长度须为 {USER_NAME_MIN}-{USER_NAME_MAX} 位"
+        )));
+    }
+    if !user_name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(AppError::BadRequest(
+            "用户名只能由字母、数字与下划线组成".into(),
+        ));
+    }
+    Ok(user_name.to_string())
+}
+
+/// 归一化资料输入：trim、空白串转 None、长度与性别校验。
+fn normalize_profile(input: &UserProfileInput) -> Result<UserProfileInput, AppError> {
+    if let Some(gender) = input.gender
+        && !(0..=1).contains(&gender)
+    {
+        return Err(AppError::BadRequest("性别取值只能是 0 或 1".into()));
+    }
+
+    Ok(UserProfileInput {
+        nickname: normalize_text(input.nickname.as_deref(), NICKNAME_MAX, "昵称")?,
+        gender: input.gender,
+        email: normalize_text(input.email.as_deref(), EMAIL_MAX, "邮箱")?,
+        tel: normalize_text(input.tel.as_deref(), TEL_MAX, "联系电话")?,
+        remark: normalize_text(input.remark.as_deref(), REMARK_MAX, "备注")?,
+    })
+}
+
+fn normalize_text(
+    value: Option<&str>,
+    max: usize,
+    field: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    if text.chars().count() > max {
+        return Err(AppError::BadRequest(format!(
+            "{field}长度不能超过 {max} 个字符"
+        )));
+    }
+    Ok(Some(text.to_string()))
+}
+
+fn validate_password(password: &str) -> Result<(), AppError> {
+    if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&password.chars().count()) {
+        return Err(AppError::BadRequest(format!(
+            "密码长度须为 {PASSWORD_MIN}-{PASSWORD_MAX} 位"
+        )));
+    }
+    Ok(())
+}
+
+/// 角色 id 去重排序，保持提交集合稳定。
+fn clean_ids(ids: &[i64]) -> Vec<i64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(
+        nickname: Option<&str>,
+        gender: Option<i16>,
+        email: Option<&str>,
+        tel: Option<&str>,
+        remark: Option<&str>,
+    ) -> UserProfileInput {
+        UserProfileInput {
+            nickname: nickname.map(str::to_string),
+            gender,
+            email: email.map(str::to_string),
+            tel: tel.map(str::to_string),
+            remark: remark.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn normalize_trims_and_blank_becomes_none() {
+        let cases = [
+            (Some("  小明  "), Some("小明")),
+            (Some("   "), None),
+            (Some(""), None),
+            (None, None),
+        ];
+        for (input, expected) in cases {
+            let normalized = normalize_profile(&profile(input, Some(1), None, None, None)).unwrap();
+            assert_eq!(normalized.nickname.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn normalize_validates_lengths() {
+        let nickname = "a".repeat(NICKNAME_MAX);
+        let email = "a".repeat(EMAIL_MAX);
+        let tel = "1".repeat(TEL_MAX);
+        let remark = "备".repeat(REMARK_MAX);
+        assert!(
+            normalize_profile(&profile(
+                Some(&nickname),
+                None,
+                Some(&email),
+                Some(&tel),
+                Some(&remark)
+            ))
+            .is_ok()
+        );
+
+        let too_long_nickname = "a".repeat(NICKNAME_MAX + 1);
+        let too_long_email = "a".repeat(EMAIL_MAX + 1);
+        let too_long_tel = "1".repeat(TEL_MAX + 1);
+        let too_long_remark = "备".repeat(REMARK_MAX + 1);
+        assert!(
+            normalize_profile(&profile(Some(&too_long_nickname), None, None, None, None)).is_err()
+        );
+        assert!(
+            normalize_profile(&profile(None, None, Some(&too_long_email), None, None)).is_err()
+        );
+        assert!(normalize_profile(&profile(None, None, None, Some(&too_long_tel), None)).is_err());
+        assert!(
+            normalize_profile(&profile(None, None, None, None, Some(&too_long_remark))).is_err()
+        );
+    }
+
+    #[test]
+    fn normalize_rejects_invalid_gender() {
+        assert!(normalize_profile(&profile(None, Some(0), None, None, None)).is_ok());
+        assert!(normalize_profile(&profile(None, Some(1), None, None, None)).is_ok());
+        assert!(normalize_profile(&profile(None, Some(2), None, None, None)).is_err());
+        assert!(normalize_profile(&profile(None, Some(-1), None, None, None)).is_err());
+    }
+
+    #[test]
+    fn password_length_bounds_are_enforced() {
+        let cases = [
+            ("", false),
+            ("12345", false),
+            ("123456", true),
+            (&"a".repeat(PASSWORD_MAX), true),
+            (&"a".repeat(PASSWORD_MAX + 1), false),
+        ];
+        for (password, expected) in cases {
+            assert_eq!(validate_password(password).is_ok(), expected, "{password}");
+        }
+    }
+
+    #[test]
+    fn user_name_rules() {
+        assert_eq!(validate_user_name("  admin_01 ").unwrap(), "admin_01");
+        assert!(validate_user_name("ab").is_err());
+        assert!(validate_user_name("admin-01").is_err());
+        assert!(validate_user_name("管理员").is_err());
+        assert!(validate_user_name(&"a".repeat(USER_NAME_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn clean_ids_dedups_and_sorts() {
+        assert_eq!(clean_ids(&[3, 1, 3, 2]), vec![1, 2, 3]);
+        assert_eq!(clean_ids(&[]), Vec::<i64>::new());
+    }
+}

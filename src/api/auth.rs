@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::{CurrentUser, decode_token, issue_pair, revoke, verify_password};
 use crate::domain::{Menu, User};
 use crate::error::AppError;
-use crate::response::ApiResponse;
+use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +33,8 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let user = state
-        .store
+        .repos
+        .users
         .find_by_username(&req.user_name)
         .await?
         .ok_or_else(|| AppError::BadRequest("用户名或密码错误".into()))?;
@@ -75,7 +76,8 @@ pub async fn refresh(
     }
 
     let user = state
-        .store
+        .repos
+        .users
         .find_by_id(claims.uid)
         .await?
         .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
@@ -112,7 +114,8 @@ pub async fn profile(
     Extension(current): Extension<CurrentUser>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let user = state
-        .store
+        .repos
+        .users
         .find_by_id(current.id)
         .await?
         .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
@@ -124,13 +127,17 @@ pub async fn routes(
     State(state): State<AppState>,
     Extension(current): Extension<CurrentUser>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let roles = state.store.roles_of_user(current.id).await?;
+    let roles = state.repos.roles.roles_of_user(current.id).await?;
     let is_super = roles.iter().any(|r| r.code == "super");
 
     let menus = if is_super {
-        state.store.list_navigation().await?
+        state.repos.menus.list_navigation().await?
     } else {
-        state.store.list_navigation_for_user(current.id).await?
+        state
+            .repos
+            .menus
+            .list_navigation_for_user(current.id)
+            .await?
     };
 
     let routes: Vec<Value> = menus.into_iter().map(menu_to_row_route).collect();
@@ -138,19 +145,19 @@ pub async fn routes(
 }
 
 async fn profile_payload(state: &AppState, user: &User) -> Result<Value, AppError> {
-    let roles = state.store.roles_of_user(user.id).await?;
+    let roles = state.repos.roles.roles_of_user(user.id).await?;
     let role_codes: Vec<String> = roles.into_iter().map(|r| r.code).collect();
     let is_super = role_codes.iter().any(|code| code == "super");
 
     let tools = if is_super {
-        state.store.list_registered().await?
+        state.repos.tools.list_registered().await?
     } else {
-        state.store.list_for_user(user.id).await?
+        state.repos.tools.list_for_user(user.id).await?
     };
     let tool_names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
 
     Ok(json!({
-        "id": user.id,
+        "id": id_json::id_text(user.id),
         "userName": user.user_name,
         "nickname": user.nickname,
         "avatar": user.avatar,
@@ -167,8 +174,8 @@ async fn profile_payload(state: &AppState, user: &User) -> Result<Value, AppErro
 /// 将菜单节点转换为 nova-admin 的 RowRoute 结构（meta 字段平铺到顶层）
 fn menu_to_row_route(menu: Menu) -> Value {
     let mut obj = Map::new();
-    obj.insert("id".into(), json!(menu.id));
-    obj.insert("pid".into(), json!(menu.pid));
+    obj.insert("id".into(), json!(id_json::id_text(menu.id)));
+    obj.insert("pid".into(), json!(id_json::opt_id_text(menu.pid)));
     obj.insert("name".into(), json!(menu.name));
     obj.insert("path".into(), json!(menu.path));
     obj.insert("componentPath".into(), json!(menu.component_path));

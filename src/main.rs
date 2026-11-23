@@ -6,8 +6,9 @@ mod config;
 mod domain;
 mod error;
 mod infra;
-mod response;
 mod router;
+mod service;
+mod shared;
 mod state;
 
 use std::path::Path;
@@ -15,8 +16,8 @@ use std::sync::Arc;
 
 use cache::Cache;
 use config::AppConfig;
-use domain::Store;
-use state::AppState;
+use shared::id;
+use state::{AppState, Repositories};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -27,14 +28,27 @@ async fn main() -> anyhow::Result<()> {
 
     let cache = build_cache(&config).await?;
 
-    // 数据访问层：连接池、迁移、启动引导
+    // 数据访问层：连接池、破坏性迁移前备份、迁移、启动引导
     let pool = infra::db::connect(&config.database).await?;
-    sqlx::migrate!("./sql").run(&pool).await?;
-    let store: Arc<dyn Store> = Arc::new(infra::db::PgStore::new(pool));
-    bootstrap::run(store.as_ref()).await?;
+    infra::backup::before_migrations(&pool).await?;
+    infra::db::migrate(&pool).await?;
+    let ids = Arc::new(id::Snowflake::new(
+        config.snowflake.worker_id,
+        config.snowflake.datacenter_id,
+    )?);
+    let store = Arc::new(infra::db::PgStore::new(pool, ids));
+    let repos = Arc::new(Repositories {
+        users: store.clone(),
+        roles: store.clone(),
+        menus: store.clone(),
+        tools: store.clone(),
+        dicts: store.clone(),
+        depts: store,
+    });
+    bootstrap::run(repos.users.as_ref(), repos.depts.as_ref()).await?;
 
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(config, cache, store));
+    let app = router::build(AppState::new(config, cache, repos));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);

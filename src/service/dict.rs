@@ -1,0 +1,233 @@
+use crate::domain::{DictEntry, DictItem, DictRepository, DictType};
+use crate::error::AppError;
+
+/// 字典类型新增/编辑草稿。
+#[derive(Debug, Clone)]
+pub struct DictTypeDraft {
+    pub code: String,
+    pub name: String,
+    pub status: i16,
+    pub remark: Option<String>,
+}
+
+/// 字典项新增/编辑草稿。
+#[derive(Debug, Clone)]
+pub struct DictItemDraft {
+    pub type_id: i64,
+    pub label: String,
+    pub value: String,
+    pub sort: i32,
+    pub status: i16,
+    pub remark: Option<String>,
+}
+
+/// 字典领域服务：集中承载字典编码、状态、排序与唯一性规则。
+pub struct DictService<'a> {
+    dicts: &'a dyn DictRepository,
+}
+
+impl<'a> DictService<'a> {
+    pub fn new(dicts: &'a dyn DictRepository) -> Self {
+        Self { dicts }
+    }
+
+    pub async fn list_types(&self) -> anyhow::Result<Vec<DictType>> {
+        self.dicts.list_dict_types().await
+    }
+
+    pub async fn create_type(&self, draft: &DictTypeDraft) -> Result<DictType, AppError> {
+        let code = validate_code(&draft.code)?;
+        let name = validate_required(&draft.name, "字典名称")?;
+        validate_status(draft.status)?;
+
+        if self.dicts.find_dict_type_by_code(&code).await?.is_some() {
+            return Err(AppError::BadRequest("字典编码已存在".into()));
+        }
+
+        Ok(self
+            .dicts
+            .create_dict_type(&code, &name, draft.status, draft.remark.as_deref())
+            .await?)
+    }
+
+    pub async fn update_type(&self, id: i64, draft: &DictTypeDraft) -> Result<DictType, AppError> {
+        let name = validate_required(&draft.name, "字典名称")?;
+        validate_status(draft.status)?;
+
+        self.dicts
+            .update_dict_type(id, &name, draft.status, draft.remark.as_deref())
+            .await?
+            .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
+    }
+
+    pub async fn delete_type(&self, id: i64) -> Result<(), AppError> {
+        if !self.dicts.delete_dict_type(id).await? {
+            return Err(AppError::NotFound("字典类型不存在".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn list_enabled_entries(&self) -> anyhow::Result<Vec<DictEntry>> {
+        self.dicts.list_enabled_dict_entries().await
+    }
+
+    pub async fn list_by_code(&self, code: Option<&str>) -> Result<Vec<DictItem>, AppError> {
+        let code = code
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| AppError::BadRequest("字典编码不能为空".into()))?;
+        Ok(self.dicts.list_enabled_dict_items(code).await?)
+    }
+
+    pub async fn list_items(&self, type_id: i64) -> Result<Vec<DictItem>, AppError> {
+        if self.dicts.find_dict_type(type_id).await?.is_none() {
+            return Err(AppError::NotFound("字典类型不存在".into()));
+        }
+        Ok(self.dicts.list_dict_items(type_id).await?)
+    }
+
+    pub async fn create_item(&self, draft: &DictItemDraft) -> Result<DictItem, AppError> {
+        let label = validate_required(&draft.label, "字典标签")?;
+        let value = validate_required(&draft.value, "字典值")?;
+        validate_status(draft.status)?;
+        validate_sort(draft.sort)?;
+
+        if self.dicts.find_dict_type(draft.type_id).await?.is_none() {
+            return Err(AppError::NotFound("字典类型不存在".into()));
+        }
+        if self
+            .dicts
+            .dict_item_value_exists(draft.type_id, &value, None)
+            .await?
+        {
+            return Err(AppError::BadRequest("该字典类型下字典值已存在".into()));
+        }
+
+        Ok(self
+            .dicts
+            .create_dict_item(
+                draft.type_id,
+                &label,
+                &value,
+                draft.sort,
+                draft.status,
+                draft.remark.as_deref(),
+            )
+            .await?)
+    }
+
+    pub async fn update_item(&self, id: i64, draft: &DictItemDraft) -> Result<DictItem, AppError> {
+        let label = validate_required(&draft.label, "字典标签")?;
+        let value = validate_required(&draft.value, "字典值")?;
+        validate_status(draft.status)?;
+        validate_sort(draft.sort)?;
+
+        if self
+            .dicts
+            .dict_item_value_exists(draft.type_id, &value, Some(id))
+            .await?
+        {
+            return Err(AppError::BadRequest("该字典类型下字典值已存在".into()));
+        }
+
+        self.dicts
+            .update_dict_item(
+                id,
+                &label,
+                &value,
+                draft.sort,
+                draft.status,
+                draft.remark.as_deref(),
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound("字典项不存在".into()))
+    }
+
+    pub async fn delete_item(&self, id: i64) -> Result<(), AppError> {
+        if !self.dicts.delete_dict_item(id).await? {
+            return Err(AppError::NotFound("字典项不存在".into()));
+        }
+        Ok(())
+    }
+}
+
+fn validate_required(raw: &str, field: &str) -> Result<String, AppError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(AppError::BadRequest(format!("{field}不能为空")));
+    }
+    Ok(value.to_string())
+}
+
+/// 字典编码：字母开头，允许字母、数字、下划线、点、短横线。
+fn validate_code(raw: &str) -> Result<String, AppError> {
+    let code = raw.trim();
+    let mut chars = code.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => {
+            return Err(AppError::BadRequest(
+                "字典编码需以字母开头，仅可包含字母、数字、下划线、点与短横线".into(),
+            ));
+        }
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+        return Err(AppError::BadRequest(
+            "字典编码需以字母开头，仅可包含字母、数字、下划线、点与短横线".into(),
+        ));
+    }
+    Ok(code.to_string())
+}
+
+fn validate_status(status: i16) -> Result<(), AppError> {
+    if status != 0 && status != 1 {
+        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+    }
+    Ok(())
+}
+
+fn validate_sort(sort: i32) -> Result<(), AppError> {
+    if sort < 0 {
+        return Err(AppError::BadRequest("排序值不能为负数".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dict_code_accepts_expected_formats() {
+        assert!(validate_code("gender").is_ok());
+        assert!(validate_code("common_status").is_ok());
+        assert!(validate_code("tool.exposure").is_ok());
+        assert!(validate_code("data-scope").is_ok());
+    }
+
+    #[test]
+    fn dict_code_rejects_invalid_formats() {
+        assert!(validate_code("").is_err());
+        assert!(validate_code("1gender").is_err());
+        assert!(validate_code("_gender").is_err());
+        assert!(validate_code("gen der").is_err());
+        assert!(validate_code("gender/").is_err());
+    }
+
+    #[test]
+    fn status_only_accepts_zero_or_one() {
+        assert!(validate_status(0).is_ok());
+        assert!(validate_status(1).is_ok());
+        assert!(validate_status(2).is_err());
+        assert!(validate_status(-1).is_err());
+    }
+
+    #[test]
+    fn required_field_trims_and_rejects_blank() {
+        assert_eq!(validate_required("  male  ", "标签").unwrap(), "male");
+        assert!(matches!(
+            validate_required("   ", "标签"),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+}

@@ -1,6 +1,6 @@
 use axum::{
     Router, middleware,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use tower_http::cors::{Any, CorsLayer};
 
@@ -12,7 +12,80 @@ pub fn build(state: AppState) -> Router {
         .route("/auth/profile", get(api::auth::profile))
         .route("/auth/routes", get(api::auth::routes))
         .route("/auth/logout", post(api::auth::logout))
-        .route("/system/users", get(api::user::page))
+        // 用户管理
+        .route(
+            "/system/users",
+            get(api::user::page).post(api::user::create),
+        )
+        .route(
+            "/system/users/{id}",
+            put(api::user::update).delete(api::user::delete),
+        )
+        .route("/system/users/{id}/status", put(api::user::update_status))
+        .route(
+            "/system/users/{id}/password/reset",
+            put(api::user::reset_password),
+        )
+        // 部门管理
+        .route(
+            "/system/depts",
+            get(api::dept::list).post(api::dept::create),
+        )
+        .route(
+            "/system/depts/{id}",
+            axum::routing::put(api::dept::update).delete(api::dept::delete),
+        )
+        // 角色管理
+        .route(
+            "/system/roles",
+            get(api::role::list).post(api::role::create),
+        )
+        .route(
+            "/system/roles/config-options",
+            get(api::role::config_options),
+        )
+        .route(
+            "/system/roles/{id}",
+            put(api::role::update).delete(api::role::delete),
+        )
+        .route(
+            "/system/roles/{id}/grants",
+            get(api::role::grants).put(api::role::replace_grants),
+        )
+        .route(
+            "/system/roles/{id}/data-scope",
+            put(api::role::save_data_scope),
+        )
+        // 字典管理
+        .route(
+            "/system/dict-types",
+            get(api::dict::list_types).post(api::dict::create_type),
+        )
+        .route(
+            "/system/dict-types/{id}",
+            axum::routing::put(api::dict::update_type).delete(api::dict::delete_type),
+        )
+        .route("/system/dicts", get(api::dict::list_by_code))
+        .route("/system/dicts/bundle", get(api::dict::bundle))
+        .route(
+            "/system/dict-items",
+            get(api::dict::list_items).post(api::dict::create_item),
+        )
+        .route(
+            "/system/dict-items/{id}",
+            axum::routing::put(api::dict::update_item).delete(api::dict::delete_item),
+        )
+        // 菜单设置
+        .route(
+            "/system/menus",
+            get(api::menu::list).post(api::menu::create),
+        )
+        .route(
+            "/system/menus/{id}",
+            axum::routing::put(api::menu::update).delete(api::menu::delete),
+        )
+        // 工具清单（按钮绑定）
+        .route("/system/tools", get(api::tool::list))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::guard));
 
     let public = Router::new()

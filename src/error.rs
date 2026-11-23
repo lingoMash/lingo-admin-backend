@@ -6,7 +6,7 @@ use axum::{
 use serde_json::json;
 
 use crate::cache::CacheError;
-use crate::response::ApiResponse;
+use crate::shared::response::ApiResponse;
 
 /// 统一应用错误类型。
 /// 约定：401 使用 HTTP 401（触发前端刷新令牌），其余业务错误以 HTTP 200 + 非 200 code 返回，

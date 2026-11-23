@@ -11,6 +11,7 @@ pub struct AppConfig {
     pub cache: CacheConfig,
     pub database: DatabaseConfig,
     pub auth: AuthConfig,
+    pub snowflake: SnowflakeConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +51,14 @@ pub struct AuthConfig {
     pub jwt_secret: String,
     pub access_ttl_minutes: i64,
     pub refresh_ttl_days: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnowflakeConfig {
+    /// 工作节点，多实例部署时必须互不相同（0-31）
+    pub worker_id: u8,
+    /// 数据中心（0-31）
+    pub datacenter_id: u8,
 }
 
 impl AppConfig {

@@ -1,0 +1,908 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::domain::{
+    DeptRepository, Menu, MenuRepository, Role, RoleInput, RoleRepository, Tool, ToolRepository,
+};
+use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool, in_dept_subtree, rank_data_scope};
+use crate::service::dept::{DeptNode, build_dept_tree};
+
+/// 超级管理员角色编码
+pub const SUPER_ROLE_CODE: &str = "super";
+/// 内置角色：不可删除，编码不可修改
+pub const BUILTIN_ROLE_CODES: [&str; 3] = ["super", "admin", "user"];
+/// 数据范围取值
+pub const DATA_SCOPES: [&str; 5] = ["all", "dept", "dept_and_children", "self", "custom"];
+
+const CODE_MAX: usize = 32;
+const NAME_MAX: usize = 32;
+const REMARK_MAX: usize = 200;
+
+/// 新增角色草稿。
+#[derive(Debug, Clone)]
+pub struct RoleDraft {
+    pub code: String,
+    pub name: String,
+    pub data_scope: String,
+    pub status: i16,
+    pub remark: Option<String>,
+}
+
+/// 编辑角色草稿：编码仅自定义角色可改，数据范围走独立入口。
+#[derive(Debug, Clone)]
+pub struct RoleEditDraft {
+    pub code: String,
+    pub name: String,
+    pub status: i16,
+    pub remark: Option<String>,
+}
+
+/// 角色配置段：授权与数据范围均可选，None 表示不变更。
+#[derive(Debug, Clone, Default)]
+pub struct RoleConfigDraft {
+    pub data_scope: Option<String>,
+    pub dept_ids: Option<Vec<i64>>,
+    pub menu_ids: Option<Vec<i64>>,
+    pub tool_ids: Option<Vec<i64>>,
+}
+
+/// 角色列表项：附带授权数量与可编辑标记。
+#[derive(Debug, Clone)]
+pub struct RoleView {
+    pub role: Role,
+    pub menu_count: usize,
+    pub tool_count: usize,
+    pub editable: bool,
+}
+
+/// 授权树节点（按钮节点携带 tool_id）。
+#[derive(Debug, Clone)]
+pub struct MenuGrantNode {
+    pub id: i64,
+    pub pid: Option<i64>,
+    pub kind: String,
+    pub name: String,
+    pub title: String,
+    pub tool_id: Option<i64>,
+    pub children: Vec<MenuGrantNode>,
+}
+
+/// 角色授权配置视图。
+#[derive(Debug, Clone)]
+pub struct RoleGrantsView {
+    pub role: Role,
+    pub menus: Vec<MenuGrantNode>,
+    pub menu_ids: Vec<i64>,
+    pub tool_ids: Vec<i64>,
+    pub dept_tree: Vec<DeptNode>,
+    pub dept_ids: Vec<i64>,
+    pub editable: bool,
+}
+
+/// 新建角色弹窗的候选配置（尚未落库，无当前授权）。
+#[derive(Debug, Clone)]
+pub struct RoleConfigOptions {
+    pub menus: Vec<MenuGrantNode>,
+    pub dept_tree: Vec<DeptNode>,
+}
+
+/// 候选授权集合：授予者自身可见 / 可调用的范围。
+struct CandidateGrants {
+    /// 可提交的目录 / 菜单 id
+    menu_ids: HashSet<i64>,
+    /// 可提交的工具 id
+    tool_ids: HashSet<i64>,
+    /// 用于展示的菜单（含必要的祖先节点）
+    display_menus: Vec<Menu>,
+}
+
+/// 角色领域服务：不越权、内置角色保护与授权写入集中在此。
+pub struct RoleService<'a> {
+    roles: &'a dyn RoleRepository,
+    menus: &'a dyn MenuRepository,
+    tools: &'a dyn ToolRepository,
+    depts: &'a dyn DeptRepository,
+}
+
+impl<'a> RoleService<'a> {
+    pub fn new(
+        roles: &'a dyn RoleRepository,
+        menus: &'a dyn MenuRepository,
+        tools: &'a dyn ToolRepository,
+        depts: &'a dyn DeptRepository,
+    ) -> Self {
+        Self {
+            roles,
+            menus,
+            tools,
+            depts,
+        }
+    }
+
+    /// 调用者可见的角色集合（不越权过滤）。
+    pub async fn list(&self, caller: &CallerContext) -> Result<Vec<RoleView>, AppError> {
+        visible_roles(self.roles, caller).await
+    }
+
+    /// 新建角色并一次写入菜单 / 工具授权与自定义数据范围。
+    pub async fn create(
+        &self,
+        caller: &CallerContext,
+        draft: &RoleDraft,
+        config: &RoleConfigDraft,
+    ) -> Result<Role, AppError> {
+        ensure_tool(caller, self.tools, "role.create").await?;
+        validate_role(draft)?;
+
+        let code = draft.code.trim().to_string();
+        let name = draft.name.trim().to_string();
+        let data_scope = draft.data_scope.trim().to_string();
+
+        if code == SUPER_ROLE_CODE && !caller.is_super {
+            return Err(AppError::Forbidden(
+                "只有超级管理员可创建 super 角色".into(),
+            ));
+        }
+        if !caller.is_super && rank_data_scope(&data_scope) > caller.scope_rank {
+            return Err(AppError::Forbidden("不能创建数据范围超过自身的角色".into()));
+        }
+        if self.roles.code_exists(&code, None).await? {
+            return Err(AppError::BadRequest("角色编码已存在".into()));
+        }
+
+        // 非默认数据范围与授权段各自需要对应工具授权
+        if data_scope != "self" {
+            ensure_tool(caller, self.tools, "role.data_scope").await?;
+        }
+        let (clean_menus, clean_tools) = match (&config.menu_ids, &config.tool_ids) {
+            (None, None) => (Vec::new(), Vec::new()),
+            (menus, tools) => {
+                ensure_tool(caller, self.tools, "role.grant").await?;
+                self.validate_grants(
+                    caller,
+                    menus.as_deref().unwrap_or(&[]),
+                    tools.as_deref().unwrap_or(&[]),
+                )
+                .await?
+            }
+        };
+        let clean_depts = if data_scope == "custom" {
+            self.validate_scope(
+                caller,
+                &data_scope,
+                config.dept_ids.as_deref().unwrap_or(&[]),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        Ok(self
+            .roles
+            .create_with_config(
+                &RoleInput {
+                    code,
+                    name,
+                    data_scope,
+                    status: draft.status,
+                    remark: normalize_optional(draft.remark.as_deref()),
+                },
+                &clean_menus,
+                &clean_tools,
+                &clean_depts,
+            )
+            .await?)
+    }
+
+    /// 编辑角色：基本信息、数据范围与授权在同一事务内提交。
+    pub async fn update(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        draft: &RoleEditDraft,
+        config: &RoleConfigDraft,
+    ) -> Result<Role, AppError> {
+        ensure_tool(caller, self.tools, "role.update").await?;
+        let existing = self
+            .roles
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+        if existing.code == SUPER_ROLE_CODE {
+            return Err(AppError::Forbidden("超级管理员角色不可编辑".into()));
+        }
+        self.ensure_visible(caller, &existing).await?;
+
+        validate_role_edit(draft)?;
+        let code = draft.code.trim().to_string();
+        let name = draft.name.trim().to_string();
+
+        if code != existing.code {
+            if BUILTIN_ROLE_CODES.contains(&existing.code.as_str()) {
+                return Err(AppError::BadRequest("内置角色编码不可修改".into()));
+            }
+            if code == SUPER_ROLE_CODE && !caller.is_super {
+                return Err(AppError::Forbidden(
+                    "只有超级管理员可创建 super 角色".into(),
+                ));
+            }
+            if self.roles.code_exists(&code, Some(id)).await? {
+                return Err(AppError::BadRequest("角色编码已存在".into()));
+            }
+        }
+
+        let (final_scope, scope_change) = match config.data_scope.as_deref() {
+            Some(scope) => {
+                ensure_tool(caller, self.tools, "role.data_scope").await?;
+                let clean_depts = self
+                    .validate_scope(caller, scope, config.dept_ids.as_deref().unwrap_or(&[]))
+                    .await?;
+                (scope.trim().to_string(), Some(clean_depts))
+            }
+            None => (existing.data_scope.clone(), None),
+        };
+
+        let grants = if config.menu_ids.is_some() || config.tool_ids.is_some() {
+            ensure_tool(caller, self.tools, "role.grant").await?;
+            let current = self.roles.grants(id).await?;
+            let menu_input = config
+                .menu_ids
+                .as_deref()
+                .unwrap_or(current.menu_ids.as_slice());
+            let tool_input = config
+                .tool_ids
+                .as_deref()
+                .unwrap_or(current.tool_ids.as_slice());
+            let (clean_menus, clean_tools) =
+                self.validate_grants(caller, menu_input, tool_input).await?;
+            Some((clean_menus, clean_tools))
+        } else {
+            None
+        };
+
+        let input = RoleInput {
+            code,
+            name,
+            data_scope: final_scope,
+            status: draft.status,
+            remark: normalize_optional(draft.remark.as_deref()),
+        };
+        let grants_ref = grants
+            .as_ref()
+            .map(|(menus, tools)| (menus.as_slice(), tools.as_slice()));
+        let scope_ref = scope_change
+            .as_ref()
+            .map(|depts| (input.data_scope.as_str(), depts.as_slice()));
+
+        self.roles
+            .update_with_config(id, &input, grants_ref, scope_ref)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))
+    }
+
+    /// 新建角色弹窗的候选菜单与部门树。
+    pub async fn config_options(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<RoleConfigOptions, AppError> {
+        let candidate = self.candidate_grants(caller).await?;
+        Ok(RoleConfigOptions {
+            menus: build_menu_tree(candidate.display_menus),
+            dept_tree: self.dept_tree(caller).await?,
+        })
+    }
+
+    pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "role.delete").await?;
+        let role = self
+            .roles
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+        if BUILTIN_ROLE_CODES.contains(&role.code.as_str()) {
+            return Err(AppError::Forbidden("内置角色不可删除".into()));
+        }
+        self.ensure_visible(caller, &role).await?;
+        if self.roles.count_users(id).await? > 0 {
+            return Err(AppError::BadRequest(
+                "角色已分配给用户，请先解除关联".into(),
+            ));
+        }
+        if !self.roles.delete(id).await? {
+            return Err(AppError::NotFound("角色不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 授权配置：候选菜单 / 工具只返回授予者自身可用范围。
+    pub async fn grants(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<RoleGrantsView, AppError> {
+        let role = self
+            .roles
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+        self.ensure_visible(caller, &role).await?;
+
+        let candidate = self.candidate_grants(caller).await?;
+        let current = self.roles.grants(id).await?;
+        let is_super_role = role.code == SUPER_ROLE_CODE;
+
+        let menu_ids = if is_super_role {
+            candidate.menu_ids.iter().copied().collect()
+        } else {
+            current.menu_ids
+        };
+        let tool_ids = if is_super_role {
+            candidate.tool_ids.iter().copied().collect()
+        } else {
+            current.tool_ids
+        };
+
+        let dept_tree = self.dept_tree(caller).await?;
+
+        Ok(RoleGrantsView {
+            editable: !is_super_role,
+            role,
+            menus: build_menu_tree(candidate.display_menus),
+            menu_ids,
+            tool_ids,
+            dept_tree,
+            dept_ids: current.dept_ids,
+        })
+    }
+
+    /// 一次提交菜单与工具授权；超出授予者范围时整体拒绝。
+    pub async fn replace_grants(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        menu_ids: &[i64],
+        tool_ids: &[i64],
+    ) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "role.grant").await?;
+        let role = self
+            .roles
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+        if role.code == SUPER_ROLE_CODE {
+            return Err(AppError::Forbidden(
+                "超级管理员角色隐式拥有全部授权，无需配置".into(),
+            ));
+        }
+        self.ensure_visible(caller, &role).await?;
+
+        let (clean_menus, clean_tools) = self.validate_grants(caller, menu_ids, tool_ids).await?;
+
+        self.roles
+            .replace_grants(id, &clean_menus, &clean_tools)
+            .await?;
+        Ok(())
+    }
+
+    /// 配置数据范围与自定义部门；自定义部门必须在授予者子树内。
+    pub async fn save_data_scope(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        data_scope: &str,
+        dept_ids: &[i64],
+    ) -> Result<Role, AppError> {
+        ensure_tool(caller, self.tools, "role.data_scope").await?;
+        let role = self
+            .roles
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+        if role.code == SUPER_ROLE_CODE {
+            return Err(AppError::Forbidden("超级管理员角色隐式拥有全部数据".into()));
+        }
+        self.ensure_visible(caller, &role).await?;
+
+        let data_scope = data_scope.trim();
+        let clean_depts = self.validate_scope(caller, data_scope, dept_ids).await?;
+
+        self.roles
+            .save_data_scope(id, data_scope, &clean_depts)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))
+    }
+
+    /// 校验角色在调用者可见范围内（super 视为全部可见）。
+    async fn ensure_visible(&self, caller: &CallerContext, role: &Role) -> Result<(), AppError> {
+        if caller.is_super {
+            return Ok(());
+        }
+        if role.code == SUPER_ROLE_CODE || !role_visible(self.roles, caller, role).await? {
+            return Err(AppError::Forbidden("无权操作该角色".into()));
+        }
+        Ok(())
+    }
+
+    /// 授予者自身的候选授权集合。
+    async fn candidate_grants(&self, caller: &CallerContext) -> Result<CandidateGrants, AppError> {
+        let all_menus = self.menus.list_menus().await?;
+        let registered_tools = self.tools.list_registered().await?;
+
+        if caller.is_super {
+            let menu_ids = all_menus
+                .iter()
+                .filter(|menu| menu.kind != "button")
+                .map(|menu| menu.id)
+                .collect();
+            let visible_tools: Vec<Tool> = registered_tools
+                .into_iter()
+                .filter(|tool| !tool.super_only)
+                .collect();
+            let tool_ids = visible_tools.iter().map(|tool| tool.id).collect();
+            return Ok(CandidateGrants {
+                menu_ids,
+                tool_ids,
+                display_menus: all_menus,
+            });
+        }
+
+        let caller_menus: HashSet<i64> = self
+            .roles
+            .menu_ids_of_user(caller.user_id)
+            .await?
+            .into_iter()
+            .collect();
+        let caller_tools: HashSet<i64> = self
+            .roles
+            .tool_ids_of_user(caller.user_id)
+            .await?
+            .into_iter()
+            .collect();
+
+        let visible_tools: Vec<Tool> = registered_tools
+            .into_iter()
+            .filter(|tool| caller_tools.contains(&tool.id) && !tool.super_only)
+            .collect();
+        let tool_ids: HashSet<i64> = visible_tools.iter().map(|tool| tool.id).collect();
+
+        let mut menu_ids = HashSet::new();
+        let mut keep = HashSet::new();
+        for menu in &all_menus {
+            match menu.kind.as_str() {
+                "button" => {
+                    if menu
+                        .tool_id
+                        .is_some_and(|tool_id| tool_ids.contains(&tool_id))
+                    {
+                        keep.insert(menu.id);
+                    }
+                }
+                _ => {
+                    if caller_menus.contains(&menu.id) {
+                        keep.insert(menu.id);
+                        menu_ids.insert(menu.id);
+                    }
+                }
+            }
+        }
+
+        // 展示树补齐祖先节点，避免候选菜单失去父级
+        let display_ids = include_ancestors(&all_menus, &keep);
+        let display_menus = all_menus
+            .iter()
+            .filter(|menu| display_ids.contains(&menu.id))
+            .cloned()
+            .collect();
+
+        Ok(CandidateGrants {
+            menu_ids,
+            tool_ids,
+            display_menus,
+        })
+    }
+
+    /// 候选部门树：super 全量，其余为调用者部门子树。
+    async fn dept_tree(&self, caller: &CallerContext) -> Result<Vec<DeptNode>, AppError> {
+        if caller.is_super {
+            return Ok(build_dept_tree(self.depts.list_all().await?));
+        }
+        match caller.dept_id {
+            Some(root) => Ok(build_dept_tree(self.depts.list_subtree(root).await?)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// 校验并归一化菜单 / 工具授权；超出授予者范围时整体拒绝。
+    async fn validate_grants(
+        &self,
+        caller: &CallerContext,
+        menu_ids: &[i64],
+        tool_ids: &[i64],
+    ) -> Result<(Vec<i64>, Vec<i64>), AppError> {
+        let candidate = self.candidate_grants(caller).await?;
+        let all_menus: HashMap<i64, Menu> = self
+            .menus
+            .list_menus()
+            .await?
+            .into_iter()
+            .map(|menu| (menu.id, menu))
+            .collect();
+
+        let mut clean_menus = Vec::new();
+        for menu_id in menu_ids {
+            let menu = all_menus
+                .get(menu_id)
+                .ok_or_else(|| AppError::BadRequest("菜单节点不存在".into()))?;
+            if menu.kind == "button" {
+                return Err(AppError::BadRequest(
+                    "按钮授权请通过工具提交，菜单只提交目录 / 菜单".into(),
+                ));
+            }
+            if !candidate.menu_ids.contains(menu_id) {
+                return Err(AppError::Forbidden("不能授予超出自身范围的菜单".into()));
+            }
+            clean_menus.push(*menu_id);
+        }
+
+        let mut clean_tools = Vec::new();
+        for tool_id in tool_ids {
+            if !candidate.tool_ids.contains(tool_id) {
+                return Err(AppError::Forbidden("不能授予超出自身范围的工具".into()));
+            }
+            clean_tools.push(*tool_id);
+        }
+
+        clean_menus.sort_unstable();
+        clean_menus.dedup();
+        clean_tools.sort_unstable();
+        clean_tools.dedup();
+        Ok((clean_menus, clean_tools))
+    }
+
+    /// 校验并归一化数据范围；自定义部门必须在授予者子树内。
+    async fn validate_scope(
+        &self,
+        caller: &CallerContext,
+        data_scope: &str,
+        dept_ids: &[i64],
+    ) -> Result<Vec<i64>, AppError> {
+        let data_scope = data_scope.trim();
+        if !DATA_SCOPES.contains(&data_scope) {
+            return Err(AppError::BadRequest(
+                "数据范围只能为 all / dept / dept_and_children / self / custom".into(),
+            ));
+        }
+
+        let mut clean_depts = if data_scope == "custom" {
+            if dept_ids.is_empty() {
+                return Err(AppError::BadRequest("自定义数据范围必须选择部门".into()));
+            }
+            let mut ids = dept_ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        } else {
+            Vec::new()
+        };
+
+        if !caller.is_super {
+            if rank_data_scope(data_scope) > caller.scope_rank {
+                return Err(AppError::Forbidden("不能配置超过自身的数据范围".into()));
+            }
+            for dept_id in &clean_depts {
+                if !in_dept_subtree(caller, *dept_id) {
+                    return Err(AppError::Forbidden("自定义部门超出本人管理范围".into()));
+                }
+            }
+        }
+
+        // 部门必须真实存在，避免写入悬空授权
+        let existing = self.depts.list_by_ids(&clean_depts).await?;
+        if existing.len() != clean_depts.len() {
+            return Err(AppError::BadRequest("存在无效的部门".into()));
+        }
+        clean_depts = existing.iter().map(|dept| dept.id).collect();
+        clean_depts.sort_unstable();
+        Ok(clean_depts)
+    }
+}
+
+/// 调用者可见角色：授权集合不超过自身，且数据范围不宽于自身。
+pub async fn visible_roles(
+    roles: &dyn RoleRepository,
+    caller: &CallerContext,
+) -> Result<Vec<RoleView>, AppError> {
+    let all = roles.list_all().await?;
+    let mut views = Vec::new();
+
+    for role in all {
+        let grants = roles.grants(role.id).await?;
+        if caller.is_super {
+            let editable = role.code != SUPER_ROLE_CODE;
+            views.push(RoleView {
+                role,
+                menu_count: grants.menu_ids.len(),
+                tool_count: grants.tool_ids.len(),
+                editable,
+            });
+            continue;
+        }
+        if role.code == SUPER_ROLE_CODE {
+            continue;
+        }
+        if !role_visible_with_grants(roles, caller, &role, &grants).await? {
+            continue;
+        }
+        views.push(RoleView {
+            role,
+            menu_count: grants.menu_ids.len(),
+            tool_count: grants.tool_ids.len(),
+            editable: true,
+        });
+    }
+
+    Ok(views)
+}
+
+/// 用户管理可分配的角色 id：super 全量，其余为不越权且启用的角色。
+pub async fn assignable_role_ids(
+    roles: &dyn RoleRepository,
+    caller: &CallerContext,
+) -> Result<HashSet<i64>, AppError> {
+    let views = visible_roles(roles, caller).await?;
+    Ok(views
+        .into_iter()
+        .filter(|view| view.role.status == 1)
+        .map(|view| view.role.id)
+        .collect())
+}
+
+async fn role_visible(
+    roles: &dyn RoleRepository,
+    caller: &CallerContext,
+    role: &Role,
+) -> Result<bool, AppError> {
+    let grants = roles.grants(role.id).await?;
+    role_visible_with_grants(roles, caller, role, &grants).await
+}
+
+async fn role_visible_with_grants(
+    roles: &dyn RoleRepository,
+    caller: &CallerContext,
+    role: &Role,
+    grants: &crate::domain::RoleGrants,
+) -> Result<bool, AppError> {
+    if caller.is_super {
+        return Ok(true);
+    }
+    if rank_data_scope(&role.data_scope) > caller.scope_rank {
+        return Ok(false);
+    }
+
+    let caller_menus: HashSet<i64> = roles
+        .menu_ids_of_user(caller.user_id)
+        .await?
+        .into_iter()
+        .collect();
+    let caller_tools: HashSet<i64> = roles
+        .tool_ids_of_user(caller.user_id)
+        .await?
+        .into_iter()
+        .collect();
+    let caller_depts: HashSet<i64> = caller
+        .dept_subtree
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let menu_ok = grants.menu_ids.iter().all(|id| caller_menus.contains(id));
+    let tool_ok = grants.tool_ids.iter().all(|id| caller_tools.contains(id));
+    let dept_ok = grants.dept_ids.iter().all(|id| caller_depts.contains(id));
+    Ok(menu_ok && tool_ok && dept_ok)
+}
+
+/// 补齐全量菜单中给定节点的祖先，保证展示树的父级完整。
+fn include_ancestors(all: &[Menu], keep: &HashSet<i64>) -> HashSet<i64> {
+    let parent_of: HashMap<i64, Option<i64>> = all.iter().map(|menu| (menu.id, menu.pid)).collect();
+    let mut result = HashSet::new();
+    for id in keep {
+        let mut current = Some(*id);
+        while let Some(menu_id) = current {
+            if !result.insert(menu_id) {
+                break;
+            }
+            current = parent_of.get(&menu_id).copied().flatten();
+        }
+    }
+    result
+}
+
+/// 平铺菜单转授权树；父节点缺失的节点作为根。
+pub fn build_menu_tree(menus: Vec<Menu>) -> Vec<MenuGrantNode> {
+    let ids: HashSet<i64> = menus.iter().map(|menu| menu.id).collect();
+    let mut grouped: HashMap<Option<i64>, Vec<Menu>> = HashMap::new();
+    for menu in menus {
+        let parent = menu.pid.filter(|pid| ids.contains(pid));
+        grouped.entry(parent).or_default().push(menu);
+    }
+
+    fn take(
+        parent: Option<i64>,
+        grouped: &mut HashMap<Option<i64>, Vec<Menu>>,
+    ) -> Vec<MenuGrantNode> {
+        let mut nodes: Vec<MenuGrantNode> = grouped
+            .remove(&parent)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|menu| MenuGrantNode {
+                id: menu.id,
+                pid: menu.pid,
+                kind: menu.kind,
+                name: menu.name,
+                title: menu.title,
+                tool_id: menu.tool_id,
+                children: Vec::new(),
+            })
+            .collect();
+        for node in &mut nodes {
+            node.children = take(Some(node.id), grouped);
+        }
+        nodes
+    }
+
+    take(None, &mut grouped)
+}
+
+/// 角色字段校验（新增）。
+pub fn validate_role(draft: &RoleDraft) -> Result<(), AppError> {
+    validate_code(&draft.code)?;
+    validate_name(&draft.name)?;
+    if !DATA_SCOPES.contains(&draft.data_scope.trim()) {
+        return Err(AppError::BadRequest(
+            "数据范围只能为 all / dept / dept_and_children / self / custom".into(),
+        ));
+    }
+    validate_status(draft.status)?;
+    validate_remark(draft.remark.as_deref())
+}
+
+/// 角色字段校验（编辑）。
+pub fn validate_role_edit(draft: &RoleEditDraft) -> Result<(), AppError> {
+    validate_code(&draft.code)?;
+    validate_name(&draft.name)?;
+    validate_status(draft.status)?;
+    validate_remark(draft.remark.as_deref())
+}
+
+fn validate_code(code: &str) -> Result<(), AppError> {
+    let code = code.trim();
+    if code.is_empty() || code.chars().count() > CODE_MAX {
+        return Err(AppError::BadRequest(format!(
+            "角色编码长度须为 1-{CODE_MAX} 位"
+        )));
+    }
+    let mut chars = code.chars();
+    let first = chars.next().unwrap_or('_');
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err(AppError::BadRequest(
+            "角色编码只能由小写字母、数字与下划线组成".into(),
+        ));
+    }
+    if !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_') {
+        return Err(AppError::BadRequest(
+            "角色编码只能由小写字母、数字与下划线组成".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<(), AppError> {
+    if name.trim().is_empty() {
+        return Err(AppError::BadRequest("角色名称不能为空".into()));
+    }
+    if name.trim().chars().count() > NAME_MAX {
+        return Err(AppError::BadRequest(format!(
+            "角色名称长度不能超过 {NAME_MAX} 个字符"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_status(status: i16) -> Result<(), AppError> {
+    if status != 0 && status != 1 {
+        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+    }
+    Ok(())
+}
+
+fn validate_remark(remark: Option<&str>) -> Result<(), AppError> {
+    if remark
+        .map(str::trim)
+        .is_some_and(|text| text.chars().count() > REMARK_MAX)
+    {
+        return Err(AppError::BadRequest(format!(
+            "备注长度不能超过 {REMARK_MAX} 个字符"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_optional(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(code: &str, name: &str, data_scope: &str) -> RoleDraft {
+        RoleDraft {
+            code: code.into(),
+            name: name.into(),
+            data_scope: data_scope.into(),
+            status: 1,
+            remark: None,
+        }
+    }
+
+    fn menu(id: i64, pid: Option<i64>, kind: &str) -> Menu {
+        Menu {
+            id,
+            pid,
+            kind: kind.into(),
+            name: format!("m{id}"),
+            title: format!("M{id}"),
+            path: None,
+            component_path: None,
+            icon: None,
+            sort: 0,
+            tool_id: None,
+            meta: serde_json::json!({}),
+            status: 1,
+        }
+    }
+
+    #[test]
+    fn role_code_rules() {
+        assert!(validate_role(&draft("ops_manager", "运营", "dept")).is_ok());
+        assert!(validate_role(&draft("Ops", "运营", "dept")).is_err());
+        assert!(validate_role(&draft("ops-manager", "运营", "dept")).is_err());
+        assert!(validate_role(&draft("", "运营", "dept")).is_err());
+    }
+
+    #[test]
+    fn role_data_scope_and_status_rules() {
+        assert!(validate_role(&draft("ops", "运营", "dept_and_children")).is_ok());
+        assert!(validate_role(&draft("ops", "运营", "everything")).is_err());
+        let mut value = draft("ops", "运营", "self");
+        value.status = 3;
+        assert!(validate_role(&value).is_err());
+    }
+
+    #[test]
+    fn builds_menu_tree_with_buttons() {
+        let mut button = menu(3, Some(2), "button");
+        button.tool_id = Some(9);
+        let tree = build_menu_tree(vec![menu(1, None, "dir"), menu(2, Some(1), "menu"), button]);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].children[0].tool_id, Some(9));
+    }
+
+    #[test]
+    fn includes_all_ancestors_of_kept_nodes() {
+        let all = vec![
+            menu(1, None, "dir"),
+            menu(2, Some(1), "menu"),
+            menu(3, Some(2), "button"),
+            menu(4, None, "dir"),
+        ];
+        let keep: HashSet<i64> = [3, 4].into_iter().collect();
+        let result = include_ancestors(&all, &keep);
+        assert_eq!(result, [1, 2, 3, 4].into_iter().collect());
+    }
+}
