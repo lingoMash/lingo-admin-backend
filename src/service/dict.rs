@@ -1,5 +1,6 @@
-use crate::domain::{DictEntry, DictItem, DictRepository, DictType};
+use crate::domain::{DictEntry, DictItem, DictRepository, DictType, ToolRepository};
 use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool};
 
 /// 字典类型新增/编辑草稿。
 #[derive(Debug, Clone)]
@@ -24,18 +25,34 @@ pub struct DictItemDraft {
 /// 字典领域服务：集中承载字典编码、状态、排序与唯一性规则。
 pub struct DictService<'a> {
     dicts: &'a dyn DictRepository,
+    tools: &'a dyn ToolRepository,
 }
 
 impl<'a> DictService<'a> {
-    pub fn new(dicts: &'a dyn DictRepository) -> Self {
-        Self { dicts }
+    pub fn new(dicts: &'a dyn DictRepository, tools: &'a dyn ToolRepository) -> Self {
+        Self { dicts, tools }
     }
 
-    pub async fn list_types(&self) -> anyhow::Result<Vec<DictType>> {
-        self.dicts.list_dict_types().await
+    pub async fn list_types(&self, caller: &CallerContext) -> Result<Vec<DictType>, AppError> {
+        ensure_tool(caller, self.tools, "dict.type.list").await?;
+        Ok(self.dicts.list_dict_types().await?)
     }
 
-    pub async fn create_type(&self, draft: &DictTypeDraft) -> Result<DictType, AppError> {
+    /// 按 id 查询字典类型详情。
+    pub async fn get_type(&self, caller: &CallerContext, id: i64) -> Result<DictType, AppError> {
+        ensure_tool(caller, self.tools, "dict.type.get").await?;
+        self.dicts
+            .find_dict_type(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
+    }
+
+    pub async fn create_type(
+        &self,
+        caller: &CallerContext,
+        draft: &DictTypeDraft,
+    ) -> Result<DictType, AppError> {
+        ensure_tool(caller, self.tools, "dict.type.create").await?;
         let code = validate_code(&draft.code)?;
         let name = validate_required(&draft.name, "字典名称")?;
         validate_status(draft.status)?;
@@ -50,7 +67,13 @@ impl<'a> DictService<'a> {
             .await?)
     }
 
-    pub async fn update_type(&self, id: i64, draft: &DictTypeDraft) -> Result<DictType, AppError> {
+    pub async fn update_type(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        draft: &DictTypeDraft,
+    ) -> Result<DictType, AppError> {
+        ensure_tool(caller, self.tools, "dict.type.update").await?;
         let name = validate_required(&draft.name, "字典名称")?;
         validate_status(draft.status)?;
 
@@ -60,7 +83,8 @@ impl<'a> DictService<'a> {
             .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
     }
 
-    pub async fn delete_type(&self, id: i64) -> Result<(), AppError> {
+    pub async fn delete_type(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "dict.type.delete").await?;
         if !self.dicts.delete_dict_type(id).await? {
             return Err(AppError::NotFound("字典类型不存在".into()));
         }
@@ -79,14 +103,24 @@ impl<'a> DictService<'a> {
         Ok(self.dicts.list_enabled_dict_items(code).await?)
     }
 
-    pub async fn list_items(&self, type_id: i64) -> Result<Vec<DictItem>, AppError> {
+    pub async fn list_items(
+        &self,
+        caller: &CallerContext,
+        type_id: i64,
+    ) -> Result<Vec<DictItem>, AppError> {
+        ensure_tool(caller, self.tools, "dict.item.list").await?;
         if self.dicts.find_dict_type(type_id).await?.is_none() {
             return Err(AppError::NotFound("字典类型不存在".into()));
         }
         Ok(self.dicts.list_dict_items(type_id).await?)
     }
 
-    pub async fn create_item(&self, draft: &DictItemDraft) -> Result<DictItem, AppError> {
+    pub async fn create_item(
+        &self,
+        caller: &CallerContext,
+        draft: &DictItemDraft,
+    ) -> Result<DictItem, AppError> {
+        ensure_tool(caller, self.tools, "dict.item.create").await?;
         let label = validate_required(&draft.label, "字典标签")?;
         let value = validate_required(&draft.value, "字典值")?;
         validate_status(draft.status)?;
@@ -116,7 +150,13 @@ impl<'a> DictService<'a> {
             .await?)
     }
 
-    pub async fn update_item(&self, id: i64, draft: &DictItemDraft) -> Result<DictItem, AppError> {
+    pub async fn update_item(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        draft: &DictItemDraft,
+    ) -> Result<DictItem, AppError> {
+        ensure_tool(caller, self.tools, "dict.item.update").await?;
         let label = validate_required(&draft.label, "字典标签")?;
         let value = validate_required(&draft.value, "字典值")?;
         validate_status(draft.status)?;
@@ -143,7 +183,8 @@ impl<'a> DictService<'a> {
             .ok_or_else(|| AppError::NotFound("字典项不存在".into()))
     }
 
-    pub async fn delete_item(&self, id: i64) -> Result<(), AppError> {
+    pub async fn delete_item(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "dict.item.delete").await?;
         if !self.dicts.delete_dict_item(id).await? {
             return Err(AppError::NotFound("字典项不存在".into()));
         }
@@ -229,5 +270,97 @@ mod tests {
             validate_required("   ", "标签"),
             Err(AppError::BadRequest(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::domain::{ScopeCondition, ToolRepository};
+    use crate::infra::db::{PgStore, test_db};
+
+    fn caller(user_id: i64) -> CallerContext {
+        CallerContext {
+            user_id,
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::Empty,
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 0,
+        }
+    }
+
+    fn type_draft(id: i64) -> DictTypeDraft {
+        DictTypeDraft {
+            code: format!("pg_dict_{id}"),
+            name: "授权测试字典".into(),
+            status: 1,
+            remark: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dict_writes_require_tool_grant() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = DictService::new(&store, &store);
+
+        // 无任何授权：默认拒绝
+        let outsider = caller(ids.next_id().unwrap());
+        let draft = type_draft(ids.next_id().unwrap());
+        assert!(matches!(
+            service.create_type(&outsider, &draft).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // 授予 dict.type.create：可新增但不可删除
+        let creator_id = test_db::user_with_tools(&pool, &ids, &["dict.type.create"]).await;
+        let creator = caller(creator_id);
+        let created = service.create_type(&creator, &draft).await.unwrap();
+        assert!(matches!(
+            service.delete_type(&creator, created.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // 授予 dict.type.delete：可删除
+        let deleter_id = test_db::user_with_tools(&pool, &ids, &["dict.type.delete"]).await;
+        let deleter = caller(deleter_id);
+        service.delete_type(&deleter, created.id).await.unwrap();
+
+        // profile 工具清单与授权判定同源
+        let creator_tools: Vec<String> = store
+            .list_for_user(creator_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(creator_tools, ["dict.type.create"]);
+        let deleter_tools: Vec<String> = store
+            .list_for_user(deleter_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(deleter_tools, ["dict.type.delete"]);
+
+        // super 跳过授权判定
+        let super_caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let super_draft = type_draft(ids.next_id().unwrap());
+        service
+            .create_type(&super_caller, &super_draft)
+            .await
+            .unwrap();
     }
 }

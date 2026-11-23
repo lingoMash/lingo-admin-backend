@@ -20,6 +20,6 @@ pub use role::{Role, RoleGrants, RoleInput, RoleRepository, UserRole};
 pub use scope::ScopeCondition;
 pub use tool::{Tool, ToolQuery, ToolRegistryEntry, ToolRepository, ToolSpec, plan_reconcile};
 pub use user::{
-    User, UserCreateInput, UserPage, UserPageQuery, UserProfileInput, UserRepository,
-    UserUpdateInput,
+    User, UserAuthState, UserCreateInput, UserPage, UserPageQuery, UserProfileInput,
+    UserRepository, UserUpdateInput,
 };

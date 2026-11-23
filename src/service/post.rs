@@ -25,9 +25,19 @@ impl<'a> PostService<'a> {
         Self { posts, tools }
     }
 
-    /// 岗位清单：公共数据，全部调用者可见（新增用户时选择岗位）。
-    pub async fn list(&self) -> anyhow::Result<Vec<Post>> {
-        self.posts.list_all().await
+    /// 岗位清单：公共数据，需岗位读取工具授权。
+    pub async fn list(&self, caller: &CallerContext) -> Result<Vec<Post>, AppError> {
+        ensure_tool(caller, self.tools, "post.list").await?;
+        Ok(self.posts.list_all().await?)
+    }
+
+    /// 按 id 查询岗位详情。
+    pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<Post, AppError> {
+        ensure_tool(caller, self.tools, "post.get").await?;
+        self.posts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("岗位不存在".into()))
     }
 
     pub async fn create(

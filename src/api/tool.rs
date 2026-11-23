@@ -123,6 +123,8 @@ pub async fn invoke(
         menus: state.repos.menus.as_ref(),
         depts: state.repos.depts.as_ref(),
         posts: state.repos.posts.as_ref(),
+        dicts: state.repos.dicts.as_ref(),
+        logs: state.repos.logs.as_ref(),
         audit: state.audit.as_ref(),
     };
     let result = gateway.invoke(&caller, &name, &params).await?;
@@ -155,6 +157,8 @@ pub async fn test(
         menus: state.repos.menus.as_ref(),
         depts: state.repos.depts.as_ref(),
         posts: state.repos.posts.as_ref(),
+        dicts: state.repos.dicts.as_ref(),
+        logs: state.repos.logs.as_ref(),
         audit: state.audit.as_ref(),
     };
     let result = gateway.invoke(&caller, &tool.name, &params).await?;

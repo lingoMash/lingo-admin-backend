@@ -36,6 +36,9 @@ pub struct Claims {
     pub name: String,
     /// access | refresh
     pub typ: String,
+    /// 令牌版本：与用户当前 token_version 不一致即失效
+    #[serde(default)]
+    pub ver: i64,
     pub jti: String,
     pub iat: i64,
     pub exp: i64,
@@ -63,14 +66,27 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 }
 
 /// 签发 access + refresh 双令牌
-pub fn issue_pair(cfg: &AuthConfig, uid: i64, user_name: &str) -> anyhow::Result<TokenPair> {
+pub fn issue_pair(
+    cfg: &AuthConfig,
+    uid: i64,
+    user_name: &str,
+    token_version: i64,
+) -> anyhow::Result<TokenPair> {
     Ok(TokenPair {
-        access_token: issue(cfg, uid, user_name, "access", cfg.access_ttl_minutes * 60)?,
+        access_token: issue(
+            cfg,
+            uid,
+            user_name,
+            "access",
+            token_version,
+            cfg.access_ttl_minutes * 60,
+        )?,
         refresh_token: issue(
             cfg,
             uid,
             user_name,
             "refresh",
+            token_version,
             cfg.refresh_ttl_days * 24 * 3600,
         )?,
     })
@@ -81,6 +97,7 @@ fn issue(
     uid: i64,
     user_name: &str,
     typ: &str,
+    token_version: i64,
     ttl_seconds: i64,
 ) -> anyhow::Result<String> {
     let now = Utc::now().timestamp();
@@ -88,6 +105,7 @@ fn issue(
         uid,
         name: user_name.to_string(),
         typ: typ.to_string(),
+        ver: token_version,
         jti: Uuid::new_v4().to_string(),
         iat: now,
         exp: now + ttl_seconds,
@@ -154,9 +172,23 @@ pub async fn guard(
         return Err(AppError::Unauthorized("令牌已失效".into()));
     }
 
+    // 账号被删除、停用或令牌版本已提升时，立即失效
+    let auth = state
+        .repos
+        .users
+        .auth_state(claims.uid)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+    if auth.status != 1 {
+        return Err(AppError::Unauthorized("账号已禁用".into()));
+    }
+    if claims.ver != auth.token_version {
+        return Err(AppError::Unauthorized("令牌已失效，请重新登录".into()));
+    }
+
     req.extensions_mut().insert(CurrentUser {
         id: claims.uid,
-        user_name: claims.name,
+        user_name: auth.user_name,
         jti: claims.jti,
         exp: claims.exp,
     });

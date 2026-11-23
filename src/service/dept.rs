@@ -41,6 +41,7 @@ impl<'a> DeptService<'a> {
 
     /// 调用者可见的部门树：super 全量，其余为自身部门子树。
     pub async fn tree(&self, caller: &CallerContext) -> Result<Vec<DeptNode>, AppError> {
+        ensure_tool(caller, self.tools, "dept.list").await?;
         let depts = if caller.is_super {
             self.depts.list_all().await?
         } else {
@@ -50,6 +51,20 @@ impl<'a> DeptService<'a> {
             }
         };
         Ok(build_dept_tree(depts))
+    }
+
+    /// 按 id 查询部门：越出调用者子树按不存在处理。
+    pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<Dept, AppError> {
+        ensure_tool(caller, self.tools, "dept.get").await?;
+        let dept = self
+            .depts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("部门不存在".into()))?;
+        if !in_dept_subtree(caller, dept.id) {
+            return Err(AppError::NotFound("部门不存在".into()));
+        }
+        Ok(dept)
     }
 
     pub async fn create(
@@ -118,6 +133,16 @@ impl<'a> DeptService<'a> {
             ));
         }
         if !self.depts.delete(id).await? {
+            if self.depts.count_children(id).await? > 0 {
+                return Err(AppError::BadRequest(
+                    "该部门存在下级节点，请先移除下级节点".into(),
+                ));
+            }
+            if self.depts.count_users(id).await? > 0 {
+                return Err(AppError::BadRequest(
+                    "该部门下仍有用户（含已删除账号），请先调整用户归属".into(),
+                ));
+            }
             return Err(AppError::NotFound("部门不存在".into()));
         }
         Ok(())

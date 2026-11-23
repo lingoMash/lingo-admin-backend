@@ -220,11 +220,28 @@ impl RoleRepository for PgStore {
     }
 
     async fn delete(&self, id: i64) -> anyhow::Result<bool> {
-        let result = sqlx::query("DELETE FROM sys_role WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query(
+            "DELETE FROM sys_role r
+             WHERE r.id = $1
+               AND NOT EXISTS (SELECT 1 FROM sys_user_role ur WHERE ur.role_id = r.id)",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn count_active_supers(&self) -> anyhow::Result<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(DISTINCT u.id)
+             FROM sys_user u
+             JOIN sys_user_role ur ON ur.user_id = u.id
+             JOIN sys_role r ON r.id = ur.role_id
+             WHERE r.code = 'super' AND u.deleted_at IS NULL AND u.status = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     async fn grants(&self, role_id: i64) -> anyhow::Result<RoleGrants> {

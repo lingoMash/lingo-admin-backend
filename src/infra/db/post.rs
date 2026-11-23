@@ -140,7 +140,7 @@ impl PostRepository for PgStore {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() > 0)
+        Ok(result.rows_affected() == 1)
     }
 }
 

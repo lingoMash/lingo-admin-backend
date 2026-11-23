@@ -33,6 +33,83 @@ pub fn snowflake() -> Arc<Snowflake> {
     Arc::new(Snowflake::new(worker, 0).expect("测试雪花节点配置非法"))
 }
 
+/// 确保工具处于注册态；历史对账可能把同名工具停用。
+pub async fn ensure_tools_registered(pool: &PgPool, tools: &[&str]) {
+    for tool in tools {
+        let restored = sqlx::query(
+            "UPDATE sys_tool SET status = 'registered', updated_at = now() WHERE name = $1",
+        )
+        .bind(*tool)
+        .execute(pool)
+        .await
+        .expect("恢复测试工具注册状态");
+        assert_eq!(restored.rows_affected(), 1, "工具 {tool} 应已在注册表中");
+    }
+}
+
+/// 插入一个仅授予指定工具的普通用户，返回用户 id。
+///
+/// 工具需已由迁移或启动对账登记；未登记视为用例前置条件缺失，直接失败。
+pub async fn user_with_tools(pool: &PgPool, ids: &Snowflake, tools: &[&str]) -> i64 {
+    let dept_id = ids.next_id().expect("生成部门 id");
+    sqlx::query(
+        "INSERT INTO sys_dept (id, pid, name, sort, status, ancestors)
+         VALUES ($1, NULL, $2, 0, 1, '0')",
+    )
+    .bind(dept_id)
+    .bind(format!("测试部门{dept_id}"))
+    .execute(pool)
+    .await
+    .expect("插入测试部门");
+
+    let user_id = ids.next_id().expect("生成用户 id");
+    sqlx::query(
+        "INSERT INTO sys_user (id, dept_id, user_name, password_hash, status, create_by)
+         VALUES ($1, $2, $3, 'x', 1, $1)",
+    )
+    .bind(user_id)
+    .bind(dept_id)
+    .bind(format!("pg_user_{user_id}"))
+    .execute(pool)
+    .await
+    .expect("插入测试用户");
+
+    let role_id = ids.next_id().expect("生成角色 id");
+    sqlx::query(
+        "INSERT INTO sys_role (id, code, name, data_scope, status)
+         VALUES ($1, $2, '授权测试角色', 'self', 1)",
+    )
+    .bind(role_id)
+    .bind(format!("pg_role_{role_id}"))
+    .execute(pool)
+    .await
+    .expect("插入测试角色");
+
+    sqlx::query("INSERT INTO sys_user_role (user_id, role_id) VALUES ($1, $2)")
+        .bind(user_id)
+        .bind(role_id)
+        .execute(pool)
+        .await
+        .expect("绑定用户角色");
+
+    ensure_tools_registered(pool, tools).await;
+
+    for tool in tools {
+        let result = sqlx::query(
+            "INSERT INTO sys_role_tool (role_id, tool_id)
+             SELECT $1, id FROM sys_tool WHERE name = $2",
+        )
+        .bind(role_id)
+        .bind(*tool)
+        .execute(pool)
+        .await
+        .expect("授予测试工具");
+        assert_eq!(result.rows_affected(), 1, "工具 {tool} 应已在注册表中");
+    }
+
+    user_id
+}
+
 fn test_database_url() -> Option<String> {
     if let Ok(url) = std::env::var("TEST_DATABASE_URL")
         && !url.is_empty()

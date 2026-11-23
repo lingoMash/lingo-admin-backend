@@ -288,10 +288,15 @@ impl DeptRepository for PgStore {
     }
 
     async fn delete(&self, id: i64) -> anyhow::Result<bool> {
-        let result = sqlx::query("DELETE FROM sys_dept WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query(
+            "DELETE FROM sys_dept d
+             WHERE d.id = $1
+               AND NOT EXISTS (SELECT 1 FROM sys_dept c WHERE c.pid = d.id)
+               AND NOT EXISTS (SELECT 1 FROM sys_user u WHERE u.dept_id = d.id)",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 }

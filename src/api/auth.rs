@@ -91,7 +91,18 @@ pub async fn login(
     )
     .await;
 
-    let tokens = issue_pair(&state.config.auth, user.id, &user.user_name)?;
+    let auth = state
+        .repos
+        .users
+        .auth_state(user.id)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+    let tokens = issue_pair(
+        &state.config.auth,
+        user.id,
+        &user.user_name,
+        auth.token_version,
+    )?;
     let mut payload = profile_payload(&state, &user).await?;
     if let Value::Object(map) = &mut payload {
         map.insert("accessToken".into(), json!(tokens.access_token));
@@ -139,18 +150,26 @@ pub async fn refresh(
         return Err(AppError::Unauthorized("刷新令牌已失效".into()));
     }
 
-    let user = state
+    let auth = state
         .repos
         .users
-        .find_by_id(claims.uid)
+        .auth_state(claims.uid)
         .await?
         .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
-    if user.status != 1 {
+    if auth.status != 1 {
         return Err(AppError::Forbidden("账号已禁用".into()));
+    }
+    if claims.ver != auth.token_version {
+        return Err(AppError::Unauthorized("令牌已失效，请重新登录".into()));
     }
 
     revoke(&state, &claims.jti, claims.exp).await?;
-    let tokens = issue_pair(&state.config.auth, user.id, &user.user_name)?;
+    let tokens = issue_pair(
+        &state.config.auth,
+        claims.uid,
+        &auth.user_name,
+        auth.token_version,
+    )?;
     Ok(Json(ApiResponse::ok(json!({
         "accessToken": tokens.access_token,
         "refreshToken": tokens.refresh_token,

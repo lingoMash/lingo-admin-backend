@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 use crate::domain::{Menu, MenuInput, MenuRepository, ToolRepository};
 use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool};
 
 /// 菜单写操作的业务草稿：由接口层反序列化后传入，服务层负责校验与落库。
 #[derive(Debug, Clone)]
@@ -30,16 +31,37 @@ impl<'a> MenuService<'a> {
         Self { menus, tools }
     }
 
-    pub async fn list(&self) -> anyhow::Result<Vec<Menu>> {
-        self.menus.list_menus().await
+    pub async fn list(&self, caller: &CallerContext) -> Result<Vec<Menu>, AppError> {
+        ensure_tool(caller, self.tools, "menu.list").await?;
+        Ok(self.menus.list_menus().await?)
     }
 
-    pub async fn create(&self, draft: &MenuDraft) -> Result<Menu, AppError> {
+    /// 按 id 查询菜单节点。
+    pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<Menu, AppError> {
+        ensure_tool(caller, self.tools, "menu.get").await?;
+        self.menus
+            .find_menu(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))
+    }
+
+    pub async fn create(
+        &self,
+        caller: &CallerContext,
+        draft: &MenuDraft,
+    ) -> Result<Menu, AppError> {
+        ensure_tool(caller, self.tools, "menu.create").await?;
         let input = self.build_input(draft, None).await?;
         Ok(self.menus.create_menu(&input).await?)
     }
 
-    pub async fn update(&self, id: i64, draft: &MenuDraft) -> Result<Menu, AppError> {
+    pub async fn update(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        draft: &MenuDraft,
+    ) -> Result<Menu, AppError> {
+        ensure_tool(caller, self.tools, "menu.update").await?;
         let existing = self
             .menus
             .find_menu(id)
@@ -61,7 +83,8 @@ impl<'a> MenuService<'a> {
             .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))
     }
 
-    pub async fn delete(&self, id: i64) -> Result<(), AppError> {
+    pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "menu.delete").await?;
         if self.menus.find_menu(id).await?.is_none() {
             return Err(AppError::NotFound("菜单节点不存在".into()));
         }
@@ -284,5 +307,120 @@ mod tests {
         draft.kind = "menu".into();
         draft.status = 2;
         assert!(validate_menu_shape(&draft).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::domain::{ScopeCondition, ToolRepository};
+    use crate::infra::db::{PgStore, test_db};
+
+    fn caller(user_id: i64) -> CallerContext {
+        CallerContext {
+            user_id,
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::Empty,
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 0,
+        }
+    }
+
+    fn dir_draft(id: i64) -> MenuDraft {
+        MenuDraft {
+            pid: None,
+            kind: "dir".into(),
+            name: format!("pg_menu_{id}"),
+            title: "授权测试目录".into(),
+            path: Some(format!("/pg/{id}")),
+            component_path: None,
+            icon: None,
+            sort: 0,
+            tool_id: None,
+            meta: None,
+            status: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn menu_writes_require_tool_grant() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = MenuService::new(&store, &store);
+
+        // 无任何授权：默认拒绝
+        let outsider = caller(ids.next_id().unwrap());
+        let draft = dir_draft(ids.next_id().unwrap());
+        assert!(matches!(
+            service.create(&outsider, &draft).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // 授予 menu.create：可新增但不可删除
+        let creator_id = test_db::user_with_tools(&pool, &ids, &["menu.create"]).await;
+        let creator = caller(creator_id);
+        let created = service.create(&creator, &draft).await.unwrap();
+        assert!(matches!(
+            service.delete(&creator, created.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // 授予 menu.delete：可删除
+        let deleter_id = test_db::user_with_tools(&pool, &ids, &["menu.delete"]).await;
+        let deleter = caller(deleter_id);
+        service.delete(&deleter, created.id).await.unwrap();
+
+        // profile 工具清单与授权判定同源：各自只看到被授予的工具
+        let creator_tools: Vec<String> = store
+            .list_for_user(creator_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(creator_tools, ["menu.create"]);
+        let deleter_tools: Vec<String> = store
+            .list_for_user(deleter_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(deleter_tools, ["menu.delete"]);
+
+        // super 跳过授权判定
+        let super_caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let super_draft = dir_draft(ids.next_id().unwrap());
+        service.create(&super_caller, &super_draft).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn menu_list_requires_tool_grant() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = MenuService::new(&store, &store);
+
+        let outsider = caller(ids.next_id().unwrap());
+        assert!(matches!(
+            service.list(&outsider).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        let reader = caller(test_db::user_with_tools(&pool, &ids, &["menu.list"]).await);
+        assert!(service.list(&reader).await.is_ok());
     }
 }

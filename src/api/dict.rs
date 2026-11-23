@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::CurrentUser;
 use crate::domain::{DictItem, DictType};
 use crate::error::AppError;
 use crate::service::dict::{DictItemDraft, DictService, DictTypeDraft};
@@ -81,13 +82,17 @@ fn default_status() -> i16 {
     1
 }
 
+fn dict_service(state: &AppState) -> DictService<'_> {
+    DictService::new(state.repos.dicts.as_ref(), state.repos.tools.as_ref())
+}
+
 /// 字典类型列表：GET /api/v1/system/dict-types
 pub async fn list_types(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let types = DictService::new(state.repos.dicts.as_ref())
-        .list_types()
-        .await?;
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let types = dict_service(&state).list_types(&caller).await?;
     let list: Vec<Value> = types.into_iter().map(dict_type_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
@@ -95,10 +100,12 @@ pub async fn list_types(
 /// 新增字典类型：POST /api/v1/system/dict-types
 pub async fn create_type(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Json(req): Json<DictTypeRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let created = DictService::new(state.repos.dicts.as_ref())
-        .create_type(&req.into_draft())
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let created = dict_service(&state)
+        .create_type(&caller, &req.into_draft())
         .await?;
     Ok(Json(ApiResponse::ok(dict_type_json(created))))
 }
@@ -106,11 +113,13 @@ pub async fn create_type(
 /// 编辑字典类型：PUT /api/v1/system/dict-types/{id}
 pub async fn update_type(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Path(id): Path<i64>,
     Json(req): Json<DictTypeRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let updated = DictService::new(state.repos.dicts.as_ref())
-        .update_type(id, &req.into_draft())
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let updated = dict_service(&state)
+        .update_type(&caller, id, &req.into_draft())
         .await?;
     Ok(Json(ApiResponse::ok(dict_type_json(updated))))
 }
@@ -118,19 +127,17 @@ pub async fn update_type(
 /// 删除字典类型（级联删除字典项）：DELETE /api/v1/system/dict-types/{id}
 pub async fn delete_type(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    DictService::new(state.repos.dicts.as_ref())
-        .delete_type(id)
-        .await?;
+    let caller = super::resolve_caller(&state, current.id).await?;
+    dict_service(&state).delete_type(&caller, id).await?;
     Ok(Json(ApiResponse::ok(json!(null))))
 }
 
 /// 全部启用字典（按字典编码聚合）：GET /api/v1/system/dicts/bundle
 pub async fn bundle(State(state): State<AppState>) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let entries = DictService::new(state.repos.dicts.as_ref())
-        .list_enabled_entries()
-        .await?;
+    let entries = dict_service(&state).list_enabled_entries().await?;
     let mut bundle: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for entry in entries {
         bundle
@@ -146,7 +153,7 @@ pub async fn list_by_code(
     State(state): State<AppState>,
     Query(query): Query<DictQuery>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let items = DictService::new(state.repos.dicts.as_ref())
+    let items = dict_service(&state)
         .list_by_code(query.code.as_deref())
         .await?;
     let list: Vec<Value> = items.into_iter().map(dict_item_json).collect();
@@ -156,14 +163,14 @@ pub async fn list_by_code(
 /// 管理端字典项列表：GET /api/v1/system/dict-items?typeId=1
 pub async fn list_items(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Query(query): Query<DictItemQuery>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
     let type_id = query
         .type_id
         .ok_or_else(|| AppError::BadRequest("字典类型 id 不能为空".into()))?;
-    let items = DictService::new(state.repos.dicts.as_ref())
-        .list_items(type_id)
-        .await?;
+    let items = dict_service(&state).list_items(&caller, type_id).await?;
     let list: Vec<Value> = items.into_iter().map(dict_item_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
@@ -171,10 +178,12 @@ pub async fn list_items(
 /// 新增字典项：POST /api/v1/system/dict-items
 pub async fn create_item(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Json(req): Json<DictItemRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let created = DictService::new(state.repos.dicts.as_ref())
-        .create_item(&req.into_draft())
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let created = dict_service(&state)
+        .create_item(&caller, &req.into_draft())
         .await?;
     Ok(Json(ApiResponse::ok(dict_item_json(created))))
 }
@@ -182,11 +191,13 @@ pub async fn create_item(
 /// 编辑字典项：PUT /api/v1/system/dict-items/{id}
 pub async fn update_item(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Path(id): Path<i64>,
     Json(req): Json<DictItemRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let updated = DictService::new(state.repos.dicts.as_ref())
-        .update_item(id, &req.into_draft())
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let updated = dict_service(&state)
+        .update_item(&caller, id, &req.into_draft())
         .await?;
     Ok(Json(ApiResponse::ok(dict_item_json(updated))))
 }
@@ -194,11 +205,11 @@ pub async fn update_item(
 /// 删除字典项：DELETE /api/v1/system/dict-items/{id}
 pub async fn delete_item(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    DictService::new(state.repos.dicts.as_ref())
-        .delete_item(id)
-        .await?;
+    let caller = super::resolve_caller(&state, current.id).await?;
+    dict_service(&state).delete_item(&caller, id).await?;
     Ok(Json(ApiResponse::ok(json!(null))))
 }
 

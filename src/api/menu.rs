@@ -1,10 +1,11 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::CurrentUser;
 use crate::domain::Menu;
 use crate::error::AppError;
 use crate::service::menu::{MenuDraft, MenuService};
@@ -59,9 +60,13 @@ fn default_status() -> i16 {
 }
 
 /// 菜单管理列表：GET /api/v1/system/menus（目录 / 菜单 / 按钮全量节点）
-pub async fn list(State(state): State<AppState>) -> Result<Json<ApiResponse<Value>>, AppError> {
+pub async fn list(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
     let menus = MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
-        .list()
+        .list(&caller)
         .await?;
     let list: Vec<Value> = menus.into_iter().map(menu_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
@@ -70,10 +75,12 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<ApiResponse<Valu
 /// 新增菜单节点：POST /api/v1/system/menus
 pub async fn create(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Json(req): Json<MenuRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
     let created = MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
-        .create(&req.into_draft())
+        .create(&caller, &req.into_draft())
         .await?;
     Ok(Json(ApiResponse::ok(menu_json(created))))
 }
@@ -81,11 +88,13 @@ pub async fn create(
 /// 编辑菜单节点：PUT /api/v1/system/menus/{id}
 pub async fn update(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Path(id): Path<i64>,
     Json(req): Json<MenuRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
     let updated = MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
-        .update(id, &req.into_draft())
+        .update(&caller, id, &req.into_draft())
         .await?;
     Ok(Json(ApiResponse::ok(menu_json(updated))))
 }
@@ -93,10 +102,12 @@ pub async fn update(
 /// 删除菜单节点：DELETE /api/v1/system/menus/{id}
 pub async fn delete(
     State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
     MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
-        .delete(id)
+        .delete(&caller, id)
         .await?;
     Ok(Json(ApiResponse::ok(json!(null))))
 }

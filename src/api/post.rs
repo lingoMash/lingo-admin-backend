@@ -39,10 +39,14 @@ fn default_status() -> i16 {
     1
 }
 
-/// 岗位清单（公共数据，供用户管理选择）：GET /api/v1/system/posts
-pub async fn list(State(state): State<AppState>) -> Result<Json<ApiResponse<Value>>, AppError> {
+/// 岗位清单（公共数据，需 post.list 授权）：GET /api/v1/system/posts
+pub async fn list(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
     let posts = PostService::new(state.repos.posts.as_ref(), state.repos.tools.as_ref())
-        .list()
+        .list(&caller)
         .await?;
     let data: Vec<Value> = posts.into_iter().map(post_json).collect();
     Ok(Json(ApiResponse::ok(json!(data))))

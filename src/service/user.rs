@@ -106,6 +106,7 @@ impl<'a> UserService<'a> {
         mut query: UserPageQuery,
         dept_id: Option<i64>,
     ) -> Result<UserPageView, AppError> {
+        ensure_tool(caller, self.tools, "user.list").await?;
         if let Some(dept_id) = dept_id {
             if self.depts.find(dept_id).await?.is_none() {
                 return Ok(UserPageView {
@@ -177,6 +178,30 @@ impl<'a> UserService<'a> {
         Ok(UserPageView {
             total: page.total,
             list,
+        })
+    }
+
+    /// 按 id 查询用户详情：读取叠加调用者范围条件，越界按不存在处理。
+    pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<UserListItem, AppError> {
+        ensure_tool(caller, self.tools, "user.get").await?;
+        let user = self
+            .users
+            .find_by_id_scoped(id, &caller.scope)
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+
+        let roles = self.roles.roles_of_users(&[id]).await?;
+        let dept_name = self.depts.find(user.dept_id).await?.map(|dept| dept.name);
+        let post_name = match user.post_id {
+            Some(post_id) => self.posts.find(post_id).await?.map(|post| post.name),
+            None => None,
+        };
+
+        Ok(UserListItem {
+            user,
+            dept_name,
+            post_name,
+            roles,
         })
     }
 
@@ -253,24 +278,26 @@ impl<'a> UserService<'a> {
             if id == caller.user_id && status == 0 {
                 return Err(AppError::BadRequest("不能禁用当前登录账号".into()));
             }
+            if status == 0 {
+                self.ensure_not_last_active_super(id).await?;
+            }
         }
 
         let mut role_ids = None;
         if let Some(submitted) = &draft.role_ids {
             let clean = clean_ids(submitted);
-            let current: Vec<i64> = {
-                let mut ids: Vec<i64> = self
-                    .roles
-                    .roles_of_user(id)
-                    .await?
-                    .into_iter()
-                    .map(|role| role.id)
-                    .collect();
-                ids.sort_unstable();
-                ids
-            };
+            let current_roles = self.roles.roles_of_user(id).await?;
+            let mut current: Vec<i64> = current_roles.iter().map(|role| role.id).collect();
+            current.sort_unstable();
             if clean != current {
                 self.ensure_roles_assignable(caller, &clean).await?;
+                if let Some(super_role) = current_roles
+                    .iter()
+                    .find(|role| role.code == SUPER_ROLE_CODE)
+                    && !clean.contains(&super_role.id)
+                {
+                    self.ensure_not_last_active_super(id).await?;
+                }
             }
             role_ids = Some(clean);
         }
@@ -286,6 +313,7 @@ impl<'a> UserService<'a> {
                     status: draft.status,
                 },
                 caller.user_id,
+                &caller.scope,
             )
             .await?
             .ok_or_else(|| AppError::Forbidden("无权修改该用户".into()))
@@ -305,7 +333,14 @@ impl<'a> UserService<'a> {
         if id == caller.user_id && status == 0 {
             return Err(AppError::BadRequest("不能禁用当前登录账号".into()));
         }
-        if !self.users.update_status(id, status, caller.user_id).await? {
+        if status == 0 {
+            self.ensure_not_last_active_super(id).await?;
+        }
+        if !self
+            .users
+            .update_status(id, status, caller.user_id, &caller.scope)
+            .await?
+        {
             return Err(AppError::Forbidden("无权修改该用户".into()));
         }
         Ok(())
@@ -317,7 +352,12 @@ impl<'a> UserService<'a> {
         if id == caller.user_id {
             return Err(AppError::BadRequest("不能删除当前登录账号".into()));
         }
-        if !self.users.soft_delete(id, caller.user_id).await? {
+        self.ensure_not_last_active_super(id).await?;
+        if !self
+            .users
+            .soft_delete(id, caller.user_id, &caller.scope)
+            .await?
+        {
             return Err(AppError::Forbidden("无权删除该用户".into()));
         }
         Ok(())
@@ -336,7 +376,7 @@ impl<'a> UserService<'a> {
         let password_hash = hash_password(password)?;
         if !self
             .users
-            .update_password(id, &password_hash, caller.user_id)
+            .update_password(id, &password_hash, caller.user_id, &caller.scope)
             .await?
         {
             return Err(AppError::Forbidden("无权修改该用户".into()));
@@ -344,7 +384,25 @@ impl<'a> UserService<'a> {
         Ok(())
     }
 
-    /// 校验目标用户存在、在数据范围内、具备工具授权且未触碰超管保护。
+    /// 目标当前是可用超管时，禁止把系统中的可用超管减到 0。
+    async fn ensure_not_last_active_super(&self, target_id: i64) -> Result<(), AppError> {
+        let target = self
+            .users
+            .find_by_id(target_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+        if target.status != 1 || !self.roles.has_role_code(target_id, SUPER_ROLE_CODE).await? {
+            return Ok(());
+        }
+        if self.roles.count_active_supers().await? <= 1 {
+            return Err(AppError::Forbidden(
+                "系统必须保留至少一个可用的超级管理员".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 校验目标用户存在、具备工具授权、在数据范围内、权限不高于调用者且未触碰超管保护。
     async fn ensure_can_manage(
         &self,
         caller: &CallerContext,
@@ -356,22 +414,47 @@ impl<'a> UserService<'a> {
             .await?
             .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
 
-        if self
-            .users
-            .find_by_id_scoped(target_id, &caller.scope)
-            .await?
-            .is_none()
-        {
-            return Err(AppError::Forbidden("无权操作该用户".into()));
-        }
-
         if !caller.is_super {
+            // 先判能力授权，避免无权用户通过错误差异探测目标是否存在/是否在范围内
             ensure_tool(caller, self.tools, tool_name).await?;
+            if self
+                .users
+                .find_by_id_scoped(target_id, &caller.scope)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::Forbidden("无权操作该用户".into()));
+            }
             if self.roles.has_role_code(target_id, SUPER_ROLE_CODE).await? {
                 return Err(AppError::Forbidden("无权修改超级管理员".into()));
             }
+            self.ensure_target_within_authority(caller, target_id)
+                .await?;
         }
 
+        Ok(())
+    }
+
+    /// 目标的有效角色必须都在调用者可分配范围内，防止低权限管理员接管高权限账号。
+    async fn ensure_target_within_authority(
+        &self,
+        caller: &CallerContext,
+        target_id: i64,
+    ) -> Result<(), AppError> {
+        if caller.is_super {
+            return Ok(());
+        }
+        let target_roles = self.roles.roles_of_user(target_id).await?;
+        if target_roles.is_empty() {
+            return Ok(());
+        }
+        let assignable = assignable_role_ids(self.roles, caller).await?;
+        if target_roles
+            .iter()
+            .any(|role| !assignable.contains(&role.id))
+        {
+            return Err(AppError::Forbidden("无权管理权限高于自己的用户".into()));
+        }
         Ok(())
     }
 
@@ -583,5 +666,207 @@ mod tests {
     fn clean_ids_dedups_and_sorts() {
         assert_eq!(clean_ids(&[3, 1, 3, 2]), vec![1, 2, 3]);
         assert_eq!(clean_ids(&[]), Vec::<i64>::new());
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::domain::ScopeCondition;
+    use crate::infra::db::{PgStore, test_db};
+
+    fn super_caller(user_id: i64) -> CallerContext {
+        CallerContext {
+            user_id,
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        }
+    }
+
+    async fn grant_super(pool: &sqlx::PgPool, user_id: i64) {
+        sqlx::query(
+            "INSERT INTO sys_user_role (user_id, role_id)
+             SELECT $1, id FROM sys_role WHERE code = 'super'
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_active_super_is_protected() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = UserService::new(&store, &store, &store, &store, &store);
+        let caller = super_caller(ids.next_id().unwrap());
+
+        let target = test_db::user_with_tools(&pool, &ids, &[]).await;
+        grant_super(&pool, target).await;
+
+        // 让目标成为唯一可用的超管：停用其它超管（含迁移种子与历史用例数据）。
+        sqlx::query(
+            "UPDATE sys_user SET status = 0, update_time = now()
+             WHERE deleted_at IS NULL AND status = 1 AND id <> $1
+               AND id IN (
+                   SELECT ur.user_id FROM sys_user_role ur
+                   JOIN sys_role r ON r.id = ur.role_id
+                   WHERE r.code = 'super'
+               )",
+        )
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(store.count_active_supers().await.unwrap(), 1);
+
+        // 删除、停用、移除 super 角色都必须被拒绝
+        assert!(matches!(
+            service.delete(&caller, target).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            service.update_status(&caller, target, 0).await,
+            Err(AppError::Forbidden(_))
+        ));
+        let edit = UserEditDraft {
+            profile: UserProfileInput::default(),
+            dept_id: None,
+            post_id: None,
+            role_ids: Some(Vec::new()),
+            status: None,
+        };
+        assert!(matches!(
+            service.update(&caller, target, &edit).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // 增加第二个可用超管后，原目标可以删除
+        let second = test_db::user_with_tools(&pool, &ids, &[]).await;
+        grant_super(&pool, second).await;
+        assert_eq!(store.count_active_supers().await.unwrap(), 2);
+        service.delete(&caller, target).await.unwrap();
+        assert_eq!(store.count_active_supers().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn cannot_manage_higher_privileged_target() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = UserService::new(&store, &store, &store, &store, &store);
+
+        let caller_id = test_db::user_with_tools(&pool, &ids, &["user.reset_password"]).await;
+        let target_id = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let (dept_id,): (i64,) = sqlx::query_as("SELECT dept_id FROM sys_user WHERE id = $1")
+            .bind(caller_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sys_user SET dept_id = $2 WHERE id = $1")
+            .bind(target_id)
+            .bind(dept_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let high_role = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_role (id, code, name, data_scope, status)
+             VALUES ($1, $2, '高权限测试', 'all', 1)",
+        )
+        .bind(high_role)
+        .bind(format!("pg_high_{high_role}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sys_user_role (user_id, role_id) VALUES ($1, $2)")
+            .bind(target_id)
+            .bind(high_role)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let caller = CallerContext {
+            user_id: caller_id,
+            dept_id: Some(dept_id),
+            is_super: false,
+            scope: ScopeCondition::Depts {
+                include_descendants: false,
+                ids: vec![dept_id],
+            },
+            dept_subtree: Some(vec![dept_id]),
+            scope_rank: 2,
+        };
+        assert!(matches!(
+            service.reset_password(&caller, target_id, "123456").await,
+            Err(AppError::Forbidden(ref message)) if message == "无权管理权限高于自己的用户"
+        ));
+
+        // 移除高权限角色后即可管理
+        sqlx::query("DELETE FROM sys_user_role WHERE user_id = $1 AND role_id = $2")
+            .bind(target_id)
+            .bind(high_role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        service
+            .reset_password(&caller, target_id, "123456")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_require_tool_grant() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = UserService::new(&store, &store, &store, &store, &store);
+        let query = UserPageQuery {
+            page: 1,
+            page_size: 10,
+            ..Default::default()
+        };
+
+        let no_tools = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let denied = CallerContext {
+            user_id: no_tools,
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::SelfOnly { user_id: no_tools },
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 1,
+        };
+        assert!(matches!(
+            service.page(&denied, query.clone(), None).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            service.get(&denied, no_tools).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        let reader = test_db::user_with_tools(&pool, &ids, &["user.list", "user.get"]).await;
+        let allowed = CallerContext {
+            user_id: reader,
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::SelfOnly { user_id: reader },
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 1,
+        };
+        assert!(service.page(&allowed, query, None).await.is_ok());
+        assert!(service.get(&allowed, reader).await.is_ok());
     }
 }

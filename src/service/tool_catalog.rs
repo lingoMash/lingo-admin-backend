@@ -260,13 +260,14 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "id": id_schema(),
+                    "typeId": id_schema(),
                     "label": {"type": "string"},
                     "value": {"type": "string"},
                     "sort": {"type": "integer"},
                     "status": {"type": "integer"},
                     "remark": {"type": "string"}
                 },
-                "required": ["id", "label", "value"]
+                "required": ["id", "typeId", "label", "value"]
             }),
         ),
         tool(
@@ -305,7 +306,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "status": {"type": "integer"},
                     "remark": {"type": "string"}
                 },
-                "required": ["id", "name"]
+                "required": ["id", "code", "name"]
             }),
         ),
         tool(
@@ -319,7 +320,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         tool(
             "role.grant",
-            "配置角色菜单与工具授权",
+            "配置角色菜单与工具授权（整组覆盖，提交空数组表示清空）",
             json!({
                 "type": "object",
                 "properties": {
@@ -327,7 +328,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "menuIds": id_array_schema(),
                     "toolIds": id_array_schema()
                 },
-                "required": ["id"]
+                "required": ["id", "menuIds", "toolIds"]
             }),
         ),
         tool(
@@ -388,7 +389,156 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["name"]
             }),
         ),
+        // 读取能力：list 取集合，get 取单条；跨模块 / 大模型取数依赖这些工具。
+        read_tool(
+            "user.list",
+            "分页查询用户（按调用者数据范围收窄）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "keyword": {"type": "string"},
+                    "status": {"type": "integer", "enum": [0, 1]},
+                    "deptId": id_schema()
+                }
+            }),
+        ),
+        read_tool(
+            "user.get",
+            "按 id 查询用户详情",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "role.list",
+            "查询调用者可见的角色清单（含授权数量）",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "role.get",
+            "按 id 查询角色详情",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "dept.list",
+            "查询调用者可见的部门树",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "dept.get",
+            "按 id 查询部门详情",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "post.list",
+            "查询岗位清单",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "post.get",
+            "按 id 查询岗位详情",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "menu.list",
+            "查询菜单节点清单（目录 / 菜单 / 按钮）",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "menu.get",
+            "按 id 查询菜单节点",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "dict.type.list",
+            "查询字典类型清单",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "dict.type.get",
+            "按 id 查询字典类型",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "dict.item.list",
+            "按字典类型 id 或字典编码查询字典项",
+            json!({
+                "type": "object",
+                "properties": {
+                    "typeId": id_schema(),
+                    "code": {"type": "string"}
+                }
+            }),
+        ),
+        read_tool(
+            "tool.get",
+            "按 id 查询工具详情（含 schema）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "log.login.list",
+            "分页查询登录日志（按调用者数据范围收窄）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "userName": {"type": "string"},
+                    "status": {"type": "integer", "enum": [0, 1]}
+                }
+            }),
+        ),
+        read_tool(
+            "log.oper.list",
+            "分页查询操作日志（按调用者数据范围收窄）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "operatorId": id_schema(),
+                    "module": {"type": "string"},
+                    "action": {"type": "string"}
+                }
+            }),
+        ),
     ]
+}
+
+/// 读取工具：同时面向接口与大模型，供跨模块先读后写。
+fn read_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
+    ToolSpec {
+        exposure: "both".to_string(),
+        ..tool(name, description, input_schema)
+    }
 }
 
 /// 雪花 id 入参：兼容数字与数字字符串（JSON 中大整数用字符串传递）。
@@ -418,6 +568,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -439,6 +591,21 @@ mod tests {
                 "工具 {} 的入参 schema 必须是对象",
                 tool.name
             );
+        }
+    }
+
+    #[test]
+    fn every_domain_exposes_list_and_get() {
+        let tools = catalog();
+        let names: HashSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        for domain in ["user", "role", "dept", "post", "menu", "dict.type", "tool"] {
+            let list = format!("{domain}.list");
+            let get = format!("{domain}.get");
+            assert!(names.contains(list.as_str()), "缺少 {list}");
+            assert!(names.contains(get.as_str()), "缺少 {get}");
+        }
+        for name in ["dict.item.list", "log.login.list", "log.oper.list"] {
+            assert!(names.contains(name), "缺少 {name}");
         }
     }
 }

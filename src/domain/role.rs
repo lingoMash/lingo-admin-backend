@@ -115,4 +115,7 @@ pub trait RoleRepository: Send + Sync {
 
     /// 角色已分配的用户数，删除前校验。
     async fn count_users(&self, role_id: i64) -> anyhow::Result<i64>;
+
+    /// 可用的超级管理员数量：未删除、启用且持有 super 角色。
+    async fn count_active_supers(&self) -> anyhow::Result<i64>;
 }

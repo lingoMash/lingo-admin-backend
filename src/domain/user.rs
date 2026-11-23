@@ -92,10 +92,24 @@ pub struct UserPageQuery {
     pub dept_ids: Option<Vec<i64>>,
 }
 
+/// 认证守卫所需的用户状态快照：只读未删除用户。
+#[derive(Debug, Clone)]
+pub struct UserAuthState {
+    /// 当前用户名（改名后旧令牌仍能取到最新值）
+    pub user_name: String,
+    /// 1 启用 / 0 禁用
+    pub status: i16,
+    /// 令牌版本：改密、启停、删除时递增
+    pub token_version: i64,
+}
+
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     /// 按用户名查找未删除用户。
     async fn find_by_username(&self, user_name: &str) -> anyhow::Result<Option<User>>;
+
+    /// 认证状态：用户不存在或已删除时返回 None。
+    async fn auth_state(&self, id: i64) -> anyhow::Result<Option<UserAuthState>>;
 
     /// 用户名是否已被占用（含已逻辑删除账号，避免与唯一约束冲突）。
     async fn user_name_taken(&self, user_name: &str) -> anyhow::Result<bool>;
@@ -122,25 +136,38 @@ pub trait UserRepository: Send + Sync {
 
     async fn assign_role_by_code(&self, user_id: i64, role_code: &str) -> anyhow::Result<()>;
 
-    /// 更新资料、部门、状态与角色（同一事务）；返回 None 表示目标不存在。
+    /// 更新资料、部门、状态与角色（同一事务，写入叠加范围条件）；返回 None 表示目标不存在或越权。
     async fn update(
         &self,
         id: i64,
         input: &UserUpdateInput,
         update_by: i64,
+        scope: &ScopeCondition,
     ) -> anyhow::Result<Option<User>>;
 
-    /// 更新密码哈希；返回是否命中目标行。
+    /// 更新密码哈希（写入叠加范围条件）；返回是否命中目标行。
     async fn update_password(
         &self,
         id: i64,
         password_hash: &str,
         update_by: i64,
+        scope: &ScopeCondition,
     ) -> anyhow::Result<bool>;
 
-    /// 更新启用状态。
-    async fn update_status(&self, id: i64, status: i16, update_by: i64) -> anyhow::Result<bool>;
+    /// 更新启用状态（写入叠加范围条件）。
+    async fn update_status(
+        &self,
+        id: i64,
+        status: i16,
+        update_by: i64,
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<bool>;
 
-    /// 逻辑删除：写入 deleted_at，账号立即不可登录。
-    async fn soft_delete(&self, id: i64, update_by: i64) -> anyhow::Result<bool>;
+    /// 逻辑删除：写入 deleted_at，账号立即不可登录（写入叠加范围条件）。
+    async fn soft_delete(
+        &self,
+        id: i64,
+        update_by: i64,
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<bool>;
 }

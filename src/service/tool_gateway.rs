@@ -4,17 +4,24 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::domain::{
-    DeptRepository, MenuRepository, OperLogEntry, PostRepository, RoleRepository, ToolQuery,
-    ToolRepository, UserRepository,
+    Dept, DeptRepository, DictItem, DictRepository, DictType, LogRepository, LoginLogQuery, Menu,
+    MenuRepository, OperLogEntry, OperLogQuery, Post, PostRepository, Role, RoleRepository,
+    ToolQuery, ToolRepository, UserPageQuery, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::audit::AuditService;
+use crate::service::dept::{DeptDraft, DeptNode, DeptService};
+use crate::service::dict::{DictItemDraft, DictService, DictTypeDraft};
 use crate::service::menu::{MenuDraft, MenuService};
 use crate::service::post::{PostDraft, PostService};
+use crate::service::role::{RoleConfigDraft, RoleDraft, RoleEditDraft, RoleService, RoleView};
 use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json};
-use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
+use crate::service::user::{
+    UserCreateDraft, UserEditDraft, UserListItem, UserPageView, UserService,
+};
 use crate::shared::id_json;
+use crate::shared::time::unix_millis;
 
 /// 审计接收端：网关只依赖写入能力，测试可替换为内存实现。
 #[async_trait]
@@ -46,6 +53,10 @@ pub struct ToolGateway<'a> {
     pub depts: &'a dyn DeptRepository,
     /// 岗位仓储：用户岗位校验与岗位管理
     pub posts: &'a dyn PostRepository,
+    /// 字典仓储：字典读取与配置
+    pub dicts: &'a dyn DictRepository,
+    /// 日志仓储：日志读取（写入走系统通道）
+    pub logs: &'a dyn LogRepository,
     /// 审计写入：成功与拒绝都留痕
     pub audit: &'a dyn AuditSink,
 }
@@ -222,7 +233,7 @@ impl ToolGateway<'_> {
             "menu.create" => {
                 let draft = menu_draft(params)?;
                 let menu = MenuService::new(self.menus, self.tools)
-                    .create(&draft)
+                    .create(caller, &draft)
                     .await?;
                 Ok(json!({ "id": id_json::id_text(menu.id) }))
             }
@@ -230,14 +241,143 @@ impl ToolGateway<'_> {
                 let id = required_id(params, "id")?;
                 let draft = menu_draft(params)?;
                 let menu = MenuService::new(self.menus, self.tools)
-                    .update(id, &draft)
+                    .update(caller, id, &draft)
                     .await?;
                 Ok(json!({ "id": id_json::id_text(menu.id) }))
             }
             "menu.delete" => {
                 let id = required_id(params, "id")?;
-                MenuService::new(self.menus, self.tools).delete(id).await?;
+                MenuService::new(self.menus, self.tools)
+                    .delete(caller, id)
+                    .await?;
                 Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "user.reset_password" => {
+                let id = required_id(params, "id")?;
+                let password = required_str(params, "password")?;
+                UserService::new(self.users, self.roles, self.tools, self.depts, self.posts)
+                    .reset_password(caller, id, &password)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "dept.create" => {
+                let draft = dept_draft(params)?;
+                let dept = DeptService::new(self.depts, self.tools)
+                    .create(caller, &draft)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(dept.id) }))
+            }
+            "dept.update" => {
+                let id = required_id(params, "id")?;
+                let draft = dept_draft(params)?;
+                DeptService::new(self.depts, self.tools)
+                    .update(caller, id, &draft)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "dept.delete" => {
+                let id = required_id(params, "id")?;
+                DeptService::new(self.depts, self.tools)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "dict.type.create" => {
+                let draft = dict_type_draft(params)?;
+                let entry = DictService::new(self.dicts, self.tools)
+                    .create_type(caller, &draft)
+                    .await?;
+                Ok(dict_type_json(&entry))
+            }
+            "dict.type.update" => {
+                let id = required_id(params, "id")?;
+                let draft = dict_type_draft(params)?;
+                let entry = DictService::new(self.dicts, self.tools)
+                    .update_type(caller, id, &draft)
+                    .await?;
+                Ok(dict_type_json(&entry))
+            }
+            "dict.type.delete" => {
+                let id = required_id(params, "id")?;
+                DictService::new(self.dicts, self.tools)
+                    .delete_type(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "dict.item.create" => {
+                let draft = dict_item_draft(params)?;
+                let item = DictService::new(self.dicts, self.tools)
+                    .create_item(caller, &draft)
+                    .await?;
+                Ok(dict_item_json(&item))
+            }
+            "dict.item.update" => {
+                let id = required_id(params, "id")?;
+                let draft = dict_item_draft(params)?;
+                let item = DictService::new(self.dicts, self.tools)
+                    .update_item(caller, id, &draft)
+                    .await?;
+                Ok(dict_item_json(&item))
+            }
+            "dict.item.delete" => {
+                let id = required_id(params, "id")?;
+                DictService::new(self.dicts, self.tools)
+                    .delete_item(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "role.create" => {
+                let draft = RoleDraft {
+                    code: required_str(params, "code")?,
+                    name: required_str(params, "name")?,
+                    data_scope: opt_str(params, "dataScope")?.unwrap_or_else(|| "self".to_string()),
+                    status: opt_i16(params, "status")?.unwrap_or(1),
+                    remark: opt_str(params, "remark")?,
+                };
+                let role = RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .create(caller, &draft, &RoleConfigDraft::default())
+                    .await?;
+                Ok(role_json(&role))
+            }
+            "role.update" => {
+                let id = required_id(params, "id")?;
+                let draft = RoleEditDraft {
+                    code: required_str(params, "code")?,
+                    name: required_str(params, "name")?,
+                    status: opt_i16(params, "status")?.unwrap_or(1),
+                    remark: opt_str(params, "remark")?,
+                };
+                let role = RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .update(caller, id, &draft, &RoleConfigDraft::default())
+                    .await?;
+                Ok(role_json(&role))
+            }
+            "role.delete" => {
+                let id = required_id(params, "id")?;
+                RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "role.grant" => {
+                let id = required_id(params, "id")?;
+                RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .replace_grants(
+                        caller,
+                        id,
+                        &opt_ids(params, "menuIds")?,
+                        &opt_ids(params, "toolIds")?,
+                    )
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "role.data_scope" => {
+                let id = required_id(params, "id")?;
+                let data_scope = required_str(params, "dataScope")?;
+                let role = RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .save_data_scope(caller, id, &data_scope, &opt_ids(params, "deptIds")?)
+                    .await?;
+                Ok(role_json(&role))
             }
             "tool.list" => {
                 let query = ToolQuery {
@@ -276,6 +416,166 @@ impl ToolGateway<'_> {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 Box::pin(self.invoke(caller, &target, &inner)).await
+            }
+            "user.list" => {
+                let query = UserPageQuery {
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
+                    keyword: opt_str(params, "keyword")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    status: opt_i16(params, "status")?,
+                    dept_ids: None,
+                };
+                let view =
+                    UserService::new(self.users, self.roles, self.tools, self.depts, self.posts)
+                        .page(caller, query, opt_id(params, "deptId")?)
+                        .await?;
+                Ok(user_page_json(view))
+            }
+            "user.get" => {
+                let view =
+                    UserService::new(self.users, self.roles, self.tools, self.depts, self.posts)
+                        .get(caller, required_id(params, "id")?)
+                        .await?;
+                Ok(user_item_json(&view))
+            }
+            "role.list" => {
+                let views = RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .list(caller)
+                    .await?;
+                Ok(Value::Array(views.iter().map(role_view_json).collect()))
+            }
+            "role.get" => {
+                let view = RoleService::new(self.roles, self.menus, self.tools, self.depts)
+                    .get(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(role_view_json(&view))
+            }
+            "dept.list" => {
+                let nodes = DeptService::new(self.depts, self.tools)
+                    .tree(caller)
+                    .await?;
+                Ok(Value::Array(nodes.iter().map(dept_node_json).collect()))
+            }
+            "dept.get" => {
+                let dept = DeptService::new(self.depts, self.tools)
+                    .get(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(dept_json(&dept))
+            }
+            "post.list" => {
+                let posts = PostService::new(self.posts, self.tools)
+                    .list(caller)
+                    .await?;
+                Ok(Value::Array(posts.iter().map(post_json).collect()))
+            }
+            "post.get" => {
+                let post = PostService::new(self.posts, self.tools)
+                    .get(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(post_json(&post))
+            }
+            "menu.list" => {
+                let menus = MenuService::new(self.menus, self.tools)
+                    .list(caller)
+                    .await?;
+                Ok(Value::Array(menus.iter().map(menu_json).collect()))
+            }
+            "menu.get" => {
+                let menu = MenuService::new(self.menus, self.tools)
+                    .get(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(menu_json(&menu))
+            }
+            "dict.type.list" => {
+                let types = DictService::new(self.dicts, self.tools)
+                    .list_types(caller)
+                    .await?;
+                Ok(Value::Array(types.iter().map(dict_type_json).collect()))
+            }
+            "dict.type.get" => {
+                let entry = DictService::new(self.dicts, self.tools)
+                    .get_type(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(dict_type_json(&entry))
+            }
+            "dict.item.list" => {
+                let service = DictService::new(self.dicts, self.tools);
+                let code = opt_str(params, "code")?
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty());
+                let items = match (code, opt_id(params, "typeId")?) {
+                    (Some(code), _) => service.list_by_code(Some(&code)).await?,
+                    (None, Some(type_id)) => service.list_items(caller, type_id).await?,
+                    (None, None) => {
+                        return Err(AppError::BadRequest("请提供 code 或 typeId".into()));
+                    }
+                };
+                Ok(Value::Array(items.iter().map(dict_item_json).collect()))
+            }
+            "tool.get" => {
+                let tool = self
+                    .tools
+                    .find_tool(required_id(params, "id")?)
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("工具不存在".into()))?;
+                Ok(tool_json(&tool))
+            }
+            "log.login.list" => {
+                let query = LoginLogQuery {
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
+                    user_name: opt_str(params, "userName")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    status: opt_i16(params, "status")?,
+                };
+                let page = self.logs.login_logs(&query, &caller.scope).await?;
+                Ok(json!({
+                    "total": page.total,
+                    "list": page.list.iter().map(|log| json!({
+                        "id": id_json::id_text(log.id),
+                        "userId": log.user_id.map(id_json::id_text),
+                        "userName": log.user_name,
+                        "deptId": log.dept_id.map(id_json::id_text),
+                        "ip": log.ip,
+                        "userAgent": log.user_agent,
+                        "status": log.status,
+                        "message": log.message,
+                        "loginTime": unix_millis(log.login_time),
+                    })).collect::<Vec<Value>>(),
+                }))
+            }
+            "log.oper.list" => {
+                let query = OperLogQuery {
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
+                    operator_id: opt_id(params, "operatorId")?,
+                    module: opt_str(params, "module")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    action: opt_str(params, "action")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                };
+                let page = self.logs.oper_logs(&query, &caller.scope).await?;
+                Ok(json!({
+                    "total": page.total,
+                    "list": page.list.iter().map(|log| json!({
+                        "id": id_json::id_text(log.id),
+                        "userId": log.user_id.map(id_json::id_text),
+                        "deptId": log.dept_id.map(id_json::id_text),
+                        "module": log.module,
+                        "action": log.action,
+                        "method": log.method,
+                        "path": log.path,
+                        "params": log.params,
+                        "result": log.result,
+                        "costMs": log.cost_ms,
+                        "operTime": unix_millis(log.oper_time),
+                    })).collect::<Vec<Value>>(),
+                }))
             }
             other => Err(AppError::Internal(anyhow::anyhow!(
                 "工具 {other} 已注册但未挂接实现"
@@ -347,6 +647,175 @@ fn menu_draft(params: &Value) -> Result<MenuDraft, AppError> {
         tool_id: opt_id(params, "toolId")?,
         meta: params.get("meta").filter(|value| !value.is_null()).cloned(),
         status: opt_i16(params, "status")?.unwrap_or(1),
+    })
+}
+
+fn dept_draft(params: &Value) -> Result<DeptDraft, AppError> {
+    Ok(DeptDraft {
+        pid: opt_id(params, "pid")?,
+        name: required_str(params, "name")?,
+        dept_type: required_str(params, "deptType")?,
+        sort: opt_i32(params, "sort")?.unwrap_or(0),
+        leader: opt_str(params, "leader")?,
+        status: opt_i16(params, "status")?.unwrap_or(1),
+    })
+}
+
+/// 字典类型草稿：`code` 仅新增时使用，编辑接口忽略该字段。
+fn dict_type_draft(params: &Value) -> Result<DictTypeDraft, AppError> {
+    Ok(DictTypeDraft {
+        code: opt_str(params, "code")?.unwrap_or_default(),
+        name: required_str(params, "name")?,
+        status: opt_i16(params, "status")?.unwrap_or(1),
+        remark: opt_str(params, "remark")?,
+    })
+}
+
+fn dict_item_draft(params: &Value) -> Result<DictItemDraft, AppError> {
+    Ok(DictItemDraft {
+        type_id: required_id(params, "typeId")?,
+        label: required_str(params, "label")?,
+        value: required_str(params, "value")?,
+        sort: opt_i32(params, "sort")?.unwrap_or(0),
+        status: opt_i16(params, "status")?.unwrap_or(1),
+        remark: opt_str(params, "remark")?,
+    })
+}
+
+fn user_item_json(item: &UserListItem) -> Value {
+    json!({
+        "id": id_json::id_text(item.user.id),
+        "deptId": id_json::id_text(item.user.dept_id),
+        "deptName": item.dept_name,
+        "postId": id_json::opt_id_text(item.user.post_id),
+        "postName": item.post_name,
+        "userName": item.user.user_name,
+        "nickname": item.user.nickname,
+        "avatar": item.user.avatar,
+        "gender": item.user.gender,
+        "email": item.user.email,
+        "tel": item.user.tel,
+        "status": item.user.status,
+        "remark": item.user.remark,
+        "roles": item.roles.iter().map(|role| json!({
+            "id": id_json::id_text(role.role_id),
+            "code": role.role_code,
+            "name": role.role_name,
+        })).collect::<Vec<Value>>(),
+        "createdAt": unix_millis(item.user.create_time),
+        "updatedAt": unix_millis(item.user.update_time),
+    })
+}
+
+fn user_page_json(view: UserPageView) -> Value {
+    json!({
+        "total": view.total,
+        "list": view.list.iter().map(user_item_json).collect::<Vec<Value>>(),
+    })
+}
+
+fn role_json(role: &Role) -> Value {
+    json!({
+        "id": id_json::id_text(role.id),
+        "code": role.code,
+        "name": role.name,
+        "dataScope": role.data_scope,
+        "status": role.status,
+        "remark": role.remark,
+        "createdAt": unix_millis(role.created_at),
+        "updatedAt": unix_millis(role.updated_at),
+    })
+}
+
+fn role_view_json(view: &RoleView) -> Value {
+    let mut value = role_json(&view.role);
+    if let Value::Object(map) = &mut value {
+        map.insert("menuCount".to_string(), json!(view.menu_count));
+        map.insert("toolCount".to_string(), json!(view.tool_count));
+        map.insert("editable".to_string(), json!(view.editable));
+    }
+    value
+}
+
+fn dept_json(dept: &Dept) -> Value {
+    json!({
+        "id": id_json::id_text(dept.id),
+        "pid": id_json::opt_id_text(dept.pid),
+        "name": dept.name,
+        "deptType": dept.dept_type,
+        "sort": dept.sort,
+        "leader": dept.leader,
+        "status": dept.status,
+        "userCount": dept.user_count,
+        "createdAt": unix_millis(dept.created_at),
+        "updatedAt": unix_millis(dept.updated_at),
+    })
+}
+
+fn dept_node_json(node: &DeptNode) -> Value {
+    let mut value = dept_json(&node.dept);
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "children".to_string(),
+            Value::Array(node.children.iter().map(dept_node_json).collect()),
+        );
+    }
+    value
+}
+
+fn post_json(post: &Post) -> Value {
+    json!({
+        "id": id_json::id_text(post.id),
+        "name": post.name,
+        "description": post.description,
+        "sort": post.sort,
+        "status": post.status,
+        "createdAt": unix_millis(post.created_at),
+        "updatedAt": unix_millis(post.updated_at),
+    })
+}
+
+fn menu_json(menu: &Menu) -> Value {
+    json!({
+        "id": id_json::id_text(menu.id),
+        "pid": id_json::opt_id_text(menu.pid),
+        "type": menu.kind,
+        "name": menu.name,
+        "title": menu.title,
+        "path": menu.path,
+        "componentPath": menu.component_path,
+        "icon": menu.icon,
+        "sort": menu.sort,
+        "toolId": id_json::opt_id_text(menu.tool_id),
+        "meta": menu.meta,
+        "status": menu.status,
+    })
+}
+
+fn dict_type_json(entry: &DictType) -> Value {
+    json!({
+        "id": id_json::id_text(entry.id),
+        "code": entry.code,
+        "name": entry.name,
+        "status": entry.status,
+        "remark": entry.remark,
+        "itemCount": entry.item_count,
+        "createdAt": unix_millis(entry.created_at),
+        "updatedAt": unix_millis(entry.updated_at),
+    })
+}
+
+fn dict_item_json(item: &DictItem) -> Value {
+    json!({
+        "id": id_json::id_text(item.id),
+        "typeId": id_json::id_text(item.type_id),
+        "label": item.label,
+        "value": item.value,
+        "sort": item.sort,
+        "status": item.status,
+        "remark": item.remark,
+        "createdAt": unix_millis(item.created_at),
+        "updatedAt": unix_millis(item.updated_at),
     })
 }
 
@@ -522,6 +991,8 @@ mod pg_tests {
             menus: &store,
             depts: &store,
             posts: &store,
+            dicts: &store,
+            logs: &store,
             audit: &audit,
         };
 
@@ -685,5 +1156,292 @@ mod pg_tests {
                 .await
                 .unwrap();
         assert_eq!(exists, 1, "越权删除不得生效");
+    }
+
+    #[tokio::test]
+    async fn read_tools_require_grant_and_respect_scope() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let channel = SystemChannel::new(pool.clone(), ids.clone());
+        channel
+            .reconcile_tools(&tool_catalog::catalog())
+            .await
+            .unwrap();
+        let audit = AuditService::new(channel);
+        let gateway = ToolGateway {
+            tools: &store,
+            users: &store,
+            roles: &store,
+            menus: &store,
+            depts: &store,
+            posts: &store,
+            dicts: &store,
+            logs: &store,
+            audit: &audit,
+        };
+
+        let reader_id = test_db::user_with_tools(&pool, &ids, &["user.list", "user.get"]).await;
+        let other_id = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let reader = CallerContext {
+            user_id: reader_id,
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::SelfOnly { user_id: reader_id },
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 1,
+        };
+
+        // list：只返回范围内数据
+        let page = gateway
+            .invoke(&reader, "user.list", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["list"][0]["id"], id_json::id_text(reader_id));
+
+        // get：本人可读，范围外按不存在处理
+        let own = gateway
+            .invoke(&reader, "user.get", &json!({"id": reader_id.to_string()}))
+            .await
+            .unwrap();
+        assert_eq!(own["userName"], format!("pg_user_{reader_id}"));
+        let hidden = gateway
+            .invoke(&reader, "user.get", &json!({"id": other_id.to_string()}))
+            .await;
+        assert!(matches!(hidden, Err(AppError::NotFound(_))));
+
+        // 未授权的读取工具默认拒绝
+        let outsider = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::Empty,
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 0,
+        };
+        let denied = gateway.invoke(&outsider, "user.list", &json!({})).await;
+        assert!(matches!(denied, Err(AppError::Forbidden(_))));
+
+        // super 跳过授权与范围
+        let super_caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let all = gateway
+            .invoke(&super_caller, "user.list", &json!({"pageSize": 100}))
+            .await
+            .unwrap();
+        assert!(all["total"].as_i64().unwrap() >= 2);
+    }
+
+    #[tokio::test]
+    async fn write_tools_dispatch_is_wired() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let channel = SystemChannel::new(pool.clone(), ids.clone());
+        channel
+            .reconcile_tools(&tool_catalog::catalog())
+            .await
+            .unwrap();
+        // 历史对账可能停用过这些工具，用例以可调用为前提恢复注册态。
+        let catalog = tool_catalog::catalog();
+        let names: Vec<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
+        test_db::ensure_tools_registered(&pool, &names).await;
+        let audit = AuditService::new(channel);
+        let gateway = ToolGateway {
+            tools: &store,
+            users: &store,
+            roles: &store,
+            menus: &store,
+            depts: &store,
+            posts: &store,
+            dicts: &store,
+            logs: &store,
+            audit: &audit,
+        };
+
+        let outsider = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::Empty,
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 0,
+        };
+        let denied = gateway
+            .invoke(
+                &outsider,
+                "dept.create",
+                &json!({"name": "越权部门", "deptType": "team"}),
+            )
+            .await;
+        assert!(matches!(denied, Err(AppError::Forbidden(_))));
+
+        let super_caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let suffix = ids.next_id().unwrap();
+
+        // 部门：create → update → delete
+        let created = gateway
+            .invoke(
+                &super_caller,
+                "dept.create",
+                &json!({"name": format!("写工具部门{suffix}"), "deptType": "team"}),
+            )
+            .await
+            .unwrap();
+        let dept_id: i64 = created["id"].as_str().unwrap().parse().unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "dept.update",
+                &json!({
+                    "id": dept_id.to_string(),
+                    "name": format!("写工具部门{suffix}改"),
+                    "deptType": "team"
+                }),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "dept.delete",
+                &json!({"id": dept_id.to_string()}),
+            )
+            .await
+            .unwrap();
+
+        // 字典：类型 create → 项 create/update/delete → 类型 update/delete
+        let created = gateway
+            .invoke(
+                &super_caller,
+                "dict.type.create",
+                &json!({"code": format!("pg_write_{suffix}"), "name": "写工具字典"}),
+            )
+            .await
+            .unwrap();
+        let type_id: i64 = created["id"].as_str().unwrap().parse().unwrap();
+        let created_item = gateway
+            .invoke(
+                &super_caller,
+                "dict.item.create",
+                &json!({"typeId": type_id.to_string(), "label": "项", "value": "a"}),
+            )
+            .await
+            .unwrap();
+        let item_id: i64 = created_item["id"].as_str().unwrap().parse().unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "dict.item.update",
+                &json!({
+                    "id": item_id.to_string(),
+                    "typeId": type_id.to_string(),
+                    "label": "项改",
+                    "value": "b"
+                }),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "dict.item.delete",
+                &json!({"id": item_id.to_string()}),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "dict.type.update",
+                &json!({"id": type_id.to_string(), "name": "写工具字典改"}),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "dict.type.delete",
+                &json!({"id": type_id.to_string()}),
+            )
+            .await
+            .unwrap();
+
+        // 角色：create → update → grant → data_scope → delete
+        let role_code = format!("pg_write_role_{suffix}");
+        let created = gateway
+            .invoke(
+                &super_caller,
+                "role.create",
+                &json!({"code": role_code, "name": "写工具角色"}),
+            )
+            .await
+            .unwrap();
+        let role_id: i64 = created["id"].as_str().unwrap().parse().unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "role.update",
+                &json!({
+                    "id": role_id.to_string(),
+                    "code": role_code,
+                    "name": "写工具角色改"
+                }),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "role.grant",
+                &json!({"id": role_id.to_string(), "menuIds": [], "toolIds": []}),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "role.data_scope",
+                &json!({"id": role_id.to_string(), "dataScope": "self"}),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "role.delete",
+                &json!({"id": role_id.to_string()}),
+            )
+            .await
+            .unwrap();
+
+        // 重置密码
+        let target_id = test_db::user_with_tools(&pool, &ids, &[]).await;
+        gateway
+            .invoke(
+                &super_caller,
+                "user.reset_password",
+                &json!({"id": target_id.to_string(), "password": "Passw0rd!123"}),
+            )
+            .await
+            .unwrap();
     }
 }

@@ -3,7 +3,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, QueryBuilder};
 
 use crate::domain::{
-    ScopeCondition, User, UserCreateInput, UserPage, UserPageQuery, UserRepository, UserUpdateInput,
+    ScopeCondition, User, UserAuthState, UserCreateInput, UserPage, UserPageQuery, UserRepository,
+    UserUpdateInput,
 };
 
 use super::PgStore;
@@ -52,6 +53,13 @@ impl From<UserRow> for User {
     }
 }
 
+#[derive(Debug, FromRow)]
+struct AuthStateRow {
+    user_name: String,
+    status: i16,
+    token_version: i64,
+}
+
 macro_rules! user_columns {
     () => {
         "u.id, u.dept_id, u.post_id, u.user_name, u.password_hash, u.nickname, u.avatar, u.gender, u.email, u.tel, u.status, u.remark, u.create_by, u.create_time, u.update_by, u.update_time"
@@ -68,15 +76,6 @@ const SQL_FIND_BY_ID: &str = concat!(
     user_columns!(),
     " FROM sys_user u WHERE u.id = $1 AND u.deleted_at IS NULL"
 );
-const SQL_UPDATE_PASSWORD: &str =
-    "UPDATE sys_user SET password_hash = $2, update_by = $3, update_time = now()
-     WHERE id = $1 AND deleted_at IS NULL";
-const SQL_UPDATE_STATUS: &str =
-    "UPDATE sys_user SET status = $2, update_by = $3, update_time = now()
-     WHERE id = $1 AND deleted_at IS NULL";
-const SQL_SOFT_DELETE: &str =
-    "UPDATE sys_user SET deleted_at = now(), status = 0, update_by = $2, update_time = now()
-     WHERE id = $1 AND deleted_at IS NULL";
 
 #[async_trait]
 impl UserRepository for PgStore {
@@ -86,6 +85,21 @@ impl UserRepository for PgStore {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(Into::into))
+    }
+
+    async fn auth_state(&self, id: i64) -> anyhow::Result<Option<UserAuthState>> {
+        let row = sqlx::query_as::<_, AuthStateRow>(
+            "SELECT user_name, status, token_version
+             FROM sys_user WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| UserAuthState {
+            user_name: row.user_name,
+            status: row.status,
+            token_version: row.token_version,
+        }))
     }
 
     async fn user_name_taken(&self, user_name: &str) -> anyhow::Result<bool> {
@@ -236,30 +250,42 @@ impl UserRepository for PgStore {
         id: i64,
         input: &UserUpdateInput,
         update_by: i64,
+        scope: &ScopeCondition,
     ) -> anyhow::Result<Option<User>> {
+        let resolved = self.resolve_scope(scope).await?;
         let mut tx = self.pool.begin().await?;
 
-        let row = sqlx::query_as::<_, UserRow>(
-            "UPDATE sys_user SET
-                nickname = $2, gender = $3::smallint, email = $4, tel = $5, remark = $6,
-                dept_id = COALESCE($7, dept_id), post_id = COALESCE($8, post_id),
-                status = COALESCE($9, status), update_by = $10, update_time = now()
-             WHERE id = $1 AND deleted_at IS NULL
-             RETURNING id, dept_id, post_id, user_name, password_hash, nickname, avatar, gender, email, tel,
+        let mut qb: QueryBuilder<'_, Postgres> =
+            QueryBuilder::new("UPDATE sys_user u SET nickname = ");
+        qb.push_bind(input.profile.nickname.as_deref())
+            .push(", gender = ")
+            .push_bind(input.profile.gender)
+            .push("::smallint, email = ")
+            .push_bind(input.profile.email.as_deref())
+            .push(", tel = ")
+            .push_bind(input.profile.tel.as_deref())
+            .push(", remark = ")
+            .push_bind(input.profile.remark.as_deref())
+            .push(", dept_id = COALESCE(")
+            .push_bind(input.dept_id)
+            .push(", dept_id), post_id = COALESCE(")
+            .push_bind(input.post_id)
+            .push(", post_id), status = COALESCE(")
+            .push_bind(input.status)
+            .push(", status), update_by = ")
+            .push_bind(update_by)
+            .push(", update_time = now() WHERE u.id = ")
+            .push_bind(id)
+            .push(" AND u.deleted_at IS NULL AND (");
+        push_user_scope(&mut qb, &resolved);
+        qb.push(
+            ") RETURNING id, dept_id, post_id, user_name, password_hash, nickname, avatar, gender, email, tel,
                        status, remark, create_by, create_time, update_by, update_time",
-        )
-        .bind(id)
-        .bind(input.profile.nickname.as_deref())
-        .bind(input.profile.gender)
-        .bind(input.profile.email.as_deref())
-        .bind(input.profile.tel.as_deref())
-        .bind(input.profile.remark.as_deref())
-        .bind(input.dept_id)
-        .bind(input.post_id)
-        .bind(input.status)
-        .bind(update_by)
-        .fetch_optional(&mut *tx)
-        .await?;
+        );
+        let row = qb
+            .build_query_as::<UserRow>()
+            .fetch_optional(&mut *tx)
+            .await?;
 
         let Some(row) = row else {
             return Ok(None);
@@ -292,32 +318,62 @@ impl UserRepository for PgStore {
         id: i64,
         password_hash: &str,
         update_by: i64,
+        scope: &ScopeCondition,
     ) -> anyhow::Result<bool> {
-        let result = sqlx::query(SQL_UPDATE_PASSWORD)
-            .bind(id)
-            .bind(password_hash)
-            .bind(update_by)
-            .execute(&self.pool)
-            .await?;
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> =
+            QueryBuilder::new("UPDATE sys_user u SET password_hash = ");
+        qb.push_bind(password_hash)
+            .push(", token_version = token_version + 1, update_by = ")
+            .push_bind(update_by)
+            .push(", update_time = now() WHERE u.id = ")
+            .push_bind(id)
+            .push(" AND u.deleted_at IS NULL AND (");
+        push_user_scope(&mut qb, &resolved);
+        qb.push(")");
+        let result = qb.build().execute(&self.pool).await?;
         Ok(result.rows_affected() == 1)
     }
 
-    async fn update_status(&self, id: i64, status: i16, update_by: i64) -> anyhow::Result<bool> {
-        let result = sqlx::query(SQL_UPDATE_STATUS)
-            .bind(id)
-            .bind(status)
-            .bind(update_by)
-            .execute(&self.pool)
-            .await?;
+    async fn update_status(
+        &self,
+        id: i64,
+        status: i16,
+        update_by: i64,
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<bool> {
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> =
+            QueryBuilder::new("UPDATE sys_user u SET status = ");
+        qb.push_bind(status)
+            .push(", token_version = token_version + 1, update_by = ")
+            .push_bind(update_by)
+            .push(", update_time = now() WHERE u.id = ")
+            .push_bind(id)
+            .push(" AND u.deleted_at IS NULL AND (");
+        push_user_scope(&mut qb, &resolved);
+        qb.push(")");
+        let result = qb.build().execute(&self.pool).await?;
         Ok(result.rows_affected() == 1)
     }
 
-    async fn soft_delete(&self, id: i64, update_by: i64) -> anyhow::Result<bool> {
-        let result = sqlx::query(SQL_SOFT_DELETE)
-            .bind(id)
-            .bind(update_by)
-            .execute(&self.pool)
-            .await?;
+    async fn soft_delete(
+        &self,
+        id: i64,
+        update_by: i64,
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<bool> {
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "UPDATE sys_user u SET deleted_at = now(), status = 0, token_version = token_version + 1, update_by = ",
+        );
+        qb.push_bind(update_by)
+            .push(", update_time = now() WHERE u.id = ")
+            .push_bind(id)
+            .push(" AND u.deleted_at IS NULL AND (");
+        push_user_scope(&mut qb, &resolved);
+        qb.push(")");
+        let result = qb.build().execute(&self.pool).await?;
         Ok(result.rows_affected() == 1)
     }
 }
@@ -342,5 +398,93 @@ fn push_user_filters(qb: &mut QueryBuilder<'_, Postgres>, query: &UserPageQuery)
                 .push_bind(dept_ids.clone())
                 .push(")");
         }
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::domain::UserProfileInput;
+    use crate::infra::db::test_db;
+
+    #[tokio::test]
+    async fn writes_apply_scope_condition() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+
+        let actor = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let target = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let input = UserUpdateInput {
+            profile: UserProfileInput {
+                nickname: Some("越权改名".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let self_scope = ScopeCondition::SelfOnly { user_id: actor };
+
+        // 范围外的写入即使直达仓储也必须落空
+        assert!(
+            store
+                .update(target, &input, actor, &self_scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .update_status(target, 0, actor, &self_scope)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_password(target, "x", actor, &self_scope)
+                .await
+                .unwrap()
+        );
+        assert!(!store.soft_delete(target, actor, &self_scope).await.unwrap());
+
+        // 全部范围可正常写入
+        assert!(
+            store
+                .update(target, &input, actor, &ScopeCondition::All)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn token_version_bumps_on_password_and_status_change() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let user = test_db::user_with_tools(&pool, &ids, &[]).await;
+
+        let before = store.auth_state(user).await.unwrap().unwrap();
+        assert!(
+            store
+                .update_password(user, "x", user, &ScopeCondition::All)
+                .await
+                .unwrap()
+        );
+        let after_password = store.auth_state(user).await.unwrap().unwrap();
+        assert_eq!(after_password.token_version, before.token_version + 1);
+
+        assert!(
+            store
+                .update_status(user, 0, user, &ScopeCondition::All)
+                .await
+                .unwrap()
+        );
+        let after_status = store.auth_state(user).await.unwrap().unwrap();
+        assert_eq!(after_status.token_version, after_password.token_version + 1);
+        assert_eq!(after_status.status, 0);
     }
 }

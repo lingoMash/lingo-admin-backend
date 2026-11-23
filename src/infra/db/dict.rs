@@ -249,7 +249,7 @@ impl DictRepository for PgStore {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() > 0)
+        Ok(result.rows_affected() == 1)
     }
 
     async fn list_enabled_dict_items(&self, code: &str) -> anyhow::Result<Vec<DictItem>> {
@@ -337,6 +337,6 @@ impl DictRepository for PgStore {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() > 0)
+        Ok(result.rows_affected() == 1)
     }
 }

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::auth::CurrentUser;
 use crate::domain::{LoginLogQuery, OperLogQuery};
 use crate::error::AppError;
+use crate::service::access::ensure_tool;
 use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
 
@@ -40,6 +41,7 @@ pub async fn login_logs(
     Query(params): Query<LoginLogParams>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
+    ensure_tool(&caller, state.repos.tools.as_ref(), "log.login.list").await?;
     let query = LoginLogQuery {
         page: params.page.unwrap_or(1).max(1),
         page_size: clamp_page_size(params.page_size),
@@ -80,6 +82,7 @@ pub async fn oper_logs(
     Query(params): Query<OperLogParams>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
+    ensure_tool(&caller, state.repos.tools.as_ref(), "log.oper.list").await?;
     let query = OperLogQuery {
         page: params.page.unwrap_or(1).max(1),
         page_size: clamp_page_size(params.page_size),

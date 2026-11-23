@@ -121,7 +121,32 @@ impl<'a> RoleService<'a> {
 
     /// 调用者可见的角色集合（不越权过滤）。
     pub async fn list(&self, caller: &CallerContext) -> Result<Vec<RoleView>, AppError> {
+        ensure_tool(caller, self.tools, "role.list").await?;
         visible_roles(self.roles, caller).await
+    }
+
+    /// 按 id 查询角色详情；不可见或越权按不存在处理。
+    pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<RoleView, AppError> {
+        ensure_tool(caller, self.tools, "role.get").await?;
+        let role = self
+            .roles
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+        if !caller.is_super && role.code == SUPER_ROLE_CODE {
+            return Err(AppError::NotFound("角色不存在".into()));
+        }
+        if !role_visible(self.roles, caller, &role).await? {
+            return Err(AppError::NotFound("角色不存在".into()));
+        }
+
+        let grants = self.roles.grants(id).await?;
+        Ok(RoleView {
+            editable: role.code != SUPER_ROLE_CODE,
+            role,
+            menu_count: grants.menu_ids.len(),
+            tool_count: grants.tool_ids.len(),
+        })
     }
 
     /// 新建角色并一次写入菜单 / 工具授权与自定义数据范围。
@@ -285,6 +310,7 @@ impl<'a> RoleService<'a> {
         &self,
         caller: &CallerContext,
     ) -> Result<RoleConfigOptions, AppError> {
+        ensure_tool(caller, self.tools, "role.list").await?;
         let candidate = self.candidate_grants(caller).await?;
         Ok(RoleConfigOptions {
             menus: build_menu_tree(candidate.display_menus),
@@ -309,6 +335,11 @@ impl<'a> RoleService<'a> {
             ));
         }
         if !self.roles.delete(id).await? {
+            if self.roles.count_users(id).await? > 0 {
+                return Err(AppError::BadRequest(
+                    "角色已分配给用户，请先解除关联".into(),
+                ));
+            }
             return Err(AppError::NotFound("角色不存在".into()));
         }
         Ok(())
@@ -320,6 +351,7 @@ impl<'a> RoleService<'a> {
         caller: &CallerContext,
         id: i64,
     ) -> Result<RoleGrantsView, AppError> {
+        ensure_tool(caller, self.tools, "role.get").await?;
         let role = self
             .roles
             .find(id)

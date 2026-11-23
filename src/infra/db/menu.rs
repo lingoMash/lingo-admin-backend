@@ -175,7 +175,7 @@ impl MenuRepository for PgStore {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() > 0)
+        Ok(result.rows_affected() == 1)
     }
 
     async fn count_menu_children(&self, id: i64) -> anyhow::Result<i64> {
