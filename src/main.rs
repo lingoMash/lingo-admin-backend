@@ -1,0 +1,56 @@
+mod api;
+mod config;
+mod error;
+mod router;
+mod state;
+
+use std::path::Path;
+
+use config::AppConfig;
+use state::AppState;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = AppConfig::load(std::env::var_os("APP_CONFIG").as_deref().map(Path::new))?;
+    init_tracing(&config.log.level);
+
+    let listen_addr = config.listen_addr();
+    let app = router::build(AppState::new(config));
+
+    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+    tracing::info!("服务启动: http://{}", listen_addr);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+fn init_tracing(level: &str) {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new(level))
+        .init();
+}
+
+/// 等待 Ctrl+C 或进程终止信号，触发优雅停机。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("注册 Ctrl+C 信号处理失败");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("注册 SIGTERM 信号处理失败")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("收到 Ctrl+C，开始优雅停机"),
+        _ = terminate => tracing::info!("收到终止信号，开始优雅停机"),
+    }
+}
