@@ -26,6 +26,15 @@ pub fn build(state: AppState) -> Router {
             "/system/users/{id}/password/reset",
             put(api::user::reset_password),
         )
+        // 岗位管理（公共配置，不参与数据范围）
+        .route(
+            "/system/posts",
+            get(api::post::list).post(api::post::create),
+        )
+        .route(
+            "/system/posts/{id}",
+            put(api::post::update).delete(api::post::delete),
+        )
         // 部门管理
         .route(
             "/system/depts",

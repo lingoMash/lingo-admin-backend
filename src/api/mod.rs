@@ -4,6 +4,7 @@ pub mod dept;
 pub mod dict;
 pub mod health;
 pub mod menu;
+pub mod post;
 pub mod role;
 pub mod tool;
 pub mod user;

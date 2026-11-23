@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::auth::hash_password;
 use crate::domain::{
-    DeptRepository, RoleRepository, ToolRepository, User, UserCreateInput, UserPageQuery,
-    UserProfileInput, UserRepository, UserRole, UserUpdateInput,
+    DeptRepository, PostRepository, RoleRepository, ToolRepository, User, UserCreateInput,
+    UserPageQuery, UserProfileInput, UserRepository, UserRole, UserUpdateInput,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool, in_dept_subtree};
@@ -40,24 +40,29 @@ pub struct UserCreateDraft {
     pub tel: Option<String>,
     pub remark: Option<String>,
     pub dept_id: i64,
+    /// 所属岗位（新增用户必填）
+    pub post_id: i64,
     pub role_ids: Vec<i64>,
     pub status: i16,
 }
 
-/// 编辑用户草稿：资料全量覆盖，部门 / 角色 / 状态按需变更。
+/// 编辑用户草稿：资料全量覆盖，部门 / 岗位 / 角色 / 状态按需变更。
 #[derive(Debug, Clone)]
 pub struct UserEditDraft {
     pub profile: UserProfileInput,
     pub dept_id: Option<i64>,
+    /// None 表示不变更岗位
+    pub post_id: Option<i64>,
     pub role_ids: Option<Vec<i64>>,
     pub status: Option<i16>,
 }
 
-/// 用户列表项：附带部门名称与角色。
+/// 用户列表项：附带部门名称、岗位名称与角色。
 #[derive(Debug, Clone)]
 pub struct UserListItem {
     pub user: User,
     pub dept_name: Option<String>,
+    pub post_name: Option<String>,
     pub roles: Vec<UserRole>,
 }
 
@@ -74,6 +79,7 @@ pub struct UserService<'a> {
     roles: &'a dyn RoleRepository,
     tools: &'a dyn ToolRepository,
     depts: &'a dyn DeptRepository,
+    posts: &'a dyn PostRepository,
 }
 
 impl<'a> UserService<'a> {
@@ -82,12 +88,14 @@ impl<'a> UserService<'a> {
         roles: &'a dyn RoleRepository,
         tools: &'a dyn ToolRepository,
         depts: &'a dyn DeptRepository,
+        posts: &'a dyn PostRepository,
     ) -> Self {
         Self {
             users,
             roles,
             tools,
             depts,
+            posts,
         }
     }
 
@@ -138,11 +146,29 @@ impl<'a> UserService<'a> {
             .map(|dept| (dept.id, dept.name))
             .collect();
 
+        let post_ids: Vec<i64> = page
+            .list
+            .iter()
+            .filter_map(|user| user.post_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let post_names: HashMap<i64, String> = self
+            .posts
+            .list_by_ids(&post_ids)
+            .await?
+            .into_iter()
+            .map(|post| (post.id, post.name))
+            .collect();
+
         let list = page
             .list
             .into_iter()
             .map(|user| UserListItem {
                 dept_name: dept_names.get(&user.dept_id).cloned(),
+                post_name: user
+                    .post_id
+                    .and_then(|post_id| post_names.get(&post_id).cloned()),
                 roles: roles_by_user.remove(&user.id).unwrap_or_default(),
                 user,
             })
@@ -180,6 +206,7 @@ impl<'a> UserService<'a> {
         })?;
 
         self.ensure_dept_assignable(caller, draft.dept_id).await?;
+        self.ensure_post_exists(draft.post_id).await?;
         let role_ids = clean_ids(&draft.role_ids);
         self.ensure_roles_assignable(caller, &role_ids).await?;
 
@@ -195,6 +222,7 @@ impl<'a> UserService<'a> {
                 tel: profile.tel,
                 remark: profile.remark,
                 dept_id: draft.dept_id,
+                post_id: draft.post_id,
                 role_ids,
                 status: draft.status,
                 create_by: Some(caller.user_id),
@@ -214,6 +242,9 @@ impl<'a> UserService<'a> {
 
         if let Some(dept_id) = draft.dept_id {
             self.ensure_dept_assignable(caller, dept_id).await?;
+        }
+        if let Some(post_id) = draft.post_id {
+            self.ensure_post_exists(post_id).await?;
         }
         if let Some(status) = draft.status {
             if status != 0 && status != 1 {
@@ -250,6 +281,7 @@ impl<'a> UserService<'a> {
                 &UserUpdateInput {
                     profile,
                     dept_id: draft.dept_id,
+                    post_id: draft.post_id,
                     role_ids,
                     status: draft.status,
                 },
@@ -353,6 +385,13 @@ impl<'a> UserService<'a> {
         }
         if !caller.is_super && !in_dept_subtree(caller, dept_id) {
             return Err(AppError::Forbidden("无权把用户调整到该部门".into()));
+        }
+        Ok(())
+    }
+
+    async fn ensure_post_exists(&self, post_id: i64) -> Result<(), AppError> {
+        if self.posts.find(post_id).await?.is_none() {
+            return Err(AppError::BadRequest("岗位不存在".into()));
         }
         Ok(())
     }

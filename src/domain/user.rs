@@ -10,6 +10,8 @@ use crate::domain::scope::ScopeCondition;
 pub struct User {
     pub id: i64,
     pub dept_id: i64,
+    /// 所属岗位（历史数据可为空；新增用户必填）
+    pub post_id: Option<i64>,
     pub user_name: String,
     pub password_hash: String,
     pub nickname: Option<String>,
@@ -57,17 +59,21 @@ pub struct UserCreateInput {
     pub tel: Option<String>,
     pub remark: Option<String>,
     pub dept_id: i64,
+    /// 所属岗位（新增用户必填）
+    pub post_id: i64,
     pub role_ids: Vec<i64>,
     pub status: i16,
     pub create_by: Option<i64>,
 }
 
-/// 用户编辑参数：资料全量覆盖，部门 / 角色为可选变更。
+/// 用户编辑参数：资料全量覆盖，部门 / 岗位 / 角色为可选变更。
 #[derive(Debug, Clone, Default)]
 pub struct UserUpdateInput {
     pub profile: UserProfileInput,
     /// None 表示不变更部门
     pub dept_id: Option<i64>,
+    /// None 表示不变更岗位
+    pub post_id: Option<i64>,
     /// None 表示不变更角色
     pub role_ids: Option<Vec<i64>>,
     /// None 表示不变更状态

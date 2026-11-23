@@ -4,13 +4,14 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::domain::{
-    DeptRepository, MenuRepository, OperLogEntry, RoleRepository, ToolQuery, ToolRepository,
-    UserRepository,
+    DeptRepository, MenuRepository, OperLogEntry, PostRepository, RoleRepository, ToolQuery,
+    ToolRepository, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::audit::AuditService;
 use crate::service::menu::{MenuDraft, MenuService};
+use crate::service::post::{PostDraft, PostService};
 use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json};
 use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
 use crate::shared::id_json;
@@ -43,6 +44,8 @@ pub struct ToolGateway<'a> {
     pub menus: &'a dyn MenuRepository,
     /// 部门仓储：部门子树与归属校验
     pub depts: &'a dyn DeptRepository,
+    /// 岗位仓储：用户岗位校验与岗位管理
+    pub posts: &'a dyn PostRepository,
     /// 审计写入：成功与拒绝都留痕
     pub audit: &'a dyn AuditSink,
 }
@@ -144,12 +147,14 @@ impl ToolGateway<'_> {
                     tel: opt_str(params, "tel")?,
                     remark: opt_str(params, "remark")?,
                     dept_id: required_id(params, "deptId")?,
+                    post_id: required_id(params, "postId")?,
                     role_ids: opt_ids(params, "roleIds")?,
                     status: opt_i16(params, "status")?.unwrap_or(1),
                 };
-                let user = UserService::new(self.users, self.roles, self.tools, self.depts)
-                    .create(caller, &draft)
-                    .await?;
+                let user =
+                    UserService::new(self.users, self.roles, self.tools, self.depts, self.posts)
+                        .create(caller, &draft)
+                        .await?;
                 Ok(json!({
                     "id": id_json::id_text(user.id),
                     "userName": user.user_name,
@@ -166,12 +171,14 @@ impl ToolGateway<'_> {
                         remark: opt_str(params, "remark")?,
                     },
                     dept_id: opt_id(params, "deptId")?,
+                    post_id: opt_id(params, "postId")?,
                     role_ids: opt_opt_ids(params, "roleIds")?,
                     status: opt_i16(params, "status")?,
                 };
-                let user = UserService::new(self.users, self.roles, self.tools, self.depts)
-                    .update(caller, id, &draft)
-                    .await?;
+                let user =
+                    UserService::new(self.users, self.roles, self.tools, self.depts, self.posts)
+                        .update(caller, id, &draft)
+                        .await?;
                 Ok(json!({
                     "id": id_json::id_text(user.id),
                     "userName": user.user_name,
@@ -179,7 +186,35 @@ impl ToolGateway<'_> {
             }
             "user.delete" => {
                 let id = required_id(params, "id")?;
-                UserService::new(self.users, self.roles, self.tools, self.depts)
+                UserService::new(self.users, self.roles, self.tools, self.depts, self.posts)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "post.create" => {
+                let draft = post_draft(params)?;
+                let post = PostService::new(self.posts, self.tools)
+                    .create(caller, &draft)
+                    .await?;
+                Ok(json!({
+                    "id": id_json::id_text(post.id),
+                    "name": post.name,
+                }))
+            }
+            "post.update" => {
+                let id = required_id(params, "id")?;
+                let draft = post_draft(params)?;
+                let post = PostService::new(self.posts, self.tools)
+                    .update(caller, id, &draft)
+                    .await?;
+                Ok(json!({
+                    "id": id_json::id_text(post.id),
+                    "name": post.name,
+                }))
+            }
+            "post.delete" => {
+                let id = required_id(params, "id")?;
+                PostService::new(self.posts, self.tools)
                     .delete(caller, id)
                     .await?;
                 Ok(json!({ "id": id_json::id_text(id) }))
@@ -288,6 +323,15 @@ fn error_result(error: &AppError) -> String {
         AppError::Internal(_) => (500, "服务内部错误"),
     };
     format!("{code}: {message}")
+}
+
+fn post_draft(params: &Value) -> Result<PostDraft, AppError> {
+    Ok(PostDraft {
+        name: required_str(params, "name")?,
+        description: required_str(params, "description")?,
+        sort: opt_i32(params, "sort")?.unwrap_or(0),
+        status: opt_i16(params, "status")?.unwrap_or(1),
+    })
 }
 
 fn menu_draft(params: &Value) -> Result<MenuDraft, AppError> {
@@ -477,6 +521,7 @@ mod pg_tests {
             roles: &store,
             menus: &store,
             depts: &store,
+            posts: &store,
             audit: &audit,
         };
 

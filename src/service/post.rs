@@ -1,0 +1,162 @@
+use crate::domain::{Post, PostInput, PostRepository, ToolRepository};
+use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool};
+
+const NAME_MAX: usize = 64;
+const DESCRIPTION_MAX: usize = 500;
+
+/// 岗位写入草稿。
+#[derive(Debug, Clone)]
+pub struct PostDraft {
+    pub name: String,
+    pub description: String,
+    pub sort: i32,
+    pub status: i16,
+}
+
+/// 岗位领域服务：公共配置，不做数据范围约束，写操作由工具授权决定。
+pub struct PostService<'a> {
+    posts: &'a dyn PostRepository,
+    tools: &'a dyn ToolRepository,
+}
+
+impl<'a> PostService<'a> {
+    pub fn new(posts: &'a dyn PostRepository, tools: &'a dyn ToolRepository) -> Self {
+        Self { posts, tools }
+    }
+
+    /// 岗位清单：公共数据，全部调用者可见（新增用户时选择岗位）。
+    pub async fn list(&self) -> anyhow::Result<Vec<Post>> {
+        self.posts.list_all().await
+    }
+
+    pub async fn create(
+        &self,
+        caller: &CallerContext,
+        draft: &PostDraft,
+    ) -> Result<Post, AppError> {
+        ensure_tool(caller, self.tools, "post.create").await?;
+        let input = normalize(draft)?;
+        if self.posts.name_exists(&input.name, None).await? {
+            return Err(AppError::BadRequest("岗位名称已存在".into()));
+        }
+        Ok(self.posts.create(&input).await?)
+    }
+
+    pub async fn update(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        draft: &PostDraft,
+    ) -> Result<Post, AppError> {
+        ensure_tool(caller, self.tools, "post.update").await?;
+        let input = normalize(draft)?;
+        if self.posts.name_exists(&input.name, Some(id)).await? {
+            return Err(AppError::BadRequest("岗位名称已存在".into()));
+        }
+        self.posts
+            .update(id, &input)
+            .await?
+            .ok_or_else(|| AppError::NotFound("岗位不存在".into()))
+    }
+
+    pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "post.delete").await?;
+        if self.posts.find(id).await?.is_none() {
+            return Err(AppError::NotFound("岗位不存在".into()));
+        }
+        if self.posts.count_users(id).await? > 0 {
+            return Err(AppError::BadRequest(
+                "该岗位下仍有用户（含已删除账号），请先调整用户岗位".into(),
+            ));
+        }
+        if !self.posts.delete(id).await? {
+            return Err(AppError::NotFound("岗位不存在".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 归一化写入参数：岗位名称与岗位说明必填。
+fn normalize(draft: &PostDraft) -> Result<PostInput, AppError> {
+    let name = draft.name.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("岗位名称不能为空".into()));
+    }
+    if name.chars().count() > NAME_MAX {
+        return Err(AppError::BadRequest(format!(
+            "岗位名称长度不能超过 {NAME_MAX} 个字符"
+        )));
+    }
+
+    let description = draft.description.trim();
+    if description.is_empty() {
+        return Err(AppError::BadRequest("岗位说明不能为空".into()));
+    }
+    if description.chars().count() > DESCRIPTION_MAX {
+        return Err(AppError::BadRequest(format!(
+            "岗位说明长度不能超过 {DESCRIPTION_MAX} 个字符"
+        )));
+    }
+
+    if draft.status != 0 && draft.status != 1 {
+        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+    }
+    if draft.sort < 0 {
+        return Err(AppError::BadRequest("排序值不能为负数".into()));
+    }
+
+    Ok(PostInput {
+        name: name.to_string(),
+        description: description.to_string(),
+        sort: draft.sort,
+        status: draft.status,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(name: &str, description: &str) -> PostDraft {
+        PostDraft {
+            name: name.into(),
+            description: description.into(),
+            sort: 0,
+            status: 1,
+        }
+    }
+
+    #[test]
+    fn requires_name_and_description() {
+        assert!(normalize(&draft("研发工程师", "负责研发")).is_ok());
+        assert!(normalize(&draft("  ", "负责研发")).is_err());
+        assert!(normalize(&draft("研发工程师", "   ")).is_err());
+    }
+
+    #[test]
+    fn trims_name_and_description() {
+        let input = normalize(&draft("  研发工程师  ", "  负责研发  ")).unwrap();
+        assert_eq!(input.name, "研发工程师");
+        assert_eq!(input.description, "负责研发");
+    }
+
+    #[test]
+    fn enforces_length_limits() {
+        let name = "岗".repeat(NAME_MAX);
+        let description = "说".repeat(DESCRIPTION_MAX);
+        assert!(normalize(&draft(&name, &description)).is_ok());
+        assert!(normalize(&draft(&"岗".repeat(NAME_MAX + 1), &description)).is_err());
+        assert!(normalize(&draft(&name, &"说".repeat(DESCRIPTION_MAX + 1))).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_status_and_sort() {
+        let mut value = draft("研发工程师", "负责研发");
+        value.status = 2;
+        assert!(normalize(&value).is_err());
+        value.status = 1;
+        value.sort = -1;
+        assert!(normalize(&value).is_err());
+    }
+}

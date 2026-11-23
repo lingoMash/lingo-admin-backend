@@ -13,6 +13,7 @@ use super::scope_sql::push_user_scope;
 struct UserRow {
     id: i64,
     dept_id: i64,
+    post_id: Option<i64>,
     user_name: String,
     password_hash: String,
     nickname: Option<String>,
@@ -33,6 +34,7 @@ impl From<UserRow> for User {
         Self {
             id: row.id,
             dept_id: row.dept_id,
+            post_id: row.post_id,
             user_name: row.user_name,
             password_hash: row.password_hash,
             nickname: row.nickname,
@@ -52,7 +54,7 @@ impl From<UserRow> for User {
 
 macro_rules! user_columns {
     () => {
-        "u.id, u.dept_id, u.user_name, u.password_hash, u.nickname, u.avatar, u.gender, u.email, u.tel, u.status, u.remark, u.create_by, u.create_time, u.update_by, u.update_time"
+        "u.id, u.dept_id, u.post_id, u.user_name, u.password_hash, u.nickname, u.avatar, u.gender, u.email, u.tel, u.status, u.remark, u.create_by, u.create_time, u.update_by, u.update_time"
     };
 }
 
@@ -178,11 +180,12 @@ impl UserRepository for PgStore {
 
         sqlx::query(
             "INSERT INTO sys_user
-                (id, dept_id, user_name, password_hash, nickname, gender, email, tel, remark, status, create_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                (id, dept_id, post_id, user_name, password_hash, nickname, gender, email, tel, remark, status, create_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(id)
         .bind(input.dept_id)
+        .bind(input.post_id)
         .bind(&input.user_name)
         .bind(&input.password_hash)
         .bind(&input.nickname)
@@ -239,10 +242,10 @@ impl UserRepository for PgStore {
         let row = sqlx::query_as::<_, UserRow>(
             "UPDATE sys_user SET
                 nickname = $2, gender = $3::smallint, email = $4, tel = $5, remark = $6,
-                dept_id = COALESCE($7, dept_id), status = COALESCE($8, status),
-                update_by = $9, update_time = now()
+                dept_id = COALESCE($7, dept_id), post_id = COALESCE($8, post_id),
+                status = COALESCE($9, status), update_by = $10, update_time = now()
              WHERE id = $1 AND deleted_at IS NULL
-             RETURNING id, dept_id, user_name, password_hash, nickname, avatar, gender, email, tel,
+             RETURNING id, dept_id, post_id, user_name, password_hash, nickname, avatar, gender, email, tel,
                        status, remark, create_by, create_time, update_by, update_time",
         )
         .bind(id)
@@ -252,6 +255,7 @@ impl UserRepository for PgStore {
         .bind(input.profile.tel.as_deref())
         .bind(input.profile.remark.as_deref())
         .bind(input.dept_id)
+        .bind(input.post_id)
         .bind(input.status)
         .bind(update_by)
         .fetch_optional(&mut *tx)

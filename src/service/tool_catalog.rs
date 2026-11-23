@@ -21,10 +21,11 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "tel": {"type": "string"},
                     "remark": {"type": "string"},
                     "deptId": id_schema(),
+                    "postId": id_schema(),
                     "roleIds": id_array_schema(),
                     "status": {"type": "integer"}
                 },
-                "required": ["userName", "password", "deptId"]
+                "required": ["userName", "password", "deptId", "postId"]
             }),
         ),
         tool(
@@ -40,6 +41,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "tel": {"type": "string"},
                     "remark": {"type": "string"},
                     "deptId": id_schema(),
+                    "postId": id_schema(),
                     "roleIds": id_array_schema(),
                     "status": {"type": "integer"}
                 },
@@ -154,6 +156,44 @@ pub fn catalog() -> Vec<ToolSpec> {
         tool(
             "dept.delete",
             "删除部门节点",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "post.create",
+            "新增岗位",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "sort": {"type": "integer"},
+                    "status": {"type": "integer"}
+                },
+                "required": ["name", "description"]
+            }),
+        ),
+        tool(
+            "post.update",
+            "编辑岗位",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "sort": {"type": "integer"},
+                    "status": {"type": "integer"}
+                },
+                "required": ["id", "name", "description"]
+            }),
+        ),
+        tool(
+            "post.delete",
+            "删除岗位",
             json!({
                 "type": "object",
                 "properties": {"id": id_schema()},

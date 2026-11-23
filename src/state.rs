@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::domain::{
-    DeptRepository, DictRepository, LogRepository, MenuRepository, RoleRepository, ToolRepository,
-    UserRepository,
+    DeptRepository, DictRepository, LogRepository, MenuRepository, PostRepository, RoleRepository,
+    ToolRepository, UserRepository,
 };
 use crate::service::audit::AuditService;
 
@@ -25,6 +25,8 @@ pub struct Repositories {
     pub dicts: Arc<dyn DictRepository>,
     /// 部门仓储
     pub depts: Arc<dyn DeptRepository>,
+    /// 岗位仓储（公共配置，不参与数据范围）
+    pub posts: Arc<dyn PostRepository>,
     /// 日志仓储（读取限定在范围条件内）
     pub logs: Arc<dyn LogRepository>,
 }

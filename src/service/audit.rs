@@ -194,6 +194,7 @@ mod tests {
         let user = User {
             id: 7,
             dept_id: 3,
+            post_id: None,
             user_name: "alice".into(),
             password_hash: "x".into(),
             nickname: None,

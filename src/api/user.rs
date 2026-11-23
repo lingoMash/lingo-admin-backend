@@ -41,6 +41,8 @@ pub struct UserCreateRequest {
     remark: Option<String>,
     #[serde(deserialize_with = "id_json::deserialize_id")]
     dept_id: i64,
+    #[serde(deserialize_with = "id_json::deserialize_id")]
+    post_id: i64,
     #[serde(default, deserialize_with = "id_json::deserialize_ids")]
     role_ids: Vec<i64>,
     #[serde(default = "default_status")]
@@ -63,6 +65,8 @@ pub struct UserUpdateRequest {
     remark: Option<String>,
     #[serde(default, deserialize_with = "id_json::deserialize_opt_id")]
     dept_id: Option<i64>,
+    #[serde(default, deserialize_with = "id_json::deserialize_opt_id")]
+    post_id: Option<i64>,
     #[serde(default, deserialize_with = "id_json::deserialize_opt_ids")]
     role_ids: Option<Vec<i64>>,
     #[serde(default)]
@@ -118,7 +122,12 @@ pub async fn page(
                 .iter()
                 .map(|role| role_brief_json(role.role_id, &role.role_code, &role.role_name))
                 .collect();
-            user_to_json(&item.user, item.dept_name.as_deref(), roles)
+            user_to_json(
+                &item.user,
+                item.dept_name.as_deref(),
+                item.post_name.as_deref(),
+                roles,
+            )
         })
         .collect();
 
@@ -147,6 +156,7 @@ pub async fn create(
                 tel: req.tel,
                 remark: req.remark,
                 dept_id: req.dept_id,
+                post_id: req.post_id,
                 role_ids: req.role_ids,
                 status: req.status,
             },
@@ -176,6 +186,7 @@ pub async fn update(
                     remark: req.remark,
                 },
                 dept_id: req.dept_id,
+                post_id: req.post_id,
                 role_ids: req.role_ids,
                 status: req.status,
             },
@@ -229,6 +240,7 @@ fn user_service(state: &AppState) -> UserService<'_> {
         state.repos.roles.as_ref(),
         state.repos.tools.as_ref(),
         state.repos.depts.as_ref(),
+        state.repos.posts.as_ref(),
     )
 }
 
@@ -251,9 +263,14 @@ async fn respond_with_user(
         .find(user.dept_id)
         .await?
         .map(|dept| dept.name);
+    let post_name = match user.post_id {
+        Some(post_id) => state.repos.posts.find(post_id).await?.map(|post| post.name),
+        None => None,
+    };
     Ok(Json(ApiResponse::ok(user_to_json(
         &user,
         dept_name.as_deref(),
+        post_name.as_deref(),
         roles,
     ))))
 }
@@ -267,11 +284,18 @@ fn role_brief_json(id: i64, code: &str, name: &str) -> Value {
 }
 
 /// 用户对外 JSON 白名单：不含密码哈希等内部字段。
-fn user_to_json(user: &User, dept_name: Option<&str>, roles: Vec<Value>) -> Value {
+fn user_to_json(
+    user: &User,
+    dept_name: Option<&str>,
+    post_name: Option<&str>,
+    roles: Vec<Value>,
+) -> Value {
     json!({
         "id": id_json::id_text(user.id),
         "deptId": id_json::id_text(user.dept_id),
         "deptName": dept_name,
+        "postId": id_json::opt_id_text(user.post_id),
+        "postName": post_name,
         "userName": user.user_name,
         "nickname": user.nickname,
         "avatar": user.avatar,

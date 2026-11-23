@@ -2,6 +2,7 @@ pub mod audit;
 pub mod dept;
 pub mod dict;
 pub mod menu;
+pub mod post;
 pub mod role;
 pub mod scope_sql;
 pub mod system;

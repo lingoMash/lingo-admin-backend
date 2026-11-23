@@ -48,9 +48,15 @@ async fn main() -> anyhow::Result<()> {
         tools: store.clone(),
         dicts: store.clone(),
         depts: store.clone(),
+        posts: store.clone(),
         logs: store,
     });
-    bootstrap::run(repos.users.as_ref(), repos.depts.as_ref()).await?;
+    bootstrap::run(
+        repos.users.as_ref(),
+        repos.depts.as_ref(),
+        repos.posts.as_ref(),
+    )
+    .await?;
     bootstrap::reconcile_tools(&system, &service::tool_catalog::catalog()).await?;
     let audit = Arc::new(AuditService::new(system));
 
