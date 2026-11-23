@@ -10,6 +10,7 @@ async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
+jsonschema = { version = "0.63.1", default-features = false }
 jsonwebtoken = "9"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
 serde = { version = "1", features = ["derive"] }

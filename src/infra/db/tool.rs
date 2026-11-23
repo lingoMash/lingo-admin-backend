@@ -50,6 +50,8 @@ const SQL_LIST_REGISTERED: &str = concat!(
     " FROM sys_tool WHERE status = 'registered' ORDER BY name"
 );
 const SQL_FIND_TOOL: &str = concat!("SELECT ", tool_columns!(), " FROM sys_tool WHERE id = $1");
+const SQL_FIND_BY_NAME: &str =
+    concat!("SELECT ", tool_columns!(), " FROM sys_tool WHERE name = $1");
 const SQL_LIST_FOR_USER: &str = concat!(
     "SELECT DISTINCT ",
     "t.id, t.name, t.description, t.input_schema, t.output_schema, t.exposure, t.route, ",
@@ -74,6 +76,14 @@ impl ToolRepository for PgStore {
     async fn find_tool(&self, id: i64) -> anyhow::Result<Option<Tool>> {
         let row = sqlx::query_as::<_, ToolRow>(SQL_FIND_TOOL)
             .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_by_name(&self, name: &str) -> anyhow::Result<Option<Tool>> {
+        let row = sqlx::query_as::<_, ToolRow>(SQL_FIND_BY_NAME)
+            .bind(name)
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(Into::into))

@@ -5,4 +5,5 @@ pub mod dict;
 pub mod menu;
 pub mod role;
 pub mod tool_catalog;
+pub mod tool_gateway;
 pub mod user;

@@ -86,6 +86,8 @@ pub fn build(state: AppState) -> Router {
         )
         // 工具清单（按钮绑定）
         .route("/system/tools", get(api::tool::list))
+        // 统一工具调用网关
+        .route("/tools/{name}", post(api::tool::invoke))
         // 日志查询（结果叠加调用者范围条件）
         .route("/logs/login", get(api::audit::login_logs))
         .route("/logs/oper", get(api::audit::oper_logs))

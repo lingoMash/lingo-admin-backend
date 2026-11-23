@@ -95,6 +95,9 @@ pub trait ToolRepository: Send + Sync {
 
     async fn find_tool(&self, id: i64) -> anyhow::Result<Option<Tool>>;
 
+    /// 按唯一名称查找（含停用工具，供网关判定使用）。
+    async fn find_by_name(&self, name: &str) -> anyhow::Result<Option<Tool>>;
+
     /// 用户经角色授权可调用的工具（仅 registered）
     async fn list_for_user(&self, user_id: i64) -> anyhow::Result<Vec<Tool>>;
 }

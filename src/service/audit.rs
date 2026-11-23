@@ -66,6 +66,10 @@ pub async fn record_oper(State(state): State<AppState>, req: Request, next: Next
     }
 
     let path = req.uri().path().to_string();
+    // 工具调用由网关写入更完整的审计，避免中间件重复记录
+    if path.starts_with("/api/v1/tools/") {
+        return next.run(req).await;
+    }
     let caller = req.extensions().get::<CurrentUser>().cloned();
     let started = Instant::now();
 
