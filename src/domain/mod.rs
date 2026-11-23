@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod dept;
 pub mod dict;
 pub mod menu;
@@ -6,6 +7,10 @@ pub mod scope;
 pub mod tool;
 pub mod user;
 
+pub use audit::{
+    LogRepository, LoginLog, LoginLogEntry, LoginLogPage, LoginLogQuery, OperLog, OperLogEntry,
+    OperLogPage, OperLogQuery,
+};
 pub use dept::{Dept, DeptInput, DeptRepository};
 pub use dict::{DictEntry, DictItem, DictRepository, DictType};
 pub use menu::{Menu, MenuInput, MenuRepository};

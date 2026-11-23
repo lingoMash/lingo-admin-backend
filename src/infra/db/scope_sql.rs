@@ -100,6 +100,40 @@ pub fn push_user_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScop
     }
 }
 
+/// 把日志表的范围条件写入查询构建器（别名固定为 `l`）。
+///
+/// 归属字段为写入时快照：`l.dept_id` 表达部门归属，`l.create_by` 表达本人归属。
+pub fn push_log_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope) {
+    match scope {
+        ResolvedScope::All => {
+            qb.push("TRUE");
+        }
+        ResolvedScope::Depts(ids) => {
+            if ids.is_empty() {
+                qb.push("FALSE");
+            } else {
+                qb.push("l.dept_id = ANY(").push_bind(ids.clone()).push(")");
+            }
+        }
+        ResolvedScope::SelfOnly(user_id) => {
+            qb.push("l.create_by = ").push_bind(*user_id);
+        }
+        ResolvedScope::Union(parts) => {
+            qb.push("(");
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                push_log_scope(qb, part);
+            }
+            qb.push(")");
+        }
+        ResolvedScope::Empty => {
+            qb.push("FALSE");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +186,25 @@ mod tests {
             build(&scope).sql(),
             "SELECT 1 FROM sys_user u WHERE (u.dept_id = ANY($1) OR u.id = $2)"
         );
+    }
+
+    #[test]
+    fn log_scope_uses_snapshot_columns() {
+        let mut qb = QueryBuilder::new("SELECT 1 FROM sys_login_log l WHERE ");
+        push_log_scope(
+            &mut qb,
+            &ResolvedScope::Union(vec![
+                ResolvedScope::Depts(vec![10]),
+                ResolvedScope::SelfOnly(42),
+            ]),
+        );
+        assert_eq!(
+            qb.sql(),
+            "SELECT 1 FROM sys_login_log l WHERE (l.dept_id = ANY($1) OR l.create_by = $2)"
+        );
+
+        let mut empty = QueryBuilder::new("SELECT 1 FROM sys_oper_log l WHERE ");
+        push_log_scope(&mut empty, &ResolvedScope::Empty);
+        assert_eq!(empty.sql(), "SELECT 1 FROM sys_oper_log l WHERE FALSE");
     }
 }

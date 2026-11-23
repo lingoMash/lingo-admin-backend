@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 use cache::Cache;
 use config::AppConfig;
+use infra::db::SystemChannel;
+use service::audit::AuditService;
 use shared::id;
 use state::{AppState, Repositories};
 use tracing_subscriber::EnvFilter;
@@ -36,6 +38,8 @@ async fn main() -> anyhow::Result<()> {
         config.snowflake.worker_id,
         config.snowflake.datacenter_id,
     )?);
+    // 系统通道只交给装配根：启动引导与审计模块
+    let system = SystemChannel::new(pool.clone(), ids.clone());
     let store = Arc::new(infra::db::PgStore::new(pool, ids));
     let repos = Arc::new(Repositories {
         users: store.clone(),
@@ -43,18 +47,23 @@ async fn main() -> anyhow::Result<()> {
         menus: store.clone(),
         tools: store.clone(),
         dicts: store.clone(),
-        depts: store,
+        depts: store.clone(),
+        logs: store,
     });
     bootstrap::run(repos.users.as_ref(), repos.depts.as_ref()).await?;
+    let audit = Arc::new(AuditService::new(system));
 
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(config, cache, repos));
+    let app = router::build(AppState::new(config, cache, repos, audit));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

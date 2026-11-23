@@ -1,10 +1,17 @@
-use axum::{Extension, Json, extract::State};
+use std::net::SocketAddr;
+
+use axum::{
+    Extension, Json,
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, header::USER_AGENT},
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::auth::{CurrentUser, decode_token, issue_pair, revoke, verify_password};
-use crate::domain::{Menu, User};
+use crate::domain::{LoginLogEntry, Menu, User};
 use crate::error::AppError;
+use crate::service::audit::login_snapshot;
 use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
 
@@ -27,24 +34,62 @@ pub struct LogoutRequest {
     refresh_token: Option<String>,
 }
 
-/// 登录：校验密码后签发双令牌，返回用户信息、角色与可调用工具清单
+/// 登录：校验密码后签发双令牌，返回用户信息、角色与可调用工具清单。
+///
+/// 成功与失败都写入登录日志，部门与操作人取写入时快照。
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let user = state
-        .repos
-        .users
-        .find_by_username(&req.user_name)
-        .await?
-        .ok_or_else(|| AppError::BadRequest("用户名或密码错误".into()))?;
+    let ip = client_ip(&addr, &headers);
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    let user = match state.repos.users.find_by_username(&req.user_name).await? {
+        Some(user) => user,
+        None => {
+            record_login(
+                &state,
+                login_snapshot(None, &req.user_name, ip, user_agent, 0, "用户不存在"),
+            )
+            .await;
+            return Err(AppError::BadRequest("用户名或密码错误".into()));
+        }
+    };
 
     if !verify_password(&user.password_hash, &req.password) {
+        record_login(
+            &state,
+            login_snapshot(Some(&user), &user.user_name, ip, user_agent, 0, "密码错误"),
+        )
+        .await;
         return Err(AppError::BadRequest("用户名或密码错误".into()));
     }
     if user.status != 1 {
+        record_login(
+            &state,
+            login_snapshot(
+                Some(&user),
+                &user.user_name,
+                ip,
+                user_agent,
+                0,
+                "账号已禁用",
+            ),
+        )
+        .await;
         return Err(AppError::Forbidden("账号已禁用".into()));
     }
+
+    record_login(
+        &state,
+        login_snapshot(Some(&user), &user.user_name, ip, user_agent, 1, "登录成功"),
+    )
+    .await;
 
     let tokens = issue_pair(&state.config.auth, user.id, &user.user_name)?;
     let mut payload = profile_payload(&state, &user).await?;
@@ -53,6 +98,25 @@ pub async fn login(
         map.insert("refreshToken".into(), json!(tokens.refresh_token));
     }
     Ok(Json(ApiResponse::ok(payload)))
+}
+
+/// 登录日志写入失败不阻断登录，仅记录错误。
+async fn record_login(state: &AppState, entry: LoginLogEntry) {
+    if let Err(error) = state.audit.login(&entry).await {
+        tracing::error!(error = %error, user_name = %entry.user_name, "写入登录日志失败");
+    }
+}
+
+/// 客户端 IP：优先取反向代理头，否则取连接地址。
+fn client_ip(addr: &SocketAddr, headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(addr.ip().to_string()))
 }
 
 /// 刷新令牌：校验 refreshToken 后轮换双令牌，旧 refresh 立即失效

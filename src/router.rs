@@ -4,7 +4,7 @@ use axum::{
 };
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::{api, auth, error::AppError, state::AppState};
+use crate::{api, auth, error::AppError, service, state::AppState};
 
 /// 组装全部路由；新模块的公开接口在此注册。
 pub fn build(state: AppState) -> Router {
@@ -86,6 +86,14 @@ pub fn build(state: AppState) -> Router {
         )
         // 工具清单（按钮绑定）
         .route("/system/tools", get(api::tool::list))
+        // 日志查询（结果叠加调用者范围条件）
+        .route("/logs/login", get(api::audit::login_logs))
+        .route("/logs/oper", get(api::audit::oper_logs))
+        // 先挂审计，再挂认证：外层认证先执行，内层审计才能拿到 CurrentUser
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            service::audit::record_oper,
+        ))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::guard));
 
     let public = Router::new()

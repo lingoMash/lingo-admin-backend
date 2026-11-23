@@ -1,10 +1,17 @@
+pub mod audit;
 pub mod dept;
 pub mod dict;
 pub mod menu;
 pub mod role;
 pub mod scope_sql;
+pub mod system;
 pub mod tool;
 pub mod user;
+
+#[cfg(test)]
+pub(crate) mod test_db;
+
+pub(crate) use system::SystemChannel;
 
 use std::sync::Arc;
 

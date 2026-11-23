@@ -3,8 +3,10 @@ use std::sync::Arc;
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::domain::{
-    DeptRepository, DictRepository, MenuRepository, RoleRepository, ToolRepository, UserRepository,
+    DeptRepository, DictRepository, LogRepository, MenuRepository, RoleRepository, ToolRepository,
+    UserRepository,
 };
+use crate::service::audit::AuditService;
 
 /// 各模块按需取用的仓库集合。
 ///
@@ -23,9 +25,11 @@ pub struct Repositories {
     pub dicts: Arc<dyn DictRepository>,
     /// 部门仓储
     pub depts: Arc<dyn DeptRepository>,
+    /// 日志仓储（读取限定在范围条件内）
+    pub logs: Arc<dyn LogRepository>,
 }
 
-/// 全局共享状态：配置、缓存与按模块拆分的仓库。
+/// 全局共享状态：配置、缓存、审计写入与按模块拆分的仓库。
 #[derive(Clone)]
 pub struct AppState {
     /// 应用配置
@@ -34,14 +38,22 @@ pub struct AppState {
     pub cache: Arc<Cache>,
     /// 仓库集合
     pub repos: Arc<Repositories>,
+    /// 审计写入：只写不读，不暴露系统通道
+    pub audit: Arc<AuditService>,
 }
 
 impl AppState {
-    pub fn new(config: AppConfig, cache: Arc<Cache>, repos: Arc<Repositories>) -> Self {
+    pub fn new(
+        config: AppConfig,
+        cache: Arc<Cache>,
+        repos: Arc<Repositories>,
+        audit: Arc<AuditService>,
+    ) -> Self {
         Self {
             config: Arc::new(config),
             cache,
             repos,
+            audit,
         }
     }
 }

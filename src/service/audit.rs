@@ -1,0 +1,215 @@
+use std::time::Instant;
+
+use axum::{
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::Method,
+    middleware::Next,
+    response::Response,
+};
+use serde_json::Value;
+
+use crate::auth::CurrentUser;
+use crate::domain::audit::{LoginLogEntry, OperLogEntry};
+use crate::domain::user::User;
+use crate::infra::db::SystemChannel;
+use crate::state::AppState;
+
+/// 审计服务：只暴露写入能力，业务接口与工具实现无法读取日志或改写范围条件。
+pub struct AuditService {
+    channel: SystemChannel,
+}
+
+impl AuditService {
+    pub fn new(channel: SystemChannel) -> Self {
+        Self { channel }
+    }
+
+    /// 写入登录日志；部门与操作人取写入时快照。
+    pub async fn login(&self, entry: &LoginLogEntry) -> anyhow::Result<()> {
+        self.channel.write_login_log(entry).await
+    }
+
+    /// 写入操作日志；部门与操作人取写入时快照。
+    pub async fn oper(&self, entry: &OperLogEntry) -> anyhow::Result<()> {
+        self.channel.write_oper_log(entry).await
+    }
+}
+
+/// 生成登录日志快照：部门取用户当前归属，操作人取用户 id。
+pub fn login_snapshot(
+    user: Option<&User>,
+    user_name: &str,
+    ip: Option<String>,
+    user_agent: Option<String>,
+    status: i16,
+    message: &str,
+) -> LoginLogEntry {
+    LoginLogEntry {
+        user_id: user.map(|u| u.id),
+        user_name: user_name.to_string(),
+        dept_id: user.map(|u| u.dept_id),
+        ip,
+        user_agent,
+        status,
+        message: Some(message.to_string()),
+    }
+}
+
+/// 审计中间件：记录写请求的操作人、部门快照与结果；读取请求不记录。
+///
+/// 必须挂在认证守卫内侧，才能取得 [`CurrentUser`]。
+pub async fn record_oper(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    if !is_mutating(&method) {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path().to_string();
+    let caller = req.extensions().get::<CurrentUser>().cloned();
+    let started = Instant::now();
+
+    let response = next.run(req).await;
+    let (parts, body) = response.into_parts();
+    // 响应体均为 JSON，缓冲后可同时把结果回给调用方并解析业务码
+    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::error!(error = %error, path = %path, "审计读取响应体失败");
+            return Response::from_parts(parts, Body::empty());
+        }
+    };
+    let result = summarize_result(&bytes);
+    let response = Response::from_parts(parts, Body::from(bytes));
+
+    if let Some(caller) = caller {
+        match state.repos.users.find_by_id(caller.id).await {
+            Ok(Some(user)) => {
+                let entry = OperLogEntry {
+                    user_id: Some(user.id),
+                    dept_id: Some(user.dept_id),
+                    module: module_of(&path),
+                    action: method.as_str().to_string(),
+                    method: Some(method.as_str().to_string()),
+                    path: Some(path.clone()),
+                    params: None,
+                    result: Some(result),
+                    cost_ms: started.elapsed().as_millis() as i64,
+                };
+                if let Err(error) = state.audit.oper(&entry).await {
+                    tracing::error!(error = %error, path = %path, "写入操作日志失败");
+                }
+            }
+            Ok(None) => tracing::warn!(user_id = caller.id, "审计时用户不存在，跳过操作日志"),
+            Err(error) => tracing::error!(error = %error, "审计读取用户快照失败"),
+        }
+    }
+
+    response
+}
+
+/// 响应体上限：超出视为异常响应，避免审计缓冲拖垮内存。
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_mutating(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+/// 模块名取 `/api/v1/<module>/...` 的第一段。
+fn module_of(path: &str) -> String {
+    path.trim_start_matches('/')
+        .strip_prefix("api/v1/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// 审计结果：成功记业务码，失败记「业务码: 消息」。
+fn summarize_result(body: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return "unparsable".to_string();
+    };
+    let code = value.get("code").and_then(Value::as_u64).unwrap_or(0);
+    if code == 200 {
+        return "200".to_string();
+    }
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message: String = message.chars().take(200).collect();
+    if message.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {message}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_write_methods_are_audited() {
+        assert!(is_mutating(&Method::POST));
+        assert!(is_mutating(&Method::PUT));
+        assert!(is_mutating(&Method::DELETE));
+        assert!(!is_mutating(&Method::GET));
+        assert!(!is_mutating(&Method::HEAD));
+    }
+
+    #[test]
+    fn module_is_first_segment_after_version_prefix() {
+        assert_eq!(module_of("/api/v1/system/users/1/status"), "system");
+        assert_eq!(module_of("/api/v1/logs/login"), "logs");
+        assert_eq!(module_of("/api/v1"), "unknown");
+        assert_eq!(module_of("/health"), "unknown");
+    }
+
+    #[test]
+    fn result_keeps_success_code_and_failure_message() {
+        assert_eq!(
+            summarize_result(br#"{"code":200,"message":"ok","data":null}"#),
+            "200"
+        );
+        assert_eq!(
+            summarize_result(
+                "{\"code\":403,\"message\":\"无权执行该操作\",\"data\":null}".as_bytes()
+            ),
+            "403: 无权执行该操作"
+        );
+        assert_eq!(summarize_result(b"not-json"), "unparsable");
+    }
+
+    #[test]
+    fn login_snapshot_freezes_department_and_operator() {
+        let user = User {
+            id: 7,
+            dept_id: 3,
+            user_name: "alice".into(),
+            password_hash: "x".into(),
+            nickname: None,
+            avatar: None,
+            gender: None,
+            email: None,
+            tel: None,
+            status: 1,
+            remark: None,
+            create_by: None,
+            create_time: chrono::Utc::now(),
+            update_by: None,
+            update_time: chrono::Utc::now(),
+        };
+        let entry = login_snapshot(Some(&user), "alice", None, None, 1, "登录成功");
+        assert_eq!(entry.user_id, Some(7));
+        assert_eq!(entry.dept_id, Some(3));
+
+        let failed = login_snapshot(None, "ghost", None, None, 0, "用户不存在");
+        assert_eq!(failed.user_id, None);
+        assert_eq!(failed.dept_id, None);
+    }
+}
