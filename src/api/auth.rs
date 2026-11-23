@@ -64,6 +64,16 @@ pub async fn refresh(
         return Err(AppError::Unauthorized("令牌类型错误".into()));
     }
 
+    // 刷新令牌一次性使用：已轮换或已登出的 refresh 一律拒绝
+    let revoked: Option<bool> = state
+        .cache
+        .get(&format!("auth:revoked:{}", claims.jti))
+        .await
+        .map_err(AppError::Cache)?;
+    if revoked.unwrap_or(false) {
+        return Err(AppError::Unauthorized("刷新令牌已失效".into()));
+    }
+
     let user = state
         .store
         .find_by_id(claims.uid)

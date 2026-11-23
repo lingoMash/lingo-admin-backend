@@ -4,7 +4,8 @@ use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
 
 use crate::config::DatabaseConfig;
 use crate::domain::{
-    Menu, MenuRepository, Role, RoleRepository, Tool, ToolRepository, User, UserRepository,
+    Menu, MenuRepository, Role, RoleRepository, Tool, ToolRepository, User, UserPage,
+    UserRepository,
 };
 
 /// 建立连接池；连接串只在数据访问层内使用（规范 01）。
@@ -91,6 +92,42 @@ impl UserRepository for PgStore {
             .fetch_one(&self.pool)
             .await?;
         Ok(count)
+    }
+
+    async fn page(
+        &self,
+        page: i64,
+        page_size: i64,
+        keyword: Option<&str>,
+        status: Option<i16>,
+    ) -> anyhow::Result<UserPage> {
+        const FILTER: &str = "($1::text IS NULL
+                OR user_name ILIKE '%' || $1 || '%'
+                OR COALESCE(nickname, '') ILIKE '%' || $1 || '%')
+             AND ($2::smallint IS NULL OR status = $2)";
+
+        let count_sql = format!("SELECT COUNT(*) FROM sys_user WHERE {FILTER}");
+        let (total,): (i64,) = sqlx::query_as(&count_sql)
+            .bind(keyword)
+            .bind(status)
+            .fetch_one(&self.pool)
+            .await?;
+
+        let list_sql = format!(
+            "SELECT {USER_COLUMNS} FROM sys_user WHERE {FILTER} ORDER BY id LIMIT $3 OFFSET $4"
+        );
+        let rows = sqlx::query_as::<_, UserRow>(&list_sql)
+            .bind(keyword)
+            .bind(status)
+            .bind(page_size)
+            .bind((page - 1).max(0) * page_size)
+            .fetch_all(&self.pool)
+            .await?;
+
+        Ok(UserPage {
+            total,
+            list: rows.into_iter().map(Into::into).collect(),
+        })
     }
 
     async fn create(

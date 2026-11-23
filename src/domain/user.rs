@@ -21,6 +21,12 @@ pub struct User {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UserPage {
+    pub total: i64,
+    pub list: Vec<User>,
+}
+
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     async fn find_by_username(&self, user_name: &str) -> anyhow::Result<Option<User>>;
@@ -28,6 +34,15 @@ pub trait UserRepository: Send + Sync {
     async fn find_by_id(&self, id: i64) -> anyhow::Result<Option<User>>;
 
     async fn count(&self) -> anyhow::Result<i64>;
+
+    /// 分页查询：关键字匹配用户名/昵称，status 为空表示不限
+    async fn page(
+        &self,
+        page: i64,
+        page_size: i64,
+        keyword: Option<&str>,
+        status: Option<i16>,
+    ) -> anyhow::Result<UserPage>;
 
     async fn create(
         &self,
