@@ -84,8 +84,14 @@ pub fn build(state: AppState) -> Router {
             "/system/menus/{id}",
             axum::routing::put(api::menu::update).delete(api::menu::delete),
         )
-        // 工具清单（按钮绑定）
+        // 工具管理（清单 / 详情 / 启停 / 删除 / 在线测试）
         .route("/system/tools", get(api::tool::list))
+        .route(
+            "/system/tools/{id}",
+            get(api::tool::detail).delete(api::tool::delete),
+        )
+        .route("/system/tools/{id}/status", put(api::tool::update_status))
+        .route("/system/tools/{id}/test", post(api::tool::test))
         // 统一工具调用网关
         .route("/tools/{name}", post(api::tool::invoke))
         // 日志查询（结果叠加调用者范围条件）

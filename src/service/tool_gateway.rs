@@ -4,12 +4,14 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::domain::{
-    DeptRepository, MenuRepository, OperLogEntry, RoleRepository, ToolRepository, UserRepository,
+    DeptRepository, MenuRepository, OperLogEntry, RoleRepository, ToolQuery, ToolRepository,
+    UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::audit::AuditService;
 use crate::service::menu::{MenuDraft, MenuService};
+use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json};
 use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
 use crate::shared::id_json;
 
@@ -201,6 +203,44 @@ impl ToolGateway<'_> {
                 let id = required_id(params, "id")?;
                 MenuService::new(self.menus, self.tools).delete(id).await?;
                 Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "tool.list" => {
+                let query = ToolQuery {
+                    keyword: opt_str(params, "keyword")?,
+                    exposure: opt_str(params, "exposure")?,
+                    status: opt_str(params, "status")?,
+                };
+                let tools = ToolAdminService::new(self.tools, self.menus)
+                    .list(caller, &query)
+                    .await?;
+                Ok(Value::Array(tools.iter().map(tool_json).collect()))
+            }
+            "tool.status" => {
+                let id = required_id(params, "id")?;
+                let status = required_str(params, "status")?;
+                ToolAdminService::new(self.tools, self.menus)
+                    .update_status(caller, id, &status)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id), "status": status }))
+            }
+            "tool.delete" => {
+                let id = required_id(params, "id")?;
+                ToolAdminService::new(self.tools, self.menus)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "tool.test" => {
+                let target = required_str(params, "name")?;
+                if target == TOOL_TEST {
+                    return Err(AppError::BadRequest("不能通过工具测试调用自身".into()));
+                }
+                let inner = params
+                    .get("params")
+                    .filter(|value| !value.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                Box::pin(self.invoke(caller, &target, &inner)).await
             }
             other => Err(AppError::Internal(anyhow::anyhow!(
                 "工具 {other} 已注册但未挂接实现"

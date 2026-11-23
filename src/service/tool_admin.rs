@@ -1,0 +1,260 @@
+use serde_json::{Value, json};
+
+use crate::domain::{MenuRepository, Tool, ToolQuery, ToolRepository};
+use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool};
+use crate::shared::id_json;
+
+/// 工具清单与详情所需工具。
+pub const TOOL_LIST: &str = "tool.list";
+/// 启停工具所需工具。
+pub const TOOL_STATUS: &str = "tool.status";
+/// 删除工具所需工具。
+pub const TOOL_DELETE: &str = "tool.delete";
+/// 在线调用测试所需工具。
+pub const TOOL_TEST: &str = "tool.test";
+
+/// 暴露面取值
+pub const TOOL_EXPOSURES: [&str; 3] = ["llm", "api", "both"];
+/// 启停状态取值
+pub const TOOL_STATUSES: [&str; 2] = ["registered", "disabled"];
+
+/// 工具管理服务：清单、详情、启停、删除。写操作由工具授权判定。
+pub struct ToolAdminService<'a> {
+    tools: &'a dyn ToolRepository,
+    menus: &'a dyn MenuRepository,
+}
+
+impl<'a> ToolAdminService<'a> {
+    pub fn new(tools: &'a dyn ToolRepository, menus: &'a dyn MenuRepository) -> Self {
+        Self { tools, menus }
+    }
+
+    /// 工具清单：按名称 / 暴露面 / 状态筛选，管理视图可看到已停用工具。
+    pub async fn list(
+        &self,
+        caller: &CallerContext,
+        query: &ToolQuery,
+    ) -> Result<Vec<Tool>, AppError> {
+        ensure_tool(caller, self.tools, TOOL_LIST).await?;
+        validate_query(query)?;
+        Ok(self.tools.list(query).await?)
+    }
+
+    /// 工具详情：含 input / output schema 与来源、版本。
+    pub async fn detail(&self, caller: &CallerContext, id: i64) -> Result<Tool, AppError> {
+        ensure_tool(caller, self.tools, TOOL_LIST).await?;
+        self.tools
+            .find_tool(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("工具不存在".into()))
+    }
+
+    /// 启停工具；只接受 registered / disabled。
+    pub async fn update_status(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        status: &str,
+    ) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, TOOL_STATUS).await?;
+        if !TOOL_STATUSES.contains(&status) {
+            return Err(AppError::BadRequest(
+                "工具状态只能为 registered / disabled".into(),
+            ));
+        }
+        if !self.tools.update_status(id, status).await? {
+            return Err(AppError::NotFound("工具不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 删除工具：必须先停用，且没有任何菜单按钮引用。
+    pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, TOOL_DELETE).await?;
+        let tool = self
+            .tools
+            .find_tool(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("工具不存在".into()))?;
+        if tool.status != "disabled" {
+            return Err(AppError::BadRequest("请先停用工具再删除".into()));
+        }
+        if self.menus.count_by_tool(id).await? > 0 {
+            return Err(AppError::BadRequest(
+                "工具仍被菜单按钮引用，请先解除绑定".into(),
+            ));
+        }
+        if !self.tools.delete(id).await? {
+            return Err(AppError::NotFound("工具不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 在线调用测试的授权判定；实际调用复用统一网关。
+    pub async fn ensure_testable(&self, caller: &CallerContext) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, TOOL_TEST).await
+    }
+}
+
+/// 工具视图：接口与工具调用共用同一份字段映射。
+pub fn tool_json(tool: &Tool) -> Value {
+    json!({
+        "id": id_json::id_text(tool.id),
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "outputSchema": tool.output_schema,
+        "exposure": tool.exposure,
+        "route": tool.route,
+        "source": tool.source,
+        "version": tool.version,
+        "status": tool.status,
+        "superOnly": tool.super_only,
+    })
+}
+
+fn validate_query(query: &ToolQuery) -> Result<(), AppError> {
+    if let Some(exposure) = query.exposure.as_deref()
+        && !TOOL_EXPOSURES.contains(&exposure)
+    {
+        return Err(AppError::BadRequest("暴露面只能为 llm / api / both".into()));
+    }
+    if let Some(status) = query.status.as_deref()
+        && !TOOL_STATUSES.contains(&status)
+    {
+        return Err(AppError::BadRequest(
+            "工具状态只能为 registered / disabled".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::domain::ScopeCondition;
+    use crate::infra::db::{PgStore, SystemChannel, test_db};
+    use crate::service::tool_catalog;
+
+    #[tokio::test]
+    async fn list_filters_status_and_delete_requires_disabled_and_unreferenced() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let channel = SystemChannel::new(pool.clone(), ids.clone());
+        channel
+            .reconcile_tools(&tool_catalog::catalog())
+            .await
+            .unwrap();
+        let service = ToolAdminService::new(&store, &store);
+
+        let caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+
+        let suffix = ids.next_id().unwrap().to_string();
+        let registered = format!("pg.admin_reg_{suffix}");
+        let disabled = format!("pg.admin_dis_{suffix}");
+        for (name, status) in [(&registered, "registered"), (&disabled, "disabled")] {
+            sqlx::query(
+                "INSERT INTO sys_tool
+                    (id, name, description, input_schema, source, version, status, super_only)
+                 VALUES ($1, $2, '管理面测试工具', '{\"type\":\"object\"}'::jsonb, 'manual', '0.1.0', $3, FALSE)",
+            )
+            .bind(ids.next_id().unwrap())
+            .bind(name)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let keyword = Some(suffix.clone());
+        let all = service
+            .list(
+                &caller,
+                &ToolQuery {
+                    keyword: keyword.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2, "管理视图默认不限状态");
+
+        let only_disabled = service
+            .list(
+                &caller,
+                &ToolQuery {
+                    keyword: keyword.clone(),
+                    status: Some("disabled".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(only_disabled.len(), 1);
+        assert_eq!(only_disabled[0].name, disabled);
+
+        let bad_status = service
+            .update_status(&caller, only_disabled[0].id, "paused")
+            .await;
+        assert!(matches!(bad_status, Err(AppError::BadRequest(_))));
+
+        let registered_id = all
+            .iter()
+            .find(|tool| tool.name == registered)
+            .map(|tool| tool.id)
+            .unwrap();
+        let delete_running = service.delete(&caller, registered_id).await;
+        assert!(matches!(delete_running, Err(AppError::BadRequest(_))));
+
+        service
+            .update_status(&caller, registered_id, "disabled")
+            .await
+            .unwrap();
+
+        // 被菜单按钮引用的工具不可删除
+        let menu_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_menu (id, pid, type, name, title, tool_id)
+             VALUES ($1, NULL, 'button', $2, '测试按钮', $3)",
+        )
+        .bind(menu_id)
+        .bind(format!("pg_menu_{menu_id}"))
+        .bind(registered_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let referenced = service.delete(&caller, registered_id).await;
+        assert!(matches!(referenced, Err(AppError::BadRequest(_))));
+
+        sqlx::query("DELETE FROM sys_menu WHERE id = $1")
+            .bind(menu_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        service.delete(&caller, registered_id).await.unwrap();
+        assert!(store.find_tool(registered_id).await.unwrap().is_none());
+
+        // 无授权的非 super 不得进入管理面
+        let denied_caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: false,
+            scope: ScopeCondition::SelfOnly { user_id: 0 },
+            dept_subtree: Some(Vec::new()),
+            scope_rank: 1,
+        };
+        let denied = service.list(&denied_caller, &ToolQuery::default()).await;
+        assert!(matches!(denied, Err(AppError::Forbidden(_))));
+    }
+}

@@ -60,4 +60,7 @@ pub trait MenuRepository: Send + Sync {
 
     /// 直接子节点数量（删除前校验）
     async fn count_menu_children(&self, id: i64) -> anyhow::Result<i64>;
+
+    /// 引用指定工具的菜单节点数量（删除工具前校验）
+    async fn count_by_tool(&self, tool_id: i64) -> anyhow::Result<i64>;
 }

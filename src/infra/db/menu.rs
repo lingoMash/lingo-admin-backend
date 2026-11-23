@@ -185,4 +185,12 @@ impl MenuRepository for PgStore {
             .await?;
         Ok(count)
     }
+
+    async fn count_by_tool(&self, tool_id: i64) -> anyhow::Result<i64> {
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sys_menu WHERE tool_id = $1")
+            .bind(tool_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
 }

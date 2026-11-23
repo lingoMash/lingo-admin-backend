@@ -303,6 +303,51 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["id", "dataScope"]
             }),
         ),
+        tool(
+            "tool.list",
+            "查询工具清单（按名称 / 暴露面 / 状态筛选）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string"},
+                    "exposure": {"type": "string", "enum": ["llm", "api", "both"]},
+                    "status": {"type": "string", "enum": ["registered", "disabled"]}
+                }
+            }),
+        ),
+        tool(
+            "tool.status",
+            "启停工具",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "status": {"type": "string", "enum": ["registered", "disabled"]}
+                },
+                "required": ["id", "status"]
+            }),
+        ),
+        tool(
+            "tool.delete",
+            "删除已停用且无按钮引用的工具",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "tool.test",
+            "在线调用测试指定工具",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "params": {"type": "object"}
+                },
+                "required": ["name"]
+            }),
+        ),
     ]
 }
 

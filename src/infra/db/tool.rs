@@ -1,7 +1,7 @@
 use async_trait::async_trait;
-use sqlx::FromRow;
+use sqlx::{FromRow, Postgres, QueryBuilder};
 
-use crate::domain::{Tool, ToolRepository};
+use crate::domain::{Tool, ToolQuery, ToolRepository};
 
 use super::PgStore;
 
@@ -52,6 +52,8 @@ const SQL_LIST_REGISTERED: &str = concat!(
 const SQL_FIND_TOOL: &str = concat!("SELECT ", tool_columns!(), " FROM sys_tool WHERE id = $1");
 const SQL_FIND_BY_NAME: &str =
     concat!("SELECT ", tool_columns!(), " FROM sys_tool WHERE name = $1");
+const SQL_UPDATE_STATUS: &str = "UPDATE sys_tool SET status = $2, updated_at = now() WHERE id = $1";
+const SQL_DELETE: &str = "DELETE FROM sys_tool WHERE id = $1 AND status = 'disabled'";
 const SQL_LIST_FOR_USER: &str = concat!(
     "SELECT DISTINCT ",
     "t.id, t.name, t.description, t.input_schema, t.output_schema, t.exposure, t.route, ",
@@ -70,6 +72,30 @@ impl ToolRepository for PgStore {
         let rows = sqlx::query_as::<_, ToolRow>(SQL_LIST_REGISTERED)
             .fetch_all(&self.pool)
             .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn list(&self, query: &ToolQuery) -> anyhow::Result<Vec<Tool>> {
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(concat!(
+            "SELECT ",
+            tool_columns!(),
+            " FROM sys_tool WHERE TRUE"
+        ));
+        if let Some(keyword) = query.keyword.as_deref() {
+            qb.push(" AND (name ILIKE ")
+                .push_bind(format!("%{keyword}%"))
+                .push(" OR description ILIKE ")
+                .push_bind(format!("%{keyword}%"))
+                .push(")");
+        }
+        if let Some(exposure) = query.exposure.as_deref() {
+            qb.push(" AND exposure = ").push_bind(exposure.to_string());
+        }
+        if let Some(status) = query.status.as_deref() {
+            qb.push(" AND status = ").push_bind(status.to_string());
+        }
+        qb.push(" ORDER BY name");
+        let rows = qb.build_query_as::<ToolRow>().fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
@@ -95,5 +121,19 @@ impl ToolRepository for PgStore {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn update_status(&self, id: i64, status: &str) -> anyhow::Result<bool> {
+        let result = sqlx::query(SQL_UPDATE_STATUS)
+            .bind(id)
+            .bind(status)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn delete(&self, id: i64) -> anyhow::Result<bool> {
+        let result = sqlx::query(SQL_DELETE).bind(id).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
     }
 }

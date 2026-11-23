@@ -89,9 +89,23 @@ pub fn plan_reconcile(code: &[ToolSpec], existing: &[ToolRegistryEntry]) -> Reco
     }
 }
 
+/// 工具清单查询条件；未设置的字段不参与过滤。
+#[derive(Debug, Clone, Default)]
+pub struct ToolQuery {
+    /// 名称或描述模糊匹配
+    pub keyword: Option<String>,
+    /// llm | api | both
+    pub exposure: Option<String>,
+    /// registered | disabled；None 表示不限
+    pub status: Option<String>,
+}
+
 #[async_trait]
 pub trait ToolRepository: Send + Sync {
     async fn list_registered(&self) -> anyhow::Result<Vec<Tool>>;
+
+    /// 管理视图：按名称 / 暴露面 / 状态筛选。
+    async fn list(&self, query: &ToolQuery) -> anyhow::Result<Vec<Tool>>;
 
     async fn find_tool(&self, id: i64) -> anyhow::Result<Option<Tool>>;
 
@@ -100,6 +114,12 @@ pub trait ToolRepository: Send + Sync {
 
     /// 用户经角色授权可调用的工具（仅 registered）
     async fn list_for_user(&self, user_id: i64) -> anyhow::Result<Vec<Tool>>;
+
+    /// 启停工具；返回是否命中目标行。
+    async fn update_status(&self, id: i64, status: &str) -> anyhow::Result<bool>;
+
+    /// 删除已停用工具；返回是否命中目标行。
+    async fn delete(&self, id: i64) -> anyhow::Result<bool>;
 }
 
 #[cfg(test)]
