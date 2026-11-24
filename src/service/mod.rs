@@ -14,3 +14,4 @@ pub mod tool_catalog;
 pub mod tool_gateway;
 pub mod translate;
 pub mod user;
+pub mod ws;

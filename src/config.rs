@@ -16,6 +16,9 @@ pub struct AppConfig {
     /// 消息总线配置：整段缺省时视为未启用，兼容既有配置文件
     #[serde(default)]
     pub bus: BusConfig,
+    /// 实时通信配置：整段缺省时默认关闭，兼容既有配置文件
+    #[serde(default)]
+    pub ws: WsConfig,
     pub auth: AuthConfig,
     pub captcha: CaptchaConfig,
     pub snowflake: SnowflakeConfig,
@@ -126,6 +129,92 @@ pub struct AuthConfig {
     pub jwt_secret: String,
     pub access_ttl_minutes: i64,
     pub refresh_ttl_days: i64,
+}
+
+/// WebSocket 实时通信配置。
+///
+/// 认证采用一次性票据：登录态经 REST 换取短时（默认 30 秒）单次票据，
+/// 经 `Sec-WebSocket-Protocol` 子协议传递，不落 URL 与访问日志。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WsConfig {
+    /// 是否启用实时通信；关闭时不注册 `/ws` 与票据接口
+    pub enabled: bool,
+    /// 一次性连接票据有效期（秒）
+    pub ticket_ttl_seconds: u64,
+    /// 心跳间隔（秒）：服务端按此周期发送 WS Ping，客户端按 ready 下发值上行 `system.ping`
+    pub heartbeat_interval_seconds: u64,
+    /// 空闲超时（秒）：超过该时长未收到任何客户端帧即断开，必须大于心跳间隔
+    pub idle_timeout_seconds: u64,
+    /// 单条入站消息最大字节数
+    pub max_message_bytes: usize,
+    /// 单用户最大并发连接数
+    pub max_connections_per_user: usize,
+    /// 每连接出站缓冲消息数；慢消费者写满后丢弃新消息，不阻塞其它连接
+    pub send_buffer: usize,
+    /// 入站消息速率上限（条 / 秒），超限直接断开
+    pub max_messages_per_second: u32,
+    /// 允许的跨源 Origin 列表（如 `http://localhost:9980`）；同源请求无需配置
+    pub allowed_origins: Vec<String>,
+    /// 已建立连接的账号状态复核间隔（秒）：账号停用或令牌撤销后主动断开
+    pub auth_recheck_seconds: u64,
+}
+
+impl Default for WsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ticket_ttl_seconds: 30,
+            heartbeat_interval_seconds: 25,
+            idle_timeout_seconds: 60,
+            max_message_bytes: 64 * 1024,
+            max_connections_per_user: 3,
+            send_buffer: 64,
+            max_messages_per_second: 20,
+            allowed_origins: Vec::new(),
+            auth_recheck_seconds: 300,
+        }
+    }
+}
+
+impl WsConfig {
+    /// 启动期校验：心跳、超时与容量参数必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.ticket_ttl_seconds == 0 {
+            anyhow::bail!("WebSocket 票据有效期必须大于 0：ws.ticket_ttl_seconds");
+        }
+        if self.heartbeat_interval_seconds == 0 {
+            anyhow::bail!("WebSocket 心跳间隔必须大于 0：ws.heartbeat_interval_seconds");
+        }
+        if self.idle_timeout_seconds <= self.heartbeat_interval_seconds {
+            anyhow::bail!("WebSocket 空闲超时必须大于心跳间隔：ws.idle_timeout_seconds");
+        }
+        if !(1024..=1024 * 1024).contains(&self.max_message_bytes) {
+            anyhow::bail!("WebSocket 单条消息上限须在 1KB-1MB 之间：ws.max_message_bytes");
+        }
+        if self.max_connections_per_user == 0 {
+            anyhow::bail!("WebSocket 单用户连接上限必须大于 0：ws.max_connections_per_user");
+        }
+        if self.send_buffer == 0 {
+            anyhow::bail!("WebSocket 出站缓冲必须大于 0：ws.send_buffer");
+        }
+        if self.max_messages_per_second == 0 {
+            anyhow::bail!("WebSocket 入站速率上限必须大于 0：ws.max_messages_per_second");
+        }
+        if self.auth_recheck_seconds == 0 {
+            anyhow::bail!("WebSocket 认证复核间隔必须大于 0：ws.auth_recheck_seconds");
+        }
+        for origin in &self.allowed_origins {
+            let origin = origin.trim();
+            if origin != "*" && !origin.starts_with("http://") && !origin.starts_with("https://") {
+                anyhow::bail!("WebSocket 允许来源须为 http(s):// 开头或 *：ws.allowed_origins");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 滑块验证触发方式。
@@ -306,6 +395,7 @@ impl AppConfig {
         if self.bus.publish_retry_attempts > 0 && self.bus.publish_retry_backoff_ms == 0 {
             anyhow::bail!("发布重试退避必须大于 0：bus.publish_retry_backoff_ms");
         }
+        self.ws.validate()?;
         self.captcha.validate()?;
         Ok(())
     }

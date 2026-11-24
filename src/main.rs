@@ -78,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
     let audit = Arc::new(AuditService::new(system));
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));
+    let ws_hub = Arc::new(service::ws::Hub::new(config.ws.max_connections_per_user));
 
     let listen_addr = config.listen_addr();
     let app = router::build(AppState::new(
@@ -88,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         audit,
         storage_policy,
         captcha_backgrounds,
+        ws_hub,
     ));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;

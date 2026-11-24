@@ -26,6 +26,8 @@ use crate::state::AppState;
 pub struct CurrentUser {
     pub id: i64,
     pub user_name: String,
+    /// 令牌版本：WebSocket 连接建立后按此值复核账号状态
+    pub ver: i64,
     pub jti: String,
     pub exp: i64,
 }
@@ -189,6 +191,7 @@ pub async fn guard(
     req.extensions_mut().insert(CurrentUser {
         id: claims.uid,
         user_name: auth.user_name,
+        ver: auth.token_version,
         jti: claims.jti,
         exp: claims.exp,
     });

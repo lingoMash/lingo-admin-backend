@@ -8,11 +8,11 @@ anyhow = "1"
 argon2 = "0.5"
 async-nats = { version = "0.53", optional = true }
 async-trait = "0.1"
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
-futures-util = { version = "0.3", optional = true }
+futures-util = "0.3"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 jsonschema = { version = "0.63.1", default-features = false }
@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json", "uuid", "migrate", "macros"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "sync", "time"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
@@ -38,4 +38,4 @@ default = []
 # 启用 redis 缓存实现；不启用时仅内置内存缓存，redis 依赖整体剥离
 redis-cache = ["dep:redis"]
 # 启用 NATS 消息总线实现；不启用时仅保留空实现，async-nats 依赖整体剥离
-nats-bus = ["dep:async-nats", "dep:futures-util"]
+nats-bus = ["dep:async-nats"]

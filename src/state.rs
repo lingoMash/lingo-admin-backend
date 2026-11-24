@@ -11,6 +11,7 @@ use crate::domain::{
 use crate::service::audit::AuditService;
 use crate::service::captcha::CaptchaBackgrounds;
 use crate::service::file::StoragePolicy;
+use crate::service::ws::Hub;
 
 /// 各模块按需取用的仓库集合。
 ///
@@ -58,6 +59,8 @@ pub struct AppState {
     pub storage_policy: Arc<StoragePolicy>,
     /// 登录验证码背景图池（启动时加载，空池回退程序化背景）
     pub captcha_backgrounds: Arc<CaptchaBackgrounds>,
+    /// WebSocket 连接注册表（单实例内存，跨实例推送由消息总线承担）
+    pub ws: Arc<Hub>,
 }
 
 impl AppState {
@@ -69,6 +72,7 @@ impl AppState {
         audit: Arc<AuditService>,
         storage_policy: Arc<StoragePolicy>,
         captcha_backgrounds: Arc<CaptchaBackgrounds>,
+        ws: Arc<Hub>,
     ) -> Self {
         Self {
             config: Arc::new(config),
@@ -78,6 +82,7 @@ impl AppState {
             audit,
             storage_policy,
             captcha_backgrounds,
+            ws,
         }
     }
 }

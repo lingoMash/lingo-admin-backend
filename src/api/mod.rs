@@ -12,6 +12,7 @@ pub mod role;
 pub mod storage;
 pub mod tool;
 pub mod user;
+pub mod ws;
 
 use std::net::SocketAddr;
 

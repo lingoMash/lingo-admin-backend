@@ -34,6 +34,28 @@ publish_retry_attempts = 3
 # 发布重试的退避基数（毫秒）：按重试次数指数递增，单次上限 30 秒
 publish_retry_backoff_ms = 200
 
+[ws]
+# 是否启用实时通信；关闭时不注册 /api/v1/ws 与票据接口
+enabled = true
+# 一次性连接票据有效期（秒）：登录态经 GET /api/v1/auth/ws-ticket 换取，单次使用
+ticket_ttl_seconds = 30
+# 心跳间隔（秒）：服务端发送 WS Ping，客户端按 ready 下发值上行 system.ping
+heartbeat_interval_seconds = 25
+# 空闲超时（秒）：未收到任何客户端帧超过该时长即断开，必须大于心跳间隔
+idle_timeout_seconds = 60
+# 单条入站消息最大字节数（1KB-1MB）
+max_message_bytes = 65536
+# 单用户最大并发连接数
+max_connections_per_user = 3
+# 每连接出站缓冲消息数：慢消费者写满后丢弃新消息，不阻塞其它连接
+send_buffer = 64
+# 入站消息速率上限（条 / 秒），超限直接断开
+max_messages_per_second = 20
+# 已建立连接的账号状态复核间隔（秒）：账号停用 / 令牌撤销后主动断开
+auth_recheck_seconds = 300
+# 允许的跨源 Origin 列表；同源请求无需配置，"*" 表示不限制（仅建议本地调试）
+allowed_origins = ["http://localhost:9980", "http://127.0.0.1:9980"]
+
 # 连接串与密钥经环境变量注入（DATABASE_URL / JWT_SECRET），此处留空
 [database]
 url = ""

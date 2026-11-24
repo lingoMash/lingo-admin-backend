@@ -2,7 +2,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post, put},
+    routing::{any, get, post, put},
 };
 use tower_http::cors::{Any, CorsLayer};
 
@@ -15,7 +15,7 @@ pub fn build(state: AppState) -> Router {
         .saturating_mul(1024 * 1024)
         .saturating_add(1024 * 1024);
 
-    let protected = Router::new()
+    let mut protected = Router::new()
         .route("/auth/profile", get(api::auth::profile))
         .route("/auth/routes", get(api::auth::routes))
         .route("/auth/logout", post(api::auth::logout))
@@ -157,7 +157,14 @@ pub fn build(state: AppState) -> Router {
         .route("/tools/{name}", post(api::tool::invoke))
         // 日志查询（结果叠加调用者范围条件）
         .route("/logs/login", get(api::audit::login_logs))
-        .route("/logs/oper", get(api::audit::oper_logs))
+        .route("/logs/oper", get(api::audit::oper_logs));
+
+    // 实时通信：票据必须登录后签发，票据接口不产生业务写入
+    if state.config.ws.enabled {
+        protected = protected.route("/auth/ws-ticket", get(api::ws::ticket));
+    }
+
+    let protected = protected
         // 先挂审计，再挂认证：外层认证先执行，内层审计才能拿到 CurrentUser
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -176,6 +183,11 @@ pub fn build(state: AppState) -> Router {
         public = public
             .route("/auth/captcha", get(api::captcha::issue))
             .route("/auth/captcha/verify", post(api::captcha::verify));
+    }
+
+    // WebSocket 握手：身份由一次性票据承载，不经过 accessToken 守卫
+    if state.config.ws.enabled {
+        public = public.route("/ws", any(api::ws::connect));
     }
 
     Router::new()
