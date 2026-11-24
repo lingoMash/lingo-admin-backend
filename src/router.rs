@@ -6,7 +6,7 @@ use axum::{
 };
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::{api, auth, error::AppError, service, state::AppState};
+use crate::{api, auth, error::AppError, logging, service, state::AppState};
 
 /// 组装全部路由；新模块的公开接口在此注册。
 pub fn build(state: AppState) -> Router {
@@ -178,7 +178,7 @@ pub fn build(state: AppState) -> Router {
         .with_state(state.clone())
         // 出口翻译：在最外层统一补齐展示字段，业务处理器不感知
         .layer(middleware::from_fn_with_state(
-            state,
+            state.clone(),
             service::translate::translate_response,
         ))
         .layer(
@@ -187,4 +187,6 @@ pub fn build(state: AppState) -> Router {
                 .allow_methods(Any)
                 .allow_headers(Any),
         )
+        // 请求 / 响应日志：最外层，debug 模式下输出，prod 模式直接放行
+        .layer(middleware::from_fn_with_state(state, logging::http_access))
 }

@@ -17,18 +17,30 @@ pub(crate) mod test_db;
 
 pub(crate) use system::SystemChannel;
 
+use std::str::FromStr;
 use std::sync::Arc;
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    ConnectOptions, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 use crate::config::DatabaseConfig;
 use crate::shared::id::Snowflake;
 
 /// 建立连接池；连接串只在数据访问层内使用（规范 01）。
-pub async fn connect(cfg: &DatabaseConfig) -> anyhow::Result<PgPool> {
+///
+/// `log_sql` 由 `log.mode` 决定：debug 输出每条 SQL 语句（不含绑定参数值），prod 关闭 SQL 日志。
+pub async fn connect(cfg: &DatabaseConfig, log_sql: bool) -> anyhow::Result<PgPool> {
+    let mut options = PgConnectOptions::from_str(&cfg.url)?;
+    options = if log_sql {
+        options.log_statements(log::LevelFilter::Debug)
+    } else {
+        options.disable_statement_logging()
+    };
     let pool = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
-        .connect(&cfg.url)
+        .connect_with(options)
         .await?;
     Ok(pool)
 }

@@ -27,5 +27,9 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<ApiResponse<Va
         "service": state.config.service.name,
         "version": state.config.service.version,
         "cache": probe.is_some(),
+        "bus": {
+            "backend": state.bus.backend(),
+            "connected": state.bus.is_connected(),
+        },
     }))))
 }

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::bus::Bus;
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::domain::{
@@ -39,13 +40,15 @@ pub struct Repositories {
     pub configs: Arc<dyn ConfigRepository>,
 }
 
-/// 全局共享状态：配置、缓存、审计写入与按模块拆分的仓库。
+/// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。
 #[derive(Clone)]
 pub struct AppState {
     /// 应用配置
     pub config: Arc<AppConfig>,
     /// 缓存入口
     pub cache: Arc<Cache>,
+    /// 消息总线入口（未启用时为降级空实现）
+    pub bus: Arc<Bus>,
     /// 仓库集合
     pub repos: Arc<Repositories>,
     /// 审计写入：只写不读，不暴露系统通道
@@ -58,6 +61,7 @@ impl AppState {
     pub fn new(
         config: AppConfig,
         cache: Arc<Cache>,
+        bus: Arc<Bus>,
         repos: Arc<Repositories>,
         audit: Arc<AuditService>,
         storage_policy: Arc<StoragePolicy>,
@@ -65,6 +69,7 @@ impl AppState {
         Self {
             config: Arc::new(config),
             cache,
+            bus,
             repos,
             audit,
             storage_policy,

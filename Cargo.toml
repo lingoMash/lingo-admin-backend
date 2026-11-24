@@ -6,13 +6,16 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 argon2 = "0.5"
+async-nats = { version = "0.53", optional = true }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
+futures-util = { version = "0.3", optional = true }
 hmac = "0.12"
 jsonschema = { version = "0.63.1", default-features = false }
 jsonwebtoken = "9"
+log = "0.4"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +26,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs"
 toml = "0.8"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -30,3 +34,5 @@ uuid = { version = "1", features = ["v4", "serde"] }
 default = []
 # 启用 redis 缓存实现；不启用时仅内置内存缓存，redis 依赖整体剥离
 redis-cache = ["dep:redis"]
+# 启用 NATS 消息总线实现；不启用时仅保留空实现，async-nats 依赖整体剥离
+nats-bus = ["dep:async-nats", "dep:futures-util"]

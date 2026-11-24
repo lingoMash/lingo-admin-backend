@@ -3,7 +3,12 @@ host = "0.0.0.0"
 port = 8080
 
 [log]
-level = "info"
+# 运行模式：debug（开发调试：输出 SQL 与请求 / 响应明细）| prod（生产：只输出常规日志）
+mode = "debug"
+# 日志级别：留空或删除时按模式取默认，debug → debug，prod → info
+level = ""
+# 日志文件输出目录（相对路径以进程工作目录为基准）：按天滚动写入 app.log.YYYY-MM-DD；留空只输出到控制台
+path = "logs"
 
 [service]
 name = "lingo-admin"
@@ -12,6 +17,22 @@ version = "0.1.0"
 [cache]
 backend = "memory"
 redis_url = "redis://127.0.0.1:6379"
+
+[bus]
+# 消息总线后端：none（不启用）| nats（核心 NATS，需以 --features nats-bus 编译）
+backend = "nats"
+# NATS 连接串；含账号密码时不要写在此处，改由环境变量 NATS_URL 注入（backend/.env）
+nats_url = "nats://127.0.0.1:4222"
+# 建连超时（毫秒）
+connect_timeout_ms = 5000
+# 连续重连失败多少次后放弃；0 表示不限（断线后由客户端自动重连并恢复订阅）
+max_reconnects = 60
+# 重连间隔基数（毫秒）：按失败次数指数退避，单次上限 30 秒
+reconnect_delay_ms = 500
+# 发布失败后的重试次数；0 表示不重试（at-most-once 下极端情况可能重复投递）
+publish_retry_attempts = 3
+# 发布重试的退避基数（毫秒）：按重试次数指数递增，单次上限 30 秒
+publish_retry_backoff_ms = 200
 
 # 连接串与密钥经环境变量注入（DATABASE_URL / JWT_SECRET），此处留空
 [database]

@@ -1,3 +1,5 @@
 /target
 # 本地文件存储根目录（storage.local_root 默认值）
 /data
+# 本地日志输出目录（log.path 默认值）
+/logs

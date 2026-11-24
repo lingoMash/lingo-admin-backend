@@ -1,11 +1,13 @@
 mod api;
 mod auth;
 mod bootstrap;
+mod bus;
 mod cache;
 mod config;
 mod domain;
 mod error;
 mod infra;
+mod logging;
 mod router;
 mod service;
 mod shared;
@@ -13,6 +15,8 @@ mod state;
 
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "nats-bus")]
+use std::time::Duration;
 
 use cache::Cache;
 use config::AppConfig;
@@ -21,18 +25,19 @@ use service::audit::AuditService;
 use service::file::StoragePolicy;
 use shared::id;
 use state::{AppState, Repositories};
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     let config = AppConfig::load(std::env::var_os("APP_CONFIG").as_deref().map(Path::new))?;
-    init_tracing(&config.log.level);
+    // 日志守卫需持有到进程退出，保证文件写入线程把缓冲刷盘
+    let _log_guard = logging::init(&config.log)?;
 
     let cache = build_cache(&config).await?;
+    let bus = build_bus(&config).await?;
 
     // 数据访问层：连接池、破坏性迁移前备份、迁移、启动引导
-    let pool = infra::db::connect(&config.database).await?;
+    let pool = infra::db::connect(&config.database, config.log.mode.is_debug()).await?;
     infra::backup::before_migrations(&pool).await?;
     infra::db::migrate(&pool).await?;
     let ids = Arc::new(id::Snowflake::new(
@@ -69,7 +74,14 @@ async fn main() -> anyhow::Result<()> {
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
 
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(config, cache, repos, audit, storage_policy));
+    let app = router::build(AppState::new(
+        config,
+        cache,
+        bus,
+        repos,
+        audit,
+        storage_policy,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);
@@ -104,10 +116,41 @@ async fn build_cache(config: &AppConfig) -> anyhow::Result<Arc<Cache>> {
     }
 }
 
-fn init_tracing(level: &str) {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::new(level))
-        .init();
+/// 装配根：按配置构造消息总线（规范 04：形态差异只出现在装配根）。
+/// NATS 连接失败按降级处理：记录告警并退化为空实现，不阻塞启动。
+async fn build_bus(config: &AppConfig) -> anyhow::Result<Arc<bus::Bus>> {
+    match config.bus.backend.as_str() {
+        "none" => Ok(Arc::new(bus::Bus::Disabled(bus::NoopBus))),
+        #[cfg(feature = "nats-bus")]
+        "nats" => {
+            let options = bus::NatsOptions {
+                connect_timeout: Duration::from_millis(config.bus.connect_timeout_ms),
+                max_reconnects: config.bus.max_reconnects,
+                reconnect_delay: Duration::from_millis(config.bus.reconnect_delay_ms),
+                publish_retry_attempts: config.bus.publish_retry_attempts,
+                publish_retry_backoff: Duration::from_millis(config.bus.publish_retry_backoff_ms),
+            };
+            match bus::NatsBus::connect(&config.bus.nats_url, &options).await {
+                Ok(nats) => {
+                    tracing::info!(
+                        max_reconnects = options.max_reconnects,
+                        publish_retry_attempts = options.publish_retry_attempts,
+                        "消息总线已连接：nats"
+                    );
+                    Ok(Arc::new(bus::Bus::Nats(nats)))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "NATS 连接失败，消息总线降级为未启用");
+                    Ok(Arc::new(bus::Bus::Disabled(bus::NoopBus)))
+                }
+            }
+        }
+        #[cfg(not(feature = "nats-bus"))]
+        "nats" => anyhow::bail!(
+            "配置 bus.backend=nats，但当前编译未启用 nats-bus feature（cargo run --features nats-bus）"
+        ),
+        other => anyhow::bail!("未知消息总线后端: {other}，可选值 none | nats"),
+    }
 }
 
 /// 等待 Ctrl+C 或进程终止信号，触发优雅停机。

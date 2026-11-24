@@ -13,6 +13,9 @@ pub struct AppConfig {
     pub service: ServiceConfig,
     pub cache: CacheConfig,
     pub database: DatabaseConfig,
+    /// 消息总线配置：整段缺省时视为未启用，兼容既有配置文件
+    #[serde(default)]
+    pub bus: BusConfig,
     pub auth: AuthConfig,
     pub snowflake: SnowflakeConfig,
     pub storage: StorageConfig,
@@ -24,9 +27,42 @@ pub struct ServerConfig {
     pub port: u16,
 }
 
+/// 日志配置：运行模式决定是否输出 SQL 与请求 / 响应明细。
 #[derive(Debug, Clone, Deserialize)]
 pub struct LogConfig {
-    pub level: String,
+    /// 运行模式：debug | prod
+    pub mode: LogMode,
+    /// 日志级别；留空或缺省时按模式取默认值（debug → debug，prod → info）
+    #[serde(default)]
+    pub level: Option<String>,
+    /// 日志文件输出目录（相对路径以进程工作目录为基准）；留空时只输出到控制台
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// 日志运行模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogMode {
+    /// 开发调试：输出 SQL、请求与响应明细
+    Debug,
+    /// 生产运行：只输出常规日志
+    Prod,
+}
+
+impl LogMode {
+    /// 是否开发调试模式。
+    pub fn is_debug(self) -> bool {
+        matches!(self, Self::Debug)
+    }
+
+    /// 未显式配置 `log.level` 时的默认级别。
+    pub fn default_level(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Prod => "info",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +84,40 @@ pub struct CacheConfig {
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
+}
+
+/// 消息总线配置：只承载发布订阅通知，不参与事务与一致性（规范 11）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BusConfig {
+    /// 总线后端：none | nats
+    pub backend: String,
+    /// nats 连接串（backend=nats 时使用）
+    pub nats_url: String,
+    /// 建连超时（毫秒）
+    pub connect_timeout_ms: u64,
+    /// 连续重连失败多少次后放弃；0 表示不限
+    pub max_reconnects: usize,
+    /// 重连间隔基数（毫秒）：按失败次数指数退避，单次上限 30 秒
+    pub reconnect_delay_ms: u64,
+    /// 发布失败后的重试次数；0 表示不重试
+    pub publish_retry_attempts: u32,
+    /// 发布重试的退避基数（毫秒）：按重试次数指数递增
+    pub publish_retry_backoff_ms: u64,
+}
+
+impl Default for BusConfig {
+    fn default() -> Self {
+        Self {
+            backend: "none".to_string(),
+            nats_url: "nats://127.0.0.1:4222".to_string(),
+            connect_timeout_ms: 5_000,
+            max_reconnects: 60,
+            reconnect_delay_ms: 500,
+            publish_retry_attempts: 3,
+            publish_retry_backoff_ms: 200,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +172,11 @@ impl AppConfig {
         {
             self.auth.jwt_secret = secret;
         }
+        if let Ok(url) = std::env::var("NATS_URL")
+            && !url.is_empty()
+        {
+            self.bus.nats_url = url;
+        }
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -122,6 +197,15 @@ impl AppConfig {
         }
         if self.storage.presign_ttl_seconds <= 0 {
             anyhow::bail!("预签名有效期必须大于 0：storage.presign_ttl_seconds");
+        }
+        if self.bus.backend == "nats" && self.bus.nats_url.trim().is_empty() {
+            anyhow::bail!("NATS 连接串未配置：bus.nats_url 或环境变量 NATS_URL");
+        }
+        if self.bus.backend == "nats" && self.bus.connect_timeout_ms == 0 {
+            anyhow::bail!("NATS 建连超时必须大于 0：bus.connect_timeout_ms");
+        }
+        if self.bus.publish_retry_attempts > 0 && self.bus.publish_retry_backoff_ms == 0 {
+            anyhow::bail!("发布重试退避必须大于 0：bus.publish_retry_backoff_ms");
         }
         Ok(())
     }
