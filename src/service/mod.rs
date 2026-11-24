@@ -1,11 +1,15 @@
 pub mod access;
 pub mod audit;
+pub mod config;
 pub mod dept;
 pub mod dict;
+pub mod file;
 pub mod menu;
 pub mod post;
 pub mod role;
+pub mod storage_admin;
 pub mod tool_admin;
 pub mod tool_catalog;
 pub mod tool_gateway;
+pub mod translate;
 pub mod user;

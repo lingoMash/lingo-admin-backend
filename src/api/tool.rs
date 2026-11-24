@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
-use crate::domain::ToolQuery;
+use crate::domain::{ToolPageQuery, ToolQuery};
 use crate::error::AppError;
-use crate::service::tool_admin::{ToolAdminService, tool_json};
+use crate::service::tool_admin::{ToolAdminService, tool_json, tool_page_json};
 use crate::service::tool_gateway::ToolGateway;
 use crate::shared::response::ApiResponse;
 use crate::state::AppState;
@@ -24,6 +24,10 @@ pub struct ToolListParams {
     exposure: Option<String>,
     /// registered | disabled | all；缺省只看已注册（菜单按钮绑定口径）
     status: Option<String>,
+    /// 页号（以功能模块为单位），从 1 开始
+    page: Option<i64>,
+    /// 每页功能模块数
+    page_size: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +39,7 @@ pub struct ToolStatusRequest {
 /// 工具清单：GET /api/v1/system/tools
 ///
 /// 缺省只返回 registered（菜单按钮绑定口径）；管理视图传 `status=all` 查看全部。
+/// 返回按功能模块分组的分页结果：`total` 为模块数，`list` 每项为一个模块。
 pub async fn list(
     State(state): State<AppState>,
     Extension(current): Extension<CurrentUser>,
@@ -46,21 +51,39 @@ pub async fn list(
         Some("all") => None,
         Some(other) => Some(other.to_string()),
     };
-    let query = ToolQuery {
-        keyword: params
-            .keyword
-            .or(params.name)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
-        exposure: params
-            .exposure
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
-        status,
+    let query = ToolPageQuery {
+        filter: ToolQuery {
+            keyword: params
+                .keyword
+                .or(params.name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            exposure: params
+                .exposure
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            status,
+        },
+        page: params.page.unwrap_or(1).max(1),
+        page_size: params.page_size.unwrap_or(10).clamp(1, 100),
     };
 
-    let tools = ToolAdminService::new(state.repos.tools.as_ref(), state.repos.menus.as_ref())
+    let page = ToolAdminService::new(state.repos.tools.as_ref(), state.repos.menus.as_ref())
         .list(&caller, &query)
+        .await?;
+    Ok(Json(ApiResponse::ok(tool_page_json(&page))))
+}
+
+/// 按钮绑定候选：GET /api/v1/system/tools/options
+///
+/// 返回全部已注册工具的平铺清单，供菜单表单选择绑定对象。
+pub async fn options(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let tools = ToolAdminService::new(state.repos.tools.as_ref(), state.repos.menus.as_ref())
+        .options(&caller)
         .await?;
     let list: Vec<Value> = tools.iter().map(tool_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
@@ -125,6 +148,11 @@ pub async fn invoke(
         posts: state.repos.posts.as_ref(),
         dicts: state.repos.dicts.as_ref(),
         logs: state.repos.logs.as_ref(),
+        files: state.repos.files.as_ref(),
+        storages: state.repos.storages.as_ref(),
+        configs: state.repos.configs.as_ref(),
+        cache: state.cache.as_ref(),
+        storage_policy: state.storage_policy.as_ref(),
         audit: state.audit.as_ref(),
     };
     let result = gateway.invoke(&caller, &name, &params).await?;
@@ -159,6 +187,11 @@ pub async fn test(
         posts: state.repos.posts.as_ref(),
         dicts: state.repos.dicts.as_ref(),
         logs: state.repos.logs.as_ref(),
+        files: state.repos.files.as_ref(),
+        storages: state.repos.storages.as_ref(),
+        configs: state.repos.configs.as_ref(),
+        cache: state.cache.as_ref(),
+        storage_policy: state.storage_policy.as_ref(),
         audit: state.audit.as_ref(),
     };
     let result = gateway.invoke(&caller, &tool.name, &params).await?;

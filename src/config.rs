@@ -2,6 +2,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+/// 全局上传上限的合法上限（MB）：同时作为上传请求体的硬上限。
+pub const MAX_UPLOAD_MB: u64 = 1024;
+
 /// 应用配置（从 TOML 文件加载，敏感项由环境变量覆盖）
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -12,6 +15,7 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub auth: AuthConfig,
     pub snowflake: SnowflakeConfig,
+    pub storage: StorageConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +55,18 @@ pub struct AuthConfig {
     pub jwt_secret: String,
     pub access_ttl_minutes: i64,
     pub refresh_ttl_days: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageConfig {
+    /// 本地存储根目录（连接未填写 root_path 时使用）
+    pub local_root: String,
+    /// 单文件上传上限（MB）
+    pub max_upload_mb: u64,
+    /// 预签名临时链接有效期（秒）
+    pub presign_ttl_seconds: i64,
+    /// 本地存储预签名链接的外部基地址；留空时返回相对路径
+    pub public_base_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,6 +110,18 @@ impl AppConfig {
         }
         if self.auth.jwt_secret.is_empty() {
             anyhow::bail!("JWT 密钥未配置：请设置环境变量 JWT_SECRET");
+        }
+        if self.storage.local_root.trim().is_empty() {
+            anyhow::bail!("本地存储根目录未配置：storage.local_root");
+        }
+        if self.storage.max_upload_mb == 0 {
+            anyhow::bail!("上传大小上限必须大于 0：storage.max_upload_mb");
+        }
+        if self.storage.max_upload_mb > MAX_UPLOAD_MB {
+            anyhow::bail!("上传大小上限不能超过 {MAX_UPLOAD_MB} MB：storage.max_upload_mb");
+        }
+        if self.storage.presign_ttl_seconds <= 0 {
+            anyhow::bail!("预签名有效期必须大于 0：storage.presign_ttl_seconds");
         }
         Ok(())
     }

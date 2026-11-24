@@ -9,6 +9,8 @@ use async_trait::async_trait;
 pub struct Tool {
     pub id: i64,
     pub name: String,
+    /// 功能模块：取工具名首段（如 `user.create` → `user`）
+    pub module: String,
     pub description: String,
     pub input_schema: serde_json::Value,
     pub output_schema: Option<serde_json::Value>,
@@ -100,12 +102,36 @@ pub struct ToolQuery {
     pub status: Option<String>,
 }
 
+/// 工具分页查询：过滤条件 + 以功能模块为单位的分页参数。
+#[derive(Debug, Clone)]
+pub struct ToolPageQuery {
+    pub filter: ToolQuery,
+    /// 页号，从 1 开始
+    pub page: i64,
+    /// 每页模块数
+    pub page_size: i64,
+}
+
+/// 一个功能模块下的全部工具。
+#[derive(Debug, Clone)]
+pub struct ToolModuleGroup {
+    pub module: String,
+    pub tools: Vec<Tool>,
+}
+
+/// 模块维度分页结果：total 为模块总数。
+#[derive(Debug, Clone, Default)]
+pub struct ToolModulePage {
+    pub total: i64,
+    pub groups: Vec<ToolModuleGroup>,
+}
+
 #[async_trait]
 pub trait ToolRepository: Send + Sync {
     async fn list_registered(&self) -> anyhow::Result<Vec<Tool>>;
 
-    /// 管理视图：按名称 / 暴露面 / 状态筛选。
-    async fn list(&self, query: &ToolQuery) -> anyhow::Result<Vec<Tool>>;
+    /// 管理视图：按名称 / 暴露面 / 状态筛选，按功能模块分组分页。
+    async fn page_grouped(&self, query: &ToolPageQuery) -> anyhow::Result<ToolModulePage>;
 
     async fn find_tool(&self, id: i64) -> anyhow::Result<Option<Tool>>;
 

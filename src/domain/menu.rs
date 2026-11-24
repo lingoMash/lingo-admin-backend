@@ -50,6 +50,9 @@ pub trait MenuRepository: Send + Sync {
 
     async fn find_menu(&self, id: i64) -> anyhow::Result<Option<Menu>>;
 
+    /// 按绑定的工具反查菜单节点（工具与菜单一一绑定）。
+    async fn find_by_tool(&self, tool_id: i64) -> anyhow::Result<Option<Menu>>;
+
     async fn menu_name_exists(&self, name: &str, exclude_id: Option<i64>) -> anyhow::Result<bool>;
 
     async fn create_menu(&self, input: &MenuInput) -> anyhow::Result<Menu>;

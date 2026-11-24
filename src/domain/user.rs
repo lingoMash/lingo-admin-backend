@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::domain::scope::ScopeCondition;
 
@@ -31,6 +32,17 @@ pub struct User {
 pub struct UserPage {
     pub total: i64,
     pub list: Vec<User>,
+}
+
+/// 出口翻译所需的用户展示信息：只含用户名与昵称，不携带任何敏感字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserLabel {
+    /// 用户 id
+    pub id: i64,
+    /// 用户名（登录账号）
+    pub user_name: String,
+    /// 昵称
+    pub nickname: Option<String>,
 }
 
 /// 可编辑的用户资料（全量覆盖语义：未提供或空串的字段统一写入 NULL）。
@@ -117,6 +129,24 @@ pub trait UserRepository: Send + Sync {
     /// 按 id 查找未删除用户。
     async fn find_by_id(&self, id: i64) -> anyhow::Result<Option<User>>;
 
+    /// 批量查询出口翻译所需的展示信息。
+    ///
+    /// 默认实现逐个读取未删除用户；PostgreSQL 实现单次批量查询，并包含已逻辑删除用户，
+    /// 以便历史日志仍能显示归属人名称。
+    async fn list_labels_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<UserLabel>> {
+        let mut labels = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(user) = self.find_by_id(*id).await? {
+                labels.push(UserLabel {
+                    id: user.id,
+                    user_name: user.user_name,
+                    nickname: user.nickname,
+                });
+            }
+        }
+        Ok(labels)
+    }
+
     /// 按 id 在调用者范围条件内查找；不在范围内返回 None（对外按 403 处理）。
     async fn find_by_id_scoped(
         &self,
@@ -153,6 +183,11 @@ pub trait UserRepository: Send + Sync {
         update_by: i64,
         scope: &ScopeCondition,
     ) -> anyhow::Result<bool>;
+
+    /// 更新头像文件 id（本人自助操作：只按 id 更新，不叠加范围条件）。
+    ///
+    /// 头像列存文件 id，出口翻译层按文件 id 生成带时效的访问链接。
+    async fn update_avatar(&self, id: i64, avatar: Option<&str>) -> anyhow::Result<bool>;
 
     /// 更新启用状态（写入叠加范围条件）。
     async fn update_status(

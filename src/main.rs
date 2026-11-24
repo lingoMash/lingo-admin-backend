@@ -18,6 +18,7 @@ use cache::Cache;
 use config::AppConfig;
 use infra::db::SystemChannel;
 use service::audit::AuditService;
+use service::file::StoragePolicy;
 use shared::id;
 use state::{AppState, Repositories};
 use tracing_subscriber::EnvFilter;
@@ -49,19 +50,26 @@ async fn main() -> anyhow::Result<()> {
         dicts: store.clone(),
         depts: store.clone(),
         posts: store.clone(),
-        logs: store,
+        logs: store.clone(),
+        files: store.clone(),
+        storages: store.clone(),
+        configs: store,
     });
     bootstrap::run(
         repos.users.as_ref(),
         repos.depts.as_ref(),
         repos.posts.as_ref(),
+        repos.storages.as_ref(),
+        &config.storage.local_root,
+        config.storage.max_upload_mb as i64,
     )
     .await?;
     bootstrap::reconcile_tools(&system, &service::tool_catalog::catalog()).await?;
     let audit = Arc::new(AuditService::new(system));
+    let storage_policy = Arc::new(StoragePolicy::from_config(&config));
 
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(config, cache, repos, audit));
+    let app = router::build(AppState::new(config, cache, repos, audit, storage_policy));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);

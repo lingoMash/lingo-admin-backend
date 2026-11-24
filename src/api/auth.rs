@@ -2,16 +2,17 @@ use std::net::SocketAddr;
 
 use axum::{
     Extension, Json,
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Multipart, State},
     http::{HeaderMap, header::USER_AGENT},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::auth::{CurrentUser, decode_token, issue_pair, revoke, verify_password};
-use crate::domain::{LoginLogEntry, Menu, User};
+use crate::auth::{CurrentUser, decode_token, hash_password, issue_pair, revoke, verify_password};
+use crate::domain::{LoginLogEntry, Menu, ScopeCondition, User};
 use crate::error::AppError;
 use crate::service::audit::login_snapshot;
+use crate::service::file::FileDraft;
 use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
 
@@ -32,6 +33,14 @@ pub struct RefreshRequest {
 #[serde(default, rename_all = "camelCase")]
 pub struct LogoutRequest {
     refresh_token: Option<String>,
+}
+
+/// 修改本人密码入参。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordRequest {
+    old_password: String,
+    new_password: String,
 }
 
 /// 登录：校验密码后签发双令牌，返回用户信息、角色与可调用工具清单。
@@ -205,6 +214,113 @@ pub async fn profile(
     Ok(Json(ApiResponse::ok(profile_payload(&state, &user).await?)))
 }
 
+/// 上传本人头像：图片写入文件库并回填头像文件 id，返回带时效的访问链接。
+///
+/// 个人中心自助能力，不要求 `file.upload` 工具授权；
+/// 仅接受魔数可识别的栅格图片，SVG 等可执行内容一律拒绝。
+pub async fn upload_avatar(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    mut multipart: Multipart,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let mut name = String::new();
+    let mut content = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| AppError::BadRequest(format!("解析上传内容失败: {error}")))?
+    {
+        if field.name() != Some("file") {
+            continue;
+        }
+        name = field.file_name().unwrap_or("avatar").to_string();
+        content = Some(
+            field
+                .bytes()
+                .await
+                .map_err(|error| AppError::BadRequest(format!("读取头像文件失败: {error}")))?
+                .to_vec(),
+        );
+    }
+
+    let content = content.ok_or_else(|| AppError::BadRequest("缺少上传文件字段 file".into()))?;
+    let mime = crate::shared::mime::detect_image_mime(&content).ok_or_else(|| {
+        AppError::BadRequest("头像必须是 PNG / JPEG / GIF / WebP / BMP 图片".into())
+    })?;
+
+    let view = super::file::service(&state)
+        .upload_avatar(
+            &caller,
+            &FileDraft {
+                name,
+                mime: Some(mime.to_string()),
+                content,
+                storage_id: None,
+            },
+        )
+        .await?;
+    let avatar = id_json::id_text(view.record.id);
+    if !state
+        .repos
+        .users
+        .update_avatar(current.id, Some(&avatar))
+        .await?
+    {
+        return Err(AppError::NotFound("用户不存在".into()));
+    }
+    Ok(Json(ApiResponse::ok(json!({
+        "avatar": avatar,
+        "avatarUrl": view.url,
+        "avatarExpiresAt": view.url_expires_at,
+    }))))
+}
+
+/// 修改本人密码：校验原密码后写入新哈希；令牌版本提升，需重新登录。
+pub async fn change_password(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let user = state
+        .repos
+        .users
+        .find_by_id(current.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+    if !verify_password(&user.password_hash, &req.old_password) {
+        return Err(AppError::BadRequest("原密码错误".into()));
+    }
+    validate_new_password(&req.new_password)?;
+    let password_hash = hash_password(&req.new_password)?;
+    // 自助改密只作用于本人，不依赖角色数据范围
+    let updated = state
+        .repos
+        .users
+        .update_password(
+            current.id,
+            &password_hash,
+            current.id,
+            &ScopeCondition::SelfOnly {
+                user_id: current.id,
+            },
+        )
+        .await?;
+    if !updated {
+        return Err(AppError::NotFound("用户不存在".into()));
+    }
+    Ok(Json(ApiResponse::ok(json!(null))))
+}
+
+/// 新密码长度约束与用户管理保持一致。
+fn validate_new_password(password: &str) -> Result<(), AppError> {
+    if !(6..=64).contains(&password.chars().count()) {
+        return Err(AppError::BadRequest("密码长度须为 6-64 位".into()));
+    }
+    Ok(())
+}
+
 /// 动态路由：仅输出目录/菜单节点，按钮不进入路由
 pub async fn routes(
     State(state): State<AppState>,
@@ -238,9 +354,23 @@ async fn profile_payload(state: &AppState, user: &User) -> Result<Value, AppErro
         state.repos.tools.list_for_user(user.id).await?
     };
     let tool_names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
+    let dept_name = state
+        .repos
+        .depts
+        .find(user.dept_id)
+        .await?
+        .map(|dept| dept.name);
+    let post_name = match user.post_id {
+        Some(post_id) => state.repos.posts.find(post_id).await?.map(|post| post.name),
+        None => None,
+    };
 
     Ok(json!({
         "id": id_json::id_text(user.id),
+        "deptId": id_json::id_text(user.dept_id),
+        "deptName": dept_name,
+        "postId": id_json::opt_id_text(user.post_id),
+        "postName": post_name,
         "userName": user.user_name,
         "nickname": user.nickname,
         "avatar": user.avatar,
@@ -276,4 +406,17 @@ fn menu_to_row_route(menu: Menu) -> Value {
         }
     }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_password_length_matches_user_management() {
+        assert!(validate_new_password("12345").is_err());
+        assert!(validate_new_password("123456").is_ok());
+        assert!(validate_new_password(&"a".repeat(64)).is_ok());
+        assert!(validate_new_password(&"a".repeat(65)).is_err());
+    }
 }

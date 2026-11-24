@@ -151,6 +151,14 @@ impl<'a> MenuService<'a> {
             if tool.status != "registered" {
                 return Err(AppError::BadRequest("绑定的工具已停用".into()));
             }
+            if let Some(bound) = self.menus.find_by_tool(tool_id).await?
+                && Some(bound.id) != exclude_id
+            {
+                return Err(AppError::BadRequest(format!(
+                    "工具已绑定到菜单「{}」，一个工具只能关联一次",
+                    bound.title
+                )));
+            }
         }
 
         Ok(MenuInput {
@@ -422,5 +430,127 @@ mod pg_tests {
 
         let reader = caller(test_db::user_with_tools(&pool, &ids, &["menu.list"]).await);
         assert!(service.list(&reader).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn button_binding_is_exclusive_per_tool() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let service = MenuService::new(&store, &store);
+        let super_caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+
+        let suffix = ids.next_id().unwrap().to_string();
+        let mut tool_ids = Vec::new();
+        for name in [format!("pgbind.a_{suffix}"), format!("pgbind.b_{suffix}")] {
+            let tool_id = ids.next_id().unwrap();
+            sqlx::query(
+                "INSERT INTO sys_tool
+                    (id, name, description, input_schema, source, version, status, super_only)
+                 VALUES ($1, $2, '绑定测试工具', '{\"type\":\"object\"}'::jsonb, 'manual', '0.1.0', 'registered', FALSE)",
+            )
+            .bind(tool_id)
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .unwrap();
+            tool_ids.push(tool_id);
+        }
+
+        let dir = service
+            .create(&super_caller, &dir_draft(ids.next_id().unwrap()))
+            .await
+            .unwrap();
+        let page_id = ids.next_id().unwrap();
+        let page = service
+            .create(
+                &super_caller,
+                &MenuDraft {
+                    pid: Some(dir.id),
+                    kind: "menu".into(),
+                    name: format!("pg_page_{page_id}"),
+                    title: "工具绑定测试页".into(),
+                    path: Some(format!("/pg/{page_id}")),
+                    component_path: Some("/pg/index.vue".into()),
+                    icon: None,
+                    sort: 0,
+                    tool_id: None,
+                    meta: None,
+                    status: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let button = |name: &str, tool_id: i64| MenuDraft {
+            pid: Some(page.id),
+            kind: "button".into(),
+            name: name.to_string(),
+            title: "绑定测试按钮".into(),
+            path: None,
+            component_path: None,
+            icon: None,
+            sort: 0,
+            tool_id: Some(tool_id),
+            meta: None,
+            status: 1,
+        };
+
+        let first = service
+            .create(
+                &super_caller,
+                &button(&format!("pgBtnA_{suffix}"), tool_ids[0]),
+            )
+            .await
+            .unwrap();
+
+        // 同一工具再绑一个按钮：拒绝
+        let conflict = service
+            .create(
+                &super_caller,
+                &button(&format!("pgBtnB_{suffix}"), tool_ids[0]),
+            )
+            .await;
+        assert!(matches!(conflict, Err(AppError::BadRequest(_))));
+
+        // 未绑定的工具：允许
+        service
+            .create(
+                &super_caller,
+                &button(&format!("pgBtnC_{suffix}"), tool_ids[1]),
+            )
+            .await
+            .unwrap();
+
+        // 编辑自身并保持原工具：允许
+        service
+            .update(
+                &super_caller,
+                first.id,
+                &button(&format!("pgBtnA_{suffix}"), tool_ids[0]),
+            )
+            .await
+            .unwrap();
+
+        let menu_ids = vec![dir.id, page.id];
+        sqlx::query("DELETE FROM sys_menu WHERE id = ANY($1) OR pid = ANY($1)")
+            .bind(&menu_ids)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sys_tool WHERE id = ANY($1)")
+            .bind(&tool_ids)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

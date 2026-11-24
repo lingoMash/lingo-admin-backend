@@ -346,13 +346,15 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         tool(
             "tool.list",
-            "查询工具清单（按名称 / 暴露面 / 状态筛选）",
+            "按功能模块分组分页查询工具清单（按名称 / 暴露面 / 状态筛选）",
             json!({
                 "type": "object",
                 "properties": {
                     "keyword": {"type": "string"},
                     "exposure": {"type": "string", "enum": ["llm", "api", "both"]},
-                    "status": {"type": "string", "enum": ["registered", "disabled"]}
+                    "status": {"type": "string", "enum": ["registered", "disabled"]},
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100}
                 }
             }),
         ),
@@ -530,6 +532,201 @@ pub fn catalog() -> Vec<ToolSpec> {
                 }
             }),
         ),
+        // 文件上传：二进制经 multipart 接口传输，网关仅登记能力与授权
+        tool(
+            "file.upload",
+            "上传文件（使用 multipart 上传接口，网关仅登记能力）",
+            json!({
+                "type": "object",
+                "properties": {"storageId": id_schema()}
+            }),
+        ),
+        read_tool(
+            "file.list",
+            "分页查询文件（按调用者数据范围收窄）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "keyword": {"type": "string"},
+                    "storageId": id_schema(),
+                    "mime": {"type": "string"}
+                }
+            }),
+        ),
+        read_tool(
+            "file.get",
+            "按 id 查询文件详情",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "file.delete",
+            "删除文件（无其它引用时同时删除存储对象）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "storage.list",
+            "查询存储连接清单",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "storage.get",
+            "按 id 查询存储连接详情",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "storage.create",
+            "新增存储连接",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "driver": {"type": "string", "enum": ["local", "s3"]},
+                    "rootPath": {"type": "string"},
+                    "endpoint": {"type": "string"},
+                    "region": {"type": "string"},
+                    "bucket": {"type": "string"},
+                    "accessKey": {"type": "string"},
+                    "secretKey": {"type": "string"},
+                    "status": {"type": "integer"},
+                    "remark": {"type": "string"}
+                },
+                "required": ["name", "driver"]
+            }),
+        ),
+        tool(
+            "storage.update",
+            "编辑存储连接（secretKey 留空表示保持原值）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "name": {"type": "string"},
+                    "driver": {"type": "string", "enum": ["local", "s3"]},
+                    "rootPath": {"type": "string"},
+                    "endpoint": {"type": "string"},
+                    "region": {"type": "string"},
+                    "bucket": {"type": "string"},
+                    "accessKey": {"type": "string"},
+                    "secretKey": {"type": "string"},
+                    "status": {"type": "integer"},
+                    "remark": {"type": "string"}
+                },
+                "required": ["id", "name", "driver"]
+            }),
+        ),
+        tool(
+            "storage.delete",
+            "删除存储连接（默认连接或仍有文件引用时拒绝）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "storage.set_default",
+            "设为默认存储连接",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "storage.test",
+            "测试存储连接连通性",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "storage.settings.update",
+            "修改全局上传设置（单文件上限，单位 MB，全部存储连接共用）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "maxUploadMb": {"type": "integer", "minimum": 1, "maximum": 1024}
+                },
+                "required": ["maxUploadMb"]
+            }),
+        ),
+        read_tool(
+            "config.list",
+            "分页查询配置参数（按参数键 / 名称筛选）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "keyword": {"type": "string"},
+                    "status": {"type": "integer", "enum": [0, 1]}
+                }
+            }),
+        ),
+        read_tool(
+            "config.get",
+            "按 key 查询启用中的配置参数（读取命中缓存）",
+            json!({
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"]
+            }),
+        ),
+        tool(
+            "config.create",
+            "新增配置参数（参数键唯一且创建后不可修改）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "name": {"type": "string"},
+                    "value": {"type": "string"},
+                    "remark": {"type": "string"},
+                    "status": {"type": "integer", "enum": [0, 1]}
+                },
+                "required": ["key", "name"]
+            }),
+        ),
+        tool(
+            "config.update",
+            "编辑配置参数（写成功后使该键缓存失效）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "name": {"type": "string"},
+                    "value": {"type": "string"},
+                    "remark": {"type": "string"},
+                    "status": {"type": "integer", "enum": [0, 1]}
+                },
+                "required": ["id", "name"]
+            }),
+        ),
+        tool(
+            "config.delete",
+            "删除配置参数（同时使该键缓存失效）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
     ]
 }
 
@@ -598,7 +795,18 @@ mod tests {
     fn every_domain_exposes_list_and_get() {
         let tools = catalog();
         let names: HashSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        for domain in ["user", "role", "dept", "post", "menu", "dict.type", "tool"] {
+        for domain in [
+            "user",
+            "role",
+            "dept",
+            "post",
+            "menu",
+            "dict.type",
+            "tool",
+            "file",
+            "storage",
+            "config",
+        ] {
             let list = format!("{domain}.list");
             let get = format!("{domain}.get");
             assert!(names.contains(list.as_str()), "缺少 {list}");

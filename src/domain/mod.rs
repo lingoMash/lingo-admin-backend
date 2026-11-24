@@ -1,10 +1,13 @@
 pub mod audit;
+pub mod config;
 pub mod dept;
 pub mod dict;
+pub mod file;
 pub mod menu;
 pub mod post;
 pub mod role;
 pub mod scope;
+pub mod storage;
 pub mod tool;
 pub mod user;
 
@@ -12,14 +15,20 @@ pub use audit::{
     LogRepository, LoginLog, LoginLogEntry, LoginLogPage, LoginLogQuery, OperLog, OperLogEntry,
     OperLogPage, OperLogQuery,
 };
+pub use config::{ConfigItem, ConfigPage, ConfigPageQuery, ConfigRepository};
 pub use dept::{Dept, DeptInput, DeptRepository};
 pub use dict::{DictEntry, DictItem, DictRepository, DictType};
+pub use file::{FileCreateInput, FilePage, FilePageQuery, FileRecord, FileRef, FileRepository};
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};
 pub use role::{Role, RoleGrants, RoleInput, RoleRepository, UserRole};
 pub use scope::ScopeCondition;
-pub use tool::{Tool, ToolQuery, ToolRegistryEntry, ToolRepository, ToolSpec, plan_reconcile};
+pub use storage::{Storage, StorageInput, StorageRepository, StorageSetting};
+pub use tool::{
+    Tool, ToolModuleGroup, ToolModulePage, ToolPageQuery, ToolQuery, ToolRegistryEntry,
+    ToolRepository, ToolSpec, plan_reconcile,
+};
 pub use user::{
-    User, UserAuthState, UserCreateInput, UserPage, UserPageQuery, UserProfileInput,
+    User, UserAuthState, UserCreateInput, UserLabel, UserPage, UserPageQuery, UserProfileInput,
     UserRepository, UserUpdateInput,
 };

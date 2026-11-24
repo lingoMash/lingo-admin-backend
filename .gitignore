@@ -1,1 +1,3 @@
 /target
+# 本地文件存储根目录（storage.local_root 默认值）
+/data

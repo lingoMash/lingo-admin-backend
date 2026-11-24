@@ -1,5 +1,8 @@
 use crate::auth::hash_password;
-use crate::domain::{DeptRepository, PostRepository, ToolSpec, UserCreateInput, UserRepository};
+use crate::domain::{
+    DeptRepository, PostRepository, StorageInput, StorageRepository, ToolSpec, UserCreateInput,
+    UserRepository,
+};
 use crate::infra::db::SystemChannel;
 
 /// 启动对账：代码注册表与库内工具对齐。
@@ -35,7 +38,12 @@ pub async fn run(
     users: &dyn UserRepository,
     depts: &dyn DeptRepository,
     posts: &dyn PostRepository,
+    storages: &dyn StorageRepository,
+    local_root: &str,
+    default_max_upload_mb: i64,
 ) -> anyhow::Result<()> {
+    ensure_default_storage(storages, local_root).await?;
+    ensure_upload_setting(storages, default_max_upload_mb).await?;
     if users.count().await? == 0 {
         let dept_id = depts
             .root_id()
@@ -67,5 +75,57 @@ pub async fn run(
         users.assign_role_by_code(user.id, "super").await?;
         tracing::warn!("已创建初始管理员 admin / admin123，请登录后立即修改密码");
     }
+    Ok(())
+}
+
+/// 全局上传设置首次初始化：以配置值为默认，之后由管理员在存储配置中调整。
+async fn ensure_upload_setting(
+    storages: &dyn StorageRepository,
+    default_max_upload_mb: i64,
+) -> anyhow::Result<()> {
+    if storages.find_setting().await?.is_none() {
+        storages.save_setting(default_max_upload_mb, None).await?;
+        tracing::info!(
+            max_upload_mb = default_max_upload_mb,
+            "已初始化全局上传设置"
+        );
+    }
+    Ok(())
+}
+
+/// 保证始终存在可用的默认存储连接：优先补设已有连接，否则创建本地连接。
+async fn ensure_default_storage(
+    storages: &dyn StorageRepository,
+    local_root: &str,
+) -> anyhow::Result<()> {
+    if storages.find_default().await?.is_some() {
+        return Ok(());
+    }
+    if let Some(storage) = storages
+        .list_all()
+        .await?
+        .into_iter()
+        .find(|storage| storage.status == 1)
+    {
+        storages.set_default(storage.id).await?;
+        tracing::warn!(name = %storage.name, "已补设默认存储连接");
+        return Ok(());
+    }
+    let storage = storages
+        .create(&StorageInput {
+            name: "本地存储".to_string(),
+            driver: "local".to_string(),
+            root_path: Some(local_root.to_string()),
+            endpoint: None,
+            region: None,
+            bucket: None,
+            access_key: None,
+            secret_key: None,
+            status: 1,
+            remark: Some("系统初始化创建的本地存储连接".to_string()),
+        })
+        .await?;
+    storages.set_default(storage.id).await?;
+    tracing::warn!(root = %local_root, "已创建默认本地存储连接");
     Ok(())
 }

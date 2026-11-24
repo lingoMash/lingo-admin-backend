@@ -3,20 +3,27 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
+use crate::cache::Cache;
 use crate::domain::{
-    Dept, DeptRepository, DictItem, DictRepository, DictType, LogRepository, LoginLogQuery, Menu,
-    MenuRepository, OperLogEntry, OperLogQuery, Post, PostRepository, Role, RoleRepository,
-    ToolQuery, ToolRepository, UserPageQuery, UserRepository,
+    ConfigPageQuery, ConfigRepository, Dept, DeptRepository, DictItem, DictRepository, DictType,
+    FilePageQuery, FileRepository, LogRepository, LoginLogQuery, Menu, MenuRepository,
+    OperLogEntry, OperLogQuery, Post, PostRepository, Role, RoleRepository, StorageRepository,
+    ToolPageQuery, ToolQuery, ToolRepository, UserPageQuery, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::audit::AuditService;
+use crate::service::config::{
+    ConfigDraft, ConfigEditDraft, ConfigService, config_json, config_page_json,
+};
 use crate::service::dept::{DeptDraft, DeptNode, DeptService};
 use crate::service::dict::{DictItemDraft, DictService, DictTypeDraft};
+use crate::service::file::{FileService, StoragePolicy, file_json, file_page_json};
 use crate::service::menu::{MenuDraft, MenuService};
 use crate::service::post::{PostDraft, PostService};
 use crate::service::role::{RoleConfigDraft, RoleDraft, RoleEditDraft, RoleService, RoleView};
-use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json};
+use crate::service::storage_admin::{StorageDraft, StorageService, setting_json, storage_json};
+use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json, tool_page_json};
 use crate::service::user::{
     UserCreateDraft, UserEditDraft, UserListItem, UserPageView, UserService,
 };
@@ -57,6 +64,16 @@ pub struct ToolGateway<'a> {
     pub dicts: &'a dyn DictRepository,
     /// 日志仓储：日志读取（写入走系统通道）
     pub logs: &'a dyn LogRepository,
+    /// 文件仓储：文件读取与删除
+    pub files: &'a dyn FileRepository,
+    /// 存储连接仓储：配置管理与默认连接
+    pub storages: &'a dyn StorageRepository,
+    /// 配置参数仓储：全局参数读取与维护
+    pub configs: &'a dyn ConfigRepository,
+    /// 缓存入口：参数读取走缓存，写后失效
+    pub cache: &'a Cache,
+    /// 存储策略：上传上限与预签名有效期
+    pub storage_policy: &'a StoragePolicy,
     /// 审计写入：成功与拒绝都留痕
     pub audit: &'a dyn AuditSink,
 }
@@ -380,15 +397,19 @@ impl ToolGateway<'_> {
                 Ok(role_json(&role))
             }
             "tool.list" => {
-                let query = ToolQuery {
-                    keyword: opt_str(params, "keyword")?,
-                    exposure: opt_str(params, "exposure")?,
-                    status: opt_str(params, "status")?,
+                let query = ToolPageQuery {
+                    filter: ToolQuery {
+                        keyword: opt_str(params, "keyword")?,
+                        exposure: opt_str(params, "exposure")?,
+                        status: opt_str(params, "status")?,
+                    },
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
                 };
-                let tools = ToolAdminService::new(self.tools, self.menus)
+                let page = ToolAdminService::new(self.tools, self.menus)
                     .list(caller, &query)
                     .await?;
-                Ok(Value::Array(tools.iter().map(tool_json).collect()))
+                Ok(tool_page_json(&page))
             }
             "tool.status" => {
                 let id = required_id(params, "id")?;
@@ -577,6 +598,149 @@ impl ToolGateway<'_> {
                     })).collect::<Vec<Value>>(),
                 }))
             }
+            "file.upload" => Err(AppError::BadRequest(
+                "文件上传请使用 POST /api/v1/system/files（multipart）".into(),
+            )),
+            "file.list" => {
+                let query = FilePageQuery {
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
+                    keyword: opt_str(params, "keyword")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    storage_id: opt_id(params, "storageId")?,
+                    mime: opt_str(params, "mime")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                };
+                let (total, views) =
+                    FileService::new(self.files, self.storages, self.tools, self.storage_policy)
+                        .page(caller, query)
+                        .await?;
+                Ok(file_page_json(total, &views))
+            }
+            "file.get" => {
+                let view =
+                    FileService::new(self.files, self.storages, self.tools, self.storage_policy)
+                        .get(caller, required_id(params, "id")?)
+                        .await?;
+                Ok(file_json(&view))
+            }
+            "file.delete" => {
+                let id = required_id(params, "id")?;
+                FileService::new(self.files, self.storages, self.tools, self.storage_policy)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "storage.list" => {
+                let storages = StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .list(caller)
+                    .await?;
+                Ok(Value::Array(storages.iter().map(storage_json).collect()))
+            }
+            "storage.get" => {
+                let storage = StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .get(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(storage_json(&storage))
+            }
+            "storage.create" => {
+                let draft = storage_draft(params)?;
+                let storage = StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .create(caller, &draft)
+                    .await?;
+                Ok(storage_json(&storage))
+            }
+            "storage.update" => {
+                let id = required_id(params, "id")?;
+                let draft = storage_draft(params)?;
+                let storage = StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .update(caller, id, &draft)
+                    .await?;
+                Ok(storage_json(&storage))
+            }
+            "storage.delete" => {
+                let id = required_id(params, "id")?;
+                StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            "storage.set_default" => {
+                let storage = StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .set_default(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(storage_json(&storage))
+            }
+            "storage.test" => {
+                StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .test(caller, required_id(params, "id")?)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "storage.settings.update" => {
+                let max_upload_mb = opt_i32(params, "maxUploadMb")?
+                    .ok_or_else(|| AppError::BadRequest("缺少参数 maxUploadMb".into()))?
+                    as i64;
+                let setting = StorageService::new(self.storages, self.tools, self.storage_policy)
+                    .save_settings(caller, max_upload_mb)
+                    .await?;
+                Ok(setting_json(&setting))
+            }
+            "config.list" => {
+                let query = ConfigPageQuery {
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
+                    keyword: opt_str(params, "keyword")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    status: opt_i16(params, "status")?,
+                };
+                let page = ConfigService::new(self.configs, self.tools, self.cache)
+                    .page(caller, &query)
+                    .await?;
+                Ok(config_page_json(&page))
+            }
+            "config.get" => {
+                let item = ConfigService::new(self.configs, self.tools, self.cache)
+                    .get_by_key(caller, &required_str(params, "key")?)
+                    .await?;
+                Ok(config_json(&item))
+            }
+            "config.create" => {
+                let draft = ConfigDraft {
+                    key: required_str(params, "key")?,
+                    name: required_str(params, "name")?,
+                    value: opt_str(params, "value")?.unwrap_or_default(),
+                    remark: opt_str(params, "remark")?,
+                    status: opt_i16(params, "status")?.unwrap_or(1),
+                };
+                let item = ConfigService::new(self.configs, self.tools, self.cache)
+                    .create(caller, &draft)
+                    .await?;
+                Ok(config_json(&item))
+            }
+            "config.update" => {
+                let id = required_id(params, "id")?;
+                let draft = ConfigEditDraft {
+                    name: required_str(params, "name")?,
+                    value: opt_str(params, "value")?.unwrap_or_default(),
+                    remark: opt_str(params, "remark")?,
+                    status: opt_i16(params, "status")?.unwrap_or(1),
+                };
+                let item = ConfigService::new(self.configs, self.tools, self.cache)
+                    .update(caller, id, &draft)
+                    .await?;
+                Ok(config_json(&item))
+            }
+            "config.delete" => {
+                let id = required_id(params, "id")?;
+                ConfigService::new(self.configs, self.tools, self.cache)
+                    .delete(caller, id)
+                    .await?;
+                Ok(json!({ "id": id_json::id_text(id) }))
+            }
             other => Err(AppError::Internal(anyhow::anyhow!(
                 "工具 {other} 已注册但未挂接实现"
             ))),
@@ -593,9 +757,15 @@ pub fn validate_params(schema: &Value, params: &Value) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// 审计入参脱敏：密码类字段不落库。
+/// 审计入参脱敏：密码与存储密钥不落库。
 fn redact_params(params: &Value) -> Value {
-    const SENSITIVE: [&str; 4] = ["password", "newPassword", "oldPassword", "confirmPassword"];
+    const SENSITIVE: [&str; 5] = [
+        "password",
+        "newPassword",
+        "oldPassword",
+        "confirmPassword",
+        "secretKey",
+    ];
     match params {
         Value::Object(map) => Value::Object(
             map.iter()
@@ -647,6 +817,21 @@ fn menu_draft(params: &Value) -> Result<MenuDraft, AppError> {
         tool_id: opt_id(params, "toolId")?,
         meta: params.get("meta").filter(|value| !value.is_null()).cloned(),
         status: opt_i16(params, "status")?.unwrap_or(1),
+    })
+}
+
+fn storage_draft(params: &Value) -> Result<StorageDraft, AppError> {
+    Ok(StorageDraft {
+        name: required_str(params, "name")?,
+        driver: required_str(params, "driver")?,
+        root_path: opt_str(params, "rootPath")?,
+        endpoint: opt_str(params, "endpoint")?,
+        region: opt_str(params, "region")?,
+        bucket: opt_str(params, "bucket")?,
+        access_key: opt_str(params, "accessKey")?,
+        secret_key: opt_str(params, "secretKey")?,
+        status: opt_i16(params, "status")?.unwrap_or(1),
+        remark: opt_str(params, "remark")?,
     })
 }
 
@@ -915,10 +1100,12 @@ mod tests {
             "userName": "alice",
             "password": "p@ss",
             "nested": {"newPassword": "x"},
+            "secretKey": "sk",
             "list": [{"oldPassword": "y"}]
         });
         let redacted = redact_params(&params);
         assert_eq!(redacted["password"], "***");
+        assert_eq!(redacted["secretKey"], "***");
         assert_eq!(redacted["nested"]["newPassword"], "***");
         assert_eq!(redacted["list"][0]["oldPassword"], "***");
         assert_eq!(redacted["userName"], "alice");
@@ -952,10 +1139,22 @@ mod tests {
 #[cfg(test)]
 mod pg_tests {
     use super::*;
+    use crate::cache::{Cache, MemoryCache};
     use crate::domain::ScopeCondition;
     use crate::infra::db::{PgStore, SystemChannel, test_db};
+    use crate::service::file::StoragePolicy;
     use crate::service::tool_catalog;
     use serde_json::json;
+
+    fn storage_policy() -> StoragePolicy {
+        StoragePolicy {
+            local_root: "data/files".into(),
+            max_upload_bytes: 1024 * 1024,
+            presign_ttl_seconds: 900,
+            public_base_url: String::new(),
+            url_secret: "test-secret".into(),
+        }
+    }
 
     async fn latest_tool_audit(pool: &sqlx::PgPool, tool: &str) -> Option<String> {
         let row: Option<(Option<String>,)> = sqlx::query_as(
@@ -983,6 +1182,8 @@ mod pg_tests {
             .await
             .unwrap();
         let audit = AuditService::new(channel);
+        let policy = storage_policy();
+        let cache = Cache::Memory(MemoryCache::new());
 
         let gateway = ToolGateway {
             tools: &store,
@@ -993,6 +1194,11 @@ mod pg_tests {
             posts: &store,
             dicts: &store,
             logs: &store,
+            files: &store,
+            storages: &store,
+            configs: &store,
+            cache: &cache,
+            storage_policy: &policy,
             audit: &audit,
         };
 
@@ -1171,6 +1377,8 @@ mod pg_tests {
             .await
             .unwrap();
         let audit = AuditService::new(channel);
+        let policy = storage_policy();
+        let cache = Cache::Memory(MemoryCache::new());
         let gateway = ToolGateway {
             tools: &store,
             users: &store,
@@ -1180,6 +1388,11 @@ mod pg_tests {
             posts: &store,
             dicts: &store,
             logs: &store,
+            files: &store,
+            storages: &store,
+            configs: &store,
+            cache: &cache,
+            storage_policy: &policy,
             audit: &audit,
         };
 
@@ -1258,6 +1471,8 @@ mod pg_tests {
         let names: Vec<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
         test_db::ensure_tools_registered(&pool, &names).await;
         let audit = AuditService::new(channel);
+        let policy = storage_policy();
+        let cache = Cache::Memory(MemoryCache::new());
         let gateway = ToolGateway {
             tools: &store,
             users: &store,
@@ -1267,6 +1482,11 @@ mod pg_tests {
             posts: &store,
             dicts: &store,
             logs: &store,
+            files: &store,
+            storages: &store,
+            configs: &store,
+            cache: &cache,
+            storage_policy: &policy,
             audit: &audit,
         };
 
@@ -1440,6 +1660,46 @@ mod pg_tests {
                 &super_caller,
                 "user.reset_password",
                 &json!({"id": target_id.to_string(), "password": "Passw0rd!123"}),
+            )
+            .await
+            .unwrap();
+
+        // 配置参数：create → list → get → update → delete（读取走缓存，写后失效）
+        let config_key = format!("pg.write.config.{suffix}");
+        let created = gateway
+            .invoke(
+                &super_caller,
+                "config.create",
+                &json!({"key": config_key, "name": "写工具参数", "value": "v1"}),
+            )
+            .await
+            .unwrap();
+        let config_id: i64 = created["id"].as_str().unwrap().parse().unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "config.list",
+                &json!({"keyword": config_key.clone()}),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(&super_caller, "config.get", &json!({"key": config_key}))
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "config.update",
+                &json!({"id": config_id.to_string(), "name": "写工具参数改", "value": "v2"}),
+            )
+            .await
+            .unwrap();
+        gateway
+            .invoke(
+                &super_caller,
+                "config.delete",
+                &json!({"id": config_id.to_string()}),
             )
             .await
             .unwrap();

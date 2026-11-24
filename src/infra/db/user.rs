@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, QueryBuilder};
 
 use crate::domain::{
-    ScopeCondition, User, UserAuthState, UserCreateInput, UserPage, UserPageQuery, UserRepository,
-    UserUpdateInput,
+    ScopeCondition, User, UserAuthState, UserCreateInput, UserLabel, UserPage, UserPageQuery,
+    UserRepository, UserUpdateInput,
 };
 
 use super::PgStore;
@@ -58,6 +58,13 @@ struct AuthStateRow {
     user_name: String,
     status: i16,
     token_version: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct UserLabelRow {
+    id: i64,
+    user_name: String,
+    nickname: Option<String>,
 }
 
 macro_rules! user_columns {
@@ -117,6 +124,27 @@ impl UserRepository for PgStore {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(Into::into))
+    }
+
+    async fn list_labels_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<UserLabel>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 出口翻译不排除逻辑删除账号：历史日志仍需显示归属人名称
+        let rows = sqlx::query_as::<_, UserLabelRow>(
+            "SELECT id, user_name, nickname FROM sys_user WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| UserLabel {
+                id: row.id,
+                user_name: row.user_name,
+                nickname: row.nickname,
+            })
+            .collect())
     }
 
     async fn find_by_id_scoped(
@@ -335,6 +363,18 @@ impl UserRepository for PgStore {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn update_avatar(&self, id: i64, avatar: Option<&str>) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE sys_user SET avatar = $2, update_time = now()
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .bind(avatar)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn update_status(
         &self,
         id: i64,
@@ -455,6 +495,62 @@ mod pg_tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn label_lookup_includes_soft_deleted_users() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let user = test_db::user_with_tools(&pool, &ids, &[]).await;
+        assert!(
+            store
+                .soft_delete(user, user, &ScopeCondition::All)
+                .await
+                .unwrap()
+        );
+
+        let labels = store
+            .list_labels_by_ids(&[user, ids.next_id().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(labels.len(), 1, "已逻辑删除用户仍可翻译");
+        assert_eq!(labels[0].id, user);
+        assert_eq!(labels[0].user_name, format!("pg_user_{user}"));
+    }
+
+    #[tokio::test]
+    async fn avatar_update_targets_own_row_only() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let user = test_db::user_with_tools(&pool, &ids, &[]).await;
+
+        assert!(store.update_avatar(user, Some("9001")).await.unwrap());
+        let found = store.find_by_id(user).await.unwrap().unwrap();
+        assert_eq!(found.avatar.as_deref(), Some("9001"));
+
+        assert!(
+            !store
+                .update_avatar(ids.next_id().unwrap(), Some("9002"))
+                .await
+                .unwrap(),
+            "不存在的用户不命中"
+        );
+        assert!(store.update_avatar(user, None).await.unwrap());
+        assert!(
+            store
+                .find_by_id(user)
+                .await
+                .unwrap()
+                .unwrap()
+                .avatar
+                .is_none()
         );
     }
 

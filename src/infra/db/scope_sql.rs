@@ -134,6 +134,40 @@ pub fn push_log_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope
     }
 }
 
+/// 把文件表的范围条件写入查询构建器（别名固定为 `f`）。
+///
+/// 归属字段：`sys_file.dept_id` 表达部门归属，`sys_file.create_by` 表达本人归属。
+pub fn push_file_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope) {
+    match scope {
+        ResolvedScope::All => {
+            qb.push("TRUE");
+        }
+        ResolvedScope::Depts(ids) => {
+            if ids.is_empty() {
+                qb.push("FALSE");
+            } else {
+                qb.push("f.dept_id = ANY(").push_bind(ids.clone()).push(")");
+            }
+        }
+        ResolvedScope::SelfOnly(user_id) => {
+            qb.push("f.create_by = ").push_bind(*user_id);
+        }
+        ResolvedScope::Union(parts) => {
+            qb.push("(");
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                push_file_scope(qb, part);
+            }
+            qb.push(")");
+        }
+        ResolvedScope::Empty => {
+            qb.push("FALSE");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +220,26 @@ mod tests {
             build(&scope).sql(),
             "SELECT 1 FROM sys_user u WHERE (u.dept_id = ANY($1) OR u.id = $2)"
         );
+    }
+
+    #[test]
+    fn file_scope_uses_owner_columns() {
+        let mut qb = QueryBuilder::new("SELECT 1 FROM sys_file f WHERE ");
+        push_file_scope(
+            &mut qb,
+            &ResolvedScope::Union(vec![
+                ResolvedScope::Depts(vec![10]),
+                ResolvedScope::SelfOnly(42),
+            ]),
+        );
+        assert_eq!(
+            qb.sql(),
+            "SELECT 1 FROM sys_file f WHERE (f.dept_id = ANY($1) OR f.create_by = $2)"
+        );
+
+        let mut empty = QueryBuilder::new("SELECT 1 FROM sys_file f WHERE ");
+        push_file_scope(&mut empty, &ResolvedScope::Empty);
+        assert_eq!(empty.sql(), "SELECT 1 FROM sys_file f WHERE FALSE");
     }
 
     #[test]

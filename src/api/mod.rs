@@ -1,11 +1,14 @@
 pub mod audit;
 pub mod auth;
+pub mod config;
 pub mod dept;
 pub mod dict;
+pub mod file;
 pub mod health;
 pub mod menu;
 pub mod post;
 pub mod role;
+pub mod storage;
 pub mod tool;
 pub mod user;
 

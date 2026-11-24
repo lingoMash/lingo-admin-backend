@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 
-use crate::domain::{MenuRepository, Tool, ToolQuery, ToolRepository};
+use crate::domain::{
+    MenuRepository, Tool, ToolModulePage, ToolPageQuery, ToolQuery, ToolRepository,
+};
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::shared::id_json;
@@ -30,15 +32,21 @@ impl<'a> ToolAdminService<'a> {
         Self { tools, menus }
     }
 
-    /// 工具清单：按名称 / 暴露面 / 状态筛选，管理视图可看到已停用工具。
+    /// 工具清单：按功能模块分组分页，管理视图可看到已停用工具。
     pub async fn list(
         &self,
         caller: &CallerContext,
-        query: &ToolQuery,
-    ) -> Result<Vec<Tool>, AppError> {
+        query: &ToolPageQuery,
+    ) -> Result<ToolModulePage, AppError> {
         ensure_tool(caller, self.tools, TOOL_LIST).await?;
-        validate_query(query)?;
-        Ok(self.tools.list(query).await?)
+        validate_query(&query.filter)?;
+        Ok(self.tools.page_grouped(query).await?)
+    }
+
+    /// 按钮绑定候选：全部已注册工具，供菜单表单选择。
+    pub async fn options(&self, caller: &CallerContext) -> Result<Vec<Tool>, AppError> {
+        ensure_tool(caller, self.tools, TOOL_LIST).await?;
+        Ok(self.tools.list_registered().await?)
     }
 
     /// 工具详情：含 input / output schema 与来源、版本。
@@ -102,6 +110,7 @@ pub fn tool_json(tool: &Tool) -> Value {
     json!({
         "id": id_json::id_text(tool.id),
         "name": tool.name,
+        "module": tool.module,
         "description": tool.description,
         "inputSchema": tool.input_schema,
         "outputSchema": tool.output_schema,
@@ -112,6 +121,21 @@ pub fn tool_json(tool: &Tool) -> Value {
         "status": tool.status,
         "superOnly": tool.super_only,
     })
+}
+
+/// 模块分组分页视图：`total` 为模块数，`list` 的每一项是一个功能模块。
+pub fn tool_page_json(page: &ToolModulePage) -> Value {
+    let groups: Vec<Value> = page
+        .groups
+        .iter()
+        .map(|group| {
+            json!({
+                "module": group.module,
+                "tools": group.tools.iter().map(tool_json).collect::<Vec<Value>>(),
+            })
+        })
+        .collect();
+    json!({ "total": page.total, "list": groups })
 }
 
 fn validate_query(query: &ToolQuery) -> Result<(), AppError> {
@@ -161,8 +185,8 @@ mod pg_tests {
         };
 
         let suffix = ids.next_id().unwrap().to_string();
-        let registered = format!("pg.admin_reg_{suffix}");
-        let disabled = format!("pg.admin_dis_{suffix}");
+        let registered = format!("pgx.admin_reg_{suffix}");
+        let disabled = format!("pgy.admin_dis_{suffix}");
         for (name, status) in [(&registered, "registered"), (&disabled, "disabled")] {
             sqlx::query(
                 "INSERT INTO sys_tool
@@ -178,39 +202,72 @@ mod pg_tests {
         }
 
         let keyword = Some(suffix.clone());
-        let all = service
+        let page_query = |status: Option<&str>| ToolPageQuery {
+            filter: ToolQuery {
+                keyword: keyword.clone(),
+                status: status.map(str::to_string),
+                ..Default::default()
+            },
+            page: 1,
+            page_size: 10,
+        };
+        let all = service.list(&caller, &page_query(None)).await.unwrap();
+        assert_eq!(all.total, 2, "两个工具分属不同功能模块");
+        assert_eq!(all.groups.len(), 2);
+        assert_eq!(all.groups[0].module, "pgx");
+        assert_eq!(all.groups[1].module, "pgy");
+        assert_eq!(
+            all.groups[0].tools.len() + all.groups[1].tools.len(),
+            2,
+            "管理视图默认不限状态"
+        );
+
+        // 分页以模块为单位：每页 1 个模块
+        let first_page = service
             .list(
                 &caller,
-                &ToolQuery {
-                    keyword: keyword.clone(),
-                    ..Default::default()
+                &ToolPageQuery {
+                    page: 1,
+                    page_size: 1,
+                    ..page_query(None)
                 },
             )
             .await
             .unwrap();
-        assert_eq!(all.len(), 2, "管理视图默认不限状态");
+        assert_eq!(first_page.total, 2);
+        assert_eq!(first_page.groups.len(), 1);
+        assert_eq!(first_page.groups[0].module, "pgx");
+
+        let second_page = service
+            .list(
+                &caller,
+                &ToolPageQuery {
+                    page: 2,
+                    page_size: 1,
+                    ..page_query(None)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_page.groups.len(), 1);
+        assert_eq!(second_page.groups[0].module, "pgy");
 
         let only_disabled = service
-            .list(
-                &caller,
-                &ToolQuery {
-                    keyword: keyword.clone(),
-                    status: Some("disabled".into()),
-                    ..Default::default()
-                },
-            )
+            .list(&caller, &page_query(Some("disabled")))
             .await
             .unwrap();
-        assert_eq!(only_disabled.len(), 1);
-        assert_eq!(only_disabled[0].name, disabled);
+        assert_eq!(only_disabled.groups[0].tools.len(), 1);
+        assert_eq!(only_disabled.groups[0].tools[0].name, disabled);
 
         let bad_status = service
-            .update_status(&caller, only_disabled[0].id, "paused")
+            .update_status(&caller, only_disabled.groups[0].tools[0].id, "paused")
             .await;
         assert!(matches!(bad_status, Err(AppError::BadRequest(_))));
 
         let registered_id = all
+            .groups
             .iter()
+            .flat_map(|group| group.tools.iter())
             .find(|tool| tool.name == registered)
             .map(|tool| tool.id)
             .unwrap();
@@ -254,7 +311,16 @@ mod pg_tests {
             dept_subtree: Some(Vec::new()),
             scope_rank: 1,
         };
-        let denied = service.list(&denied_caller, &ToolQuery::default()).await;
+        let denied = service
+            .list(
+                &denied_caller,
+                &ToolPageQuery {
+                    filter: ToolQuery::default(),
+                    page: 1,
+                    page_size: 10,
+                },
+            )
+            .await;
         assert!(matches!(denied, Err(AppError::Forbidden(_))));
     }
 }

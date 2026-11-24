@@ -1,5 +1,7 @@
 use axum::{
-    Router, middleware,
+    Router,
+    extract::DefaultBodyLimit,
+    middleware,
     routing::{get, post, put},
 };
 use tower_http::cors::{Any, CorsLayer};
@@ -8,10 +10,20 @@ use crate::{api, auth, error::AppError, service, state::AppState};
 
 /// 组装全部路由；新模块的公开接口在此注册。
 pub fn build(state: AppState) -> Router {
+    // 上传接口按配置允许的最大上限放开请求体；实际大小由服务层读取全局设置精确校验
+    let upload_limit = (crate::config::MAX_UPLOAD_MB as usize)
+        .saturating_mul(1024 * 1024)
+        .saturating_add(1024 * 1024);
+
     let protected = Router::new()
         .route("/auth/profile", get(api::auth::profile))
         .route("/auth/routes", get(api::auth::routes))
         .route("/auth/logout", post(api::auth::logout))
+        .route("/auth/password", put(api::auth::change_password))
+        .route(
+            "/auth/avatar",
+            post(api::auth::upload_avatar).layer(DefaultBodyLimit::max(upload_limit)),
+        )
         // 用户管理
         .route(
             "/system/users",
@@ -93,8 +105,48 @@ pub fn build(state: AppState) -> Router {
             "/system/menus/{id}",
             axum::routing::put(api::menu::update).delete(api::menu::delete),
         )
+        // 文件管理（上传 / 列表 / 删除）与存储连接配置
+        .route(
+            "/system/files",
+            get(api::file::page)
+                .post(api::file::upload)
+                .layer(DefaultBodyLimit::max(upload_limit)),
+        )
+        .route(
+            "/system/files/{id}",
+            axum::routing::delete(api::file::delete),
+        )
+        .route(
+            "/system/storages",
+            get(api::storage::list).post(api::storage::create),
+        )
+        .route(
+            "/system/storages/settings",
+            get(api::storage::settings).put(api::storage::save_settings),
+        )
+        .route(
+            "/system/storages/{id}",
+            put(api::storage::update).delete(api::storage::delete),
+        )
+        .route(
+            "/system/storages/{id}/default",
+            put(api::storage::set_default),
+        )
+        .route("/system/storages/{id}/test", post(api::storage::test))
+        // 配置参数（全局参数，按 key 读取走缓存）
+        .route(
+            "/system/configs",
+            get(api::config::page).post(api::config::create),
+        )
+        .route(
+            "/system/configs/{key}",
+            get(api::config::get_by_key)
+                .put(api::config::update)
+                .delete(api::config::delete),
+        )
         // 工具管理（清单 / 详情 / 启停 / 删除 / 在线测试）
         .route("/system/tools", get(api::tool::list))
+        .route("/system/tools/options", get(api::tool::options))
         .route(
             "/system/tools/{id}",
             get(api::tool::detail).delete(api::tool::delete),
@@ -115,13 +167,20 @@ pub fn build(state: AppState) -> Router {
 
     let public = Router::new()
         .route("/auth/login", post(api::auth::login))
-        .route("/auth/refresh", post(api::auth::refresh));
+        .route("/auth/refresh", post(api::auth::refresh))
+        // 本地存储预签名下载：凭签名与有效期访问，不经过登录守卫
+        .route("/files/{id}/content", get(api::file::content));
 
     Router::new()
         .route("/api/health", get(api::health::health))
         .nest("/api/v1", public.merge(protected))
         .fallback(|| async { AppError::NotFound("接口不存在".into()) })
-        .with_state(state)
+        .with_state(state.clone())
+        // 出口翻译：在最外层统一补齐展示字段，业务处理器不感知
+        .layer(middleware::from_fn_with_state(
+            state,
+            service::translate::translate_response,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

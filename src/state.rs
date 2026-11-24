@@ -3,10 +3,12 @@ use std::sync::Arc;
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::domain::{
-    DeptRepository, DictRepository, LogRepository, MenuRepository, PostRepository, RoleRepository,
-    ToolRepository, UserRepository,
+    ConfigRepository, DeptRepository, DictRepository, FileRepository, LogRepository,
+    MenuRepository, PostRepository, RoleRepository, StorageRepository, ToolRepository,
+    UserRepository,
 };
 use crate::service::audit::AuditService;
+use crate::service::file::StoragePolicy;
 
 /// 各模块按需取用的仓库集合。
 ///
@@ -29,6 +31,12 @@ pub struct Repositories {
     pub posts: Arc<dyn PostRepository>,
     /// 日志仓储（读取限定在范围条件内）
     pub logs: Arc<dyn LogRepository>,
+    /// 文件仓储（读取限定在范围条件内）
+    pub files: Arc<dyn FileRepository>,
+    /// 存储连接仓储（全局配置，不参与数据范围）
+    pub storages: Arc<dyn StorageRepository>,
+    /// 配置参数仓储（全局参数，读取走缓存，不参与数据范围）
+    pub configs: Arc<dyn ConfigRepository>,
 }
 
 /// 全局共享状态：配置、缓存、审计写入与按模块拆分的仓库。
@@ -42,6 +50,8 @@ pub struct AppState {
     pub repos: Arc<Repositories>,
     /// 审计写入：只写不读，不暴露系统通道
     pub audit: Arc<AuditService>,
+    /// 文件存储策略（上传上限、预签名有效期、本地根目录）
+    pub storage_policy: Arc<StoragePolicy>,
 }
 
 impl AppState {
@@ -50,12 +60,14 @@ impl AppState {
         cache: Arc<Cache>,
         repos: Arc<Repositories>,
         audit: Arc<AuditService>,
+        storage_policy: Arc<StoragePolicy>,
     ) -> Self {
         Self {
             config: Arc::new(config),
             cache,
             repos,
             audit,
+            storage_policy,
         }
     }
 }

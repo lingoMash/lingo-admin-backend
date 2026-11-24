@@ -26,3 +26,13 @@ refresh_ttl_days = 7
 [snowflake]
 worker_id = 1
 datacenter_id = 1
+
+[storage]
+# 本地存储根目录（相对路径以进程工作目录为基准）
+local_root = "data/files"
+# 单文件上传上限（MB）：仅作为首次启动的默认值，之后在「文件管理 → 存储配置」中全局调整
+max_upload_mb = 10
+# 预签名临时链接有效期（秒）
+presign_ttl_seconds = 900
+# 本地文件预签名链接的外部基地址；留空返回相对路径
+public_base_url = "http://127.0.0.1:8080"

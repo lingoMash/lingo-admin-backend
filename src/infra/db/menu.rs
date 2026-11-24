@@ -73,6 +73,11 @@ const SQL_FIND_MENU: &str = concat!(
     menu_columns!(),
     " FROM sys_menu m WHERE m.id = $1"
 );
+const SQL_FIND_MENU_BY_TOOL: &str = concat!(
+    "SELECT ",
+    menu_columns!(),
+    " FROM sys_menu m WHERE m.tool_id = $1"
+);
 
 #[async_trait]
 impl MenuRepository for PgStore {
@@ -101,6 +106,14 @@ impl MenuRepository for PgStore {
     async fn find_menu(&self, id: i64) -> anyhow::Result<Option<Menu>> {
         let row = sqlx::query_as::<_, MenuRow>(SQL_FIND_MENU)
             .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_by_tool(&self, tool_id: i64) -> anyhow::Result<Option<Menu>> {
+        let row = sqlx::query_as::<_, MenuRow>(SQL_FIND_MENU_BY_TOOL)
+            .bind(tool_id)
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(Into::into))
