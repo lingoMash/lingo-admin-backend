@@ -1,5 +1,6 @@
 pub mod access;
 pub mod audit;
+pub mod captcha;
 pub mod config;
 pub mod dept;
 pub mod dict;

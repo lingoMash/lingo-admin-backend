@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 
 const NAME_MAX: usize = 64;
-const DESCRIPTION_MAX: usize = 500;
+const DESCRIPTION_MAX: usize = 2000;
 
 /// 岗位写入草稿。
 #[derive(Debug, Clone)]

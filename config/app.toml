@@ -44,6 +44,24 @@ jwt_secret = ""
 access_ttl_minutes = 30
 refresh_ttl_days = 7
 
+# 登录滑块验证：off（关闭）| risk（失败后触发）| always（始终验证）
+[captcha]
+trigger = "risk"
+fail_threshold_user = 2
+fail_threshold_ip = 10
+fail_window_minutes = 15
+challenge_ttl_seconds = 180
+ticket_ttl_seconds = 120
+tolerance_px = 6
+max_attempts = 3
+issue_limit_per_minute = 10
+verify_limit_per_minute = 20
+width = 320
+height = 160
+piece_size = 50
+# 背景图目录（PNG，相对进程工作目录）；留空或目录不存在时使用程序化背景
+background_dir = "assets/captcha"
+
 [snowflake]
 worker_id = 1
 datacenter_id = 1

@@ -17,6 +17,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub bus: BusConfig,
     pub auth: AuthConfig,
+    pub captcha: CaptchaConfig,
     pub snowflake: SnowflakeConfig,
     pub storage: StorageConfig,
 }
@@ -127,6 +128,58 @@ pub struct AuthConfig {
     pub refresh_ttl_days: i64,
 }
 
+/// 滑块验证触发方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptchaTrigger {
+    /// 关闭：不注册验证码接口，登录行为与改造前一致
+    Off,
+    /// 风险触发：账号或 IP 在窗口内失败达到阈值后要求验证
+    Risk,
+    /// 始终验证
+    Always,
+}
+
+impl CaptchaTrigger {
+    /// 是否为关闭状态。
+    pub fn is_off(self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
+/// 登录滑块验证配置。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaptchaConfig {
+    /// 触发方式：off | risk | always
+    pub trigger: CaptchaTrigger,
+    /// 账号维度失败阈值
+    pub fail_threshold_user: i64,
+    /// IP 维度失败阈值
+    pub fail_threshold_ip: i64,
+    /// 失败计数窗口（分钟）
+    pub fail_window_minutes: u64,
+    /// 挑战有效期（秒）
+    pub challenge_ttl_seconds: u64,
+    /// 票据有效期（秒）
+    pub ticket_ttl_seconds: u64,
+    /// 位置容差（逻辑像素）
+    pub tolerance_px: u32,
+    /// 单个挑战允许的校验次数
+    pub max_attempts: i64,
+    /// 挑战签发限流（次 / 分钟 / IP）
+    pub issue_limit_per_minute: i64,
+    /// 挑战校验限流（次 / 分钟 / IP）
+    pub verify_limit_per_minute: i64,
+    /// 背景图宽度（逻辑像素）
+    pub width: u32,
+    /// 背景图高度（逻辑像素）
+    pub height: u32,
+    /// 拼图块边长（逻辑像素）
+    pub piece_size: u32,
+    /// 背景图目录（PNG）；留空或目录不存在时回退程序化背景
+    pub background_dir: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
     /// 本地存储根目录（连接未填写 root_path 时使用）
@@ -145,6 +198,52 @@ pub struct SnowflakeConfig {
     pub worker_id: u8,
     /// 数据中心（0-31）
     pub datacenter_id: u8,
+}
+
+impl CaptchaConfig {
+    /// 启动期校验：尺寸与阈值必须可生成、可判定。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.fail_threshold_user <= 0 {
+            anyhow::bail!("账号失败阈值必须大于 0：captcha.fail_threshold_user");
+        }
+        if self.fail_threshold_ip <= 0 {
+            anyhow::bail!("IP 失败阈值必须大于 0：captcha.fail_threshold_ip");
+        }
+        if self.fail_window_minutes == 0 {
+            anyhow::bail!("失败计数窗口必须大于 0：captcha.fail_window_minutes");
+        }
+        if self.challenge_ttl_seconds == 0 {
+            anyhow::bail!("挑战有效期必须大于 0：captcha.challenge_ttl_seconds");
+        }
+        if self.ticket_ttl_seconds == 0 {
+            anyhow::bail!("票据有效期必须大于 0：captcha.ticket_ttl_seconds");
+        }
+        if self.tolerance_px == 0 || self.tolerance_px > 20 {
+            anyhow::bail!("位置容差必须在 1-20 之间：captcha.tolerance_px");
+        }
+        if self.max_attempts <= 0 {
+            anyhow::bail!("挑战校验次数必须大于 0：captcha.max_attempts");
+        }
+        if self.issue_limit_per_minute <= 0 {
+            anyhow::bail!("签发限流必须大于 0：captcha.issue_limit_per_minute");
+        }
+        if self.verify_limit_per_minute <= 0 {
+            anyhow::bail!("校验限流必须大于 0：captcha.verify_limit_per_minute");
+        }
+        if self.width < 200 {
+            anyhow::bail!("背景图宽度不能小于 200：captcha.width");
+        }
+        if self.height < 100 {
+            anyhow::bail!("背景图高度不能小于 100：captcha.height");
+        }
+        if self.piece_size < 30 || self.piece_size > self.height / 2 {
+            anyhow::bail!("拼图块边长必须在 30 到高度一半之间：captcha.piece_size");
+        }
+        if self.width <= self.piece_size * 2 + 20 {
+            anyhow::bail!("背景图宽度不足以容纳拼图块与缺口：captcha.width");
+        }
+        Ok(())
+    }
 }
 
 impl AppConfig {
@@ -207,6 +306,7 @@ impl AppConfig {
         if self.bus.publish_retry_attempts > 0 && self.bus.publish_retry_backoff_ms == 0 {
             anyhow::bail!("发布重试退避必须大于 0：bus.publish_retry_backoff_ms");
         }
+        self.captcha.validate()?;
         Ok(())
     }
 

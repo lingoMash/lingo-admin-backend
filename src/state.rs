@@ -9,6 +9,7 @@ use crate::domain::{
     UserRepository,
 };
 use crate::service::audit::AuditService;
+use crate::service::captcha::CaptchaBackgrounds;
 use crate::service::file::StoragePolicy;
 
 /// 各模块按需取用的仓库集合。
@@ -55,6 +56,8 @@ pub struct AppState {
     pub audit: Arc<AuditService>,
     /// 文件存储策略（上传上限、预签名有效期、本地根目录）
     pub storage_policy: Arc<StoragePolicy>,
+    /// 登录验证码背景图池（启动时加载，空池回退程序化背景）
+    pub captcha_backgrounds: Arc<CaptchaBackgrounds>,
 }
 
 impl AppState {
@@ -65,6 +68,7 @@ impl AppState {
         repos: Arc<Repositories>,
         audit: Arc<AuditService>,
         storage_policy: Arc<StoragePolicy>,
+        captcha_backgrounds: Arc<CaptchaBackgrounds>,
     ) -> Self {
         Self {
             config: Arc::new(config),
@@ -73,6 +77,7 @@ impl AppState {
             repos,
             audit,
             storage_policy,
+            captcha_backgrounds,
         }
     }
 }

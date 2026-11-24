@@ -8,10 +8,12 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::client_ip;
 use crate::auth::{CurrentUser, decode_token, hash_password, issue_pair, revoke, verify_password};
 use crate::domain::{LoginLogEntry, Menu, ScopeCondition, User};
 use crate::error::AppError;
 use crate::service::audit::login_snapshot;
+use crate::service::captcha::CaptchaService;
 use crate::service::file::FileDraft;
 use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
@@ -21,6 +23,8 @@ use crate::state::AppState;
 pub struct LoginRequest {
     user_name: String,
     password: String,
+    #[serde(default)]
+    captcha_ticket: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,32 +57,101 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let ip = client_ip(&addr, &headers);
+    let ip_text = ip.clone().unwrap_or_default();
     let user_agent = headers
         .get(USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
 
+    let captcha = CaptchaService::with_backgrounds(
+        state.cache.as_ref(),
+        &state.config.captcha,
+        state.captcha_backgrounds.as_ref(),
+    );
+    if captcha
+        .requires_verification(&req.user_name, &ip_text)
+        .await?
+    {
+        let ticket = req
+            .captcha_ticket
+            .as_deref()
+            .filter(|ticket| !ticket.is_empty());
+        let verified = match ticket {
+            Some(ticket) => captcha.consume_ticket(ticket).await?,
+            None => false,
+        };
+
+        if !verified {
+            let (message, log_message) = if ticket.is_some() {
+                ("安全验证已失效，请重新验证", "安全验证已失效")
+            } else {
+                ("请先完成安全验证", "未完成安全验证")
+            };
+            record_login(
+                &state,
+                login_snapshot(
+                    None,
+                    &req.user_name,
+                    ip.clone(),
+                    user_agent.clone(),
+                    0,
+                    log_message,
+                ),
+            )
+            .await;
+            return Ok(Json(ApiResponse {
+                code: 400,
+                message: message.to_string(),
+                data: json!({ "captchaRequired": true, "captchaReason": "required" }),
+            }));
+        }
+    }
+
     let user = match state.repos.users.find_by_username(&req.user_name).await? {
         Some(user) => user,
         None => {
+            captcha.record_login_failure(&req.user_name, &ip_text).await;
             record_login(
                 &state,
                 login_snapshot(None, &req.user_name, ip, user_agent, 0, "用户不存在"),
             )
             .await;
+            // 本次失败后达到阈值时，在同一响应中告知前端立即拉起滑块。
+            if captcha
+                .requires_verification(&req.user_name, &ip_text)
+                .await?
+            {
+                return Ok(Json(ApiResponse {
+                    code: 400,
+                    message: "用户名或密码错误".into(),
+                    data: json!({ "captchaRequired": true, "captchaReason": "failed" }),
+                }));
+            }
             return Err(AppError::BadRequest("用户名或密码错误".into()));
         }
     };
 
     if !verify_password(&user.password_hash, &req.password) {
+        captcha.record_login_failure(&req.user_name, &ip_text).await;
         record_login(
             &state,
             login_snapshot(Some(&user), &user.user_name, ip, user_agent, 0, "密码错误"),
         )
         .await;
+        if captcha
+            .requires_verification(&req.user_name, &ip_text)
+            .await?
+        {
+            return Ok(Json(ApiResponse {
+                code: 400,
+                message: "用户名或密码错误".into(),
+                data: json!({ "captchaRequired": true }),
+            }));
+        }
         return Err(AppError::BadRequest("用户名或密码错误".into()));
     }
     if user.status != 1 {
+        captcha.record_login_failure(&req.user_name, &ip_text).await;
         record_login(
             &state,
             login_snapshot(
@@ -94,6 +167,7 @@ pub async fn login(
         return Err(AppError::Forbidden("账号已禁用".into()));
     }
 
+    captcha.clear_account_failures(&req.user_name).await;
     record_login(
         &state,
         login_snapshot(Some(&user), &user.user_name, ip, user_agent, 1, "登录成功"),
@@ -125,18 +199,6 @@ async fn record_login(state: &AppState, entry: LoginLogEntry) {
     if let Err(error) = state.audit.login(&entry).await {
         tracing::error!(error = %error, user_name = %entry.user_name, "写入登录日志失败");
     }
-}
-
-/// 客户端 IP：优先取反向代理头，否则取连接地址。
-fn client_ip(addr: &SocketAddr, headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|ip| !ip.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(addr.ip().to_string()))
 }
 
 /// 刷新令牌：校验 refreshToken 后轮换双令牌，旧 refresh 立即失效

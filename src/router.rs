@@ -165,11 +165,18 @@ pub fn build(state: AppState) -> Router {
         ))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::guard));
 
-    let public = Router::new()
+    let mut public = Router::new()
         .route("/auth/login", post(api::auth::login))
         .route("/auth/refresh", post(api::auth::refresh))
         // 本地存储预签名下载：凭签名与有效期访问，不经过登录守卫
         .route("/files/{id}/content", get(api::file::content));
+
+    // 关闭验证码时保持改造前的路由集合，避免暴露未启用的能力
+    if !state.config.captcha.trigger.is_off() {
+        public = public
+            .route("/auth/captcha", get(api::captcha::issue))
+            .route("/auth/captcha/verify", post(api::captcha::verify));
+    }
 
     Router::new()
         .route("/api/health", get(api::health::health))

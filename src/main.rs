@@ -35,6 +35,11 @@ async fn main() -> anyhow::Result<()> {
 
     let cache = build_cache(&config).await?;
     let bus = build_bus(&config).await?;
+    if !config.captcha.trigger.is_off() && config.cache.backend == "memory" {
+        tracing::warn!(
+            "验证码依赖缓存保存挑战与票据；多实例部署请启用 redis-cache feature 并配置 cache.backend=redis"
+        );
+    }
 
     // 数据访问层：连接池、破坏性迁移前备份、迁移、启动引导
     let pool = infra::db::connect(&config.database, config.log.mode.is_debug()).await?;
@@ -72,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
     bootstrap::reconcile_tools(&system, &service::tool_catalog::catalog()).await?;
     let audit = Arc::new(AuditService::new(system));
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
+    let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));
 
     let listen_addr = config.listen_addr();
     let app = router::build(AppState::new(
@@ -81,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
         repos,
         audit,
         storage_policy,
+        captcha_backgrounds,
     ));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
