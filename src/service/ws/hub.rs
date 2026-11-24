@@ -59,10 +59,9 @@ impl Hub {
         }
     }
 
-    /// 向指定用户的全部连接推送；预留消息中心（M13）使用。
+    /// 向指定用户的全部连接推送；供消息中心与手动推送模块使用。
     ///
     /// 慢消费者缓冲写满时丢弃该条消息，不阻塞其它连接；已关闭的连接顺手清理。
-    #[allow(dead_code)]
     pub fn deliver_to_user(&self, user_id: i64, envelope: Envelope) -> usize {
         let mut guard = self.connections();
         let Some(connections) = guard.get_mut(&user_id) else {
@@ -76,8 +75,7 @@ impl Hub {
         delivered
     }
 
-    /// 向所有在线连接广播；预留系统公告 / 运维通知使用。
-    #[allow(dead_code)]
+    /// 向所有在线连接广播；供系统公告 / 运维通知 / 手动推送使用。
     pub fn broadcast(&self, envelope: Envelope) -> usize {
         let mut guard = self.connections();
         let mut delivered = 0;
@@ -93,6 +91,16 @@ impl Hub {
             guard.remove(&user_id);
         }
         delivered
+    }
+
+    /// 在线用户数。
+    pub fn online_user_count(&self) -> usize {
+        self.connections().len()
+    }
+
+    /// 全部在线连接数。
+    pub fn connection_count_total(&self) -> usize {
+        self.connections().values().map(HashMap::len).sum()
     }
 
     fn connections(&self) -> MutexGuard<'_, HashMap<i64, HashMap<String, mpsc::Sender<Outbound>>>> {

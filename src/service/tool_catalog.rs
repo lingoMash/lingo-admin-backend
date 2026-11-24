@@ -727,6 +727,24 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["id"]
             }),
         ),
+        super_tool(
+            "ws.push",
+            "向在线用户推送实时消息（手动联调：system.notice / system.error / chat.delta / chat.done / chat.error）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["all", "user"]},
+                    "userId": id_schema(),
+                    "type": {"type": "string", "enum": ["system", "chat"]},
+                    "subtype": {
+                        "type": "string",
+                        "enum": ["system.notice", "system.error", "chat.delta", "chat.done", "chat.error"]
+                    },
+                    "data": {"type": "object"}
+                },
+                "required": ["scope", "type", "subtype", "data"]
+            }),
+        ),
     ]
 }
 
@@ -734,6 +752,14 @@ pub fn catalog() -> Vec<ToolSpec> {
 fn read_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
     ToolSpec {
         exposure: "both".to_string(),
+        ..tool(name, description, input_schema)
+    }
+}
+
+/// 超级管理员专属工具：不进入角色授权池，仅 super 可调用。
+fn super_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
+    ToolSpec {
+        super_only: true,
         ..tool(name, description, input_schema)
     }
 }

@@ -159,9 +159,12 @@ pub fn build(state: AppState) -> Router {
         .route("/logs/login", get(api::audit::login_logs))
         .route("/logs/oper", get(api::audit::oper_logs));
 
-    // 实时通信：票据必须登录后签发，票据接口不产生业务写入
+    // 实时通信：票据必须登录后签发；手动推送与在线概览仅 super 可用
     if state.config.ws.enabled {
-        protected = protected.route("/auth/ws-ticket", get(api::ws::ticket));
+        protected = protected
+            .route("/auth/ws-ticket", get(api::ws::ticket))
+            .route("/system/ws/status", get(api::ws::status))
+            .route("/system/ws/push", post(api::ws::push));
     }
 
     let protected = protected

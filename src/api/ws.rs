@@ -8,10 +8,12 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Serialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
 use crate::error::AppError;
+use crate::service::access::ensure_tool;
 use crate::service::ws as realtime;
 use crate::service::ws::protocol;
 use crate::shared::{response::ApiResponse, time};
@@ -135,6 +137,44 @@ pub async fn connect(
         token_exp: ticket.exp,
     };
     Ok(upgrade.on_upgrade(move |socket| realtime::run(socket, ctx)))
+}
+
+/// 在线连接概览：手动推送模块展示“在线用户 / 在线连接”。
+pub async fn status(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    ensure_tool(&caller, state.repos.tools.as_ref(), realtime::PUSH_TOOL).await?;
+    Ok(Json(ApiResponse::ok(json!({
+        "onlineUsers": state.ws.online_user_count(),
+        "onlineConnections": state.ws.connection_count_total(),
+    }))))
+}
+
+/// 手动推送：按一级分类 / 二级子分类向全部在线或指定用户下发。
+///
+/// 仅超级管理员可用（工具 `ws.push` 标记为 super_only），每次推送写入操作日志。
+pub async fn push(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Json(req): Json<realtime::PushRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    ensure_tool(&caller, state.repos.tools.as_ref(), realtime::PUSH_TOOL).await?;
+
+    let (user_id, envelope) = req.into_envelope(state.config.ws.max_message_bytes)?;
+    let delivered = match user_id {
+        Some(user_id) => state.ws.deliver_to_user(user_id, envelope),
+        None => state.ws.broadcast(envelope),
+    };
+    tracing::info!(user_id = ?user_id, delivered, "手动推送实时消息");
+
+    Ok(Json(ApiResponse::ok(json!({
+        "delivered": delivered,
+        "onlineUsers": state.ws.online_user_count(),
+        "onlineConnections": state.ws.connection_count_total(),
+    }))))
 }
 
 /// 有效 Host：反向代理部署时优先取 `x-forwarded-host`，用于同源校验。
