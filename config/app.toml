@@ -166,3 +166,13 @@ max_attempts = 3
 # 租约过期后的指数退避：base * 2^(attempt-1)，不超过 max
 backoff_base_secs = 5
 backoff_max_secs = 60
+
+[llm.observability]
+# 是否把 prompt / 回复正文写入日志；默认关闭，只记长度与指纹
+capture_content = false
+# 成本单价：每百万 token 的微元数（百万分之一货币单位；0 表示不计成本）
+# 以硅基流动 Qwen3.8-27B 为例：输入 ¥0.5/百万 token = 500,000，输出 ¥2/百万 token = 2,000,000
+price_input_micros = 500000
+price_output_micros = 2000000
+# 队列指标日志间隔（秒）：状态计数、重试 / 死信、领取延迟
+queue_metrics_interval_secs = 60

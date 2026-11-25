@@ -11,13 +11,17 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
+use tracing::Instrument;
 
+use crate::config::LlmObservabilityConfig;
 use crate::domain::llm::{
     ChatEvent, ChatEventStream, ChatModel, Completion, ConversationRepository, ModelError,
     ModelErrorKind, NextAction, RecoveredRun, Role, RunCounters, RunLimits, RunRepository,
-    RunSnapshot, RunStatus, StepInput, StopReason, TokenUsage, ToolCall, ToolResult, ToolRound,
-    compose_system_prompt, decide_next, rebuild_from_steps, understand_intent,
+    RunSnapshot, RunStatus, StepInput, StepKind, StopReason, TokenUsage, ToolCall, ToolResult,
+    ToolRound, compose_system_prompt, cost_micros, decide_next, rebuild_from_steps,
+    understand_intent,
 };
+use crate::infra::observability;
 use crate::service::access::CallerContext;
 use crate::service::llm::chat;
 use crate::service::llm::memory::MemoryPort;
@@ -116,12 +120,27 @@ pub struct RunJob {
     pub temperature: Option<f64>,
     /// 最大输出 token
     pub max_tokens: Option<u32>,
+    /// 追踪标识：与 run 行一致，用于串联 span 与日志
+    pub trace_id: Option<String>,
+    /// 可观测性：内容采集开关与成本单价
+    pub observability: LlmObservabilityConfig,
 }
 
 /// 驱动一次 run：循环直到决策层给出终止原因。
 ///
 /// 模型或持久化失败时先投递 `Error` 再返回错误，调用方无需重复处理。
 pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
+    // span 包裹整个循环：模型与工具子 span 自动成为其子节点
+    let span = observability::run_span(
+        job.run_id,
+        job.user_id,
+        job.conversation_id,
+        job.trace_id.as_deref(),
+    );
+    run_inner(job).instrument(span).await
+}
+
+async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
     tracing::debug!(
         run_id = job.run_id,
         user_id = job.user_id,
@@ -242,7 +261,17 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                 last_tool_signature = Some(signature);
 
                 let results = match job.bridge.as_ref() {
-                    Some(bridge) => bridge.execute(&calls).await,
+                    Some(bridge) => {
+                        let step_span = observability::step_span(
+                            snapshot.step_count.saturating_add(1),
+                            StepKind::ToolExecute.as_str(),
+                        );
+                        bridge
+                            .execute(&calls)
+                            .instrument(observability::tool_invoke_span(calls.len()))
+                            .instrument(step_span)
+                            .await
+                    }
                     None => calls
                         .iter()
                         .cloned()
@@ -323,8 +352,18 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                 );
 
                 let started = Instant::now();
-                let next = match call_model(&job, request).await {
-                    Ok(completion) => completion,
+                let step_span = observability::step_span(
+                    snapshot.step_count.saturating_add(1),
+                    StepKind::ModelCall.as_str(),
+                );
+                let model_span =
+                    observability::model_call_span(job.model.provider(), job.model.model());
+                let next = match call_model(&job, request, started)
+                    .instrument(model_span.clone())
+                    .instrument(step_span)
+                    .await
+                {
+                    Ok(outcome) => outcome,
                     Err(error) => {
                         let latency = elapsed_ms(started);
                         let _ = persist_step(
@@ -341,9 +380,43 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                 };
 
                 let latency = elapsed_ms(started);
+                let cost = cost_micros(
+                    &next.completion.usage,
+                    job.observability.price_input_micros,
+                    job.observability.price_output_micros,
+                );
+                observability::record_model_usage(
+                    &model_span,
+                    &next.completion.usage,
+                    latency,
+                    next.first_token_ms,
+                );
+                let completion_meta = observability::content_fingerprint(&next.completion.content);
+                // capture_content 关闭时只记长度与指纹，正文不进入日志
+                tracing::debug!(
+                    run_id = job.run_id,
+                    model = job.model.model(),
+                    input_tokens = next.completion.usage.input,
+                    output_tokens = next.completion.usage.output,
+                    cost_micros = cost,
+                    latency_ms = latency,
+                    first_token_ms = next.first_token_ms.unwrap_or_default(),
+                    content_len = completion_meta.0,
+                    content_hash = completion_meta.1,
+                    content = observability::content_preview(
+                        &next.completion.content,
+                        job.observability.capture_content
+                    )
+                    .unwrap_or("-"),
+                    "模型调用完成"
+                );
+
+                let first_token_ms = next.first_token_ms;
+                let next = next.completion;
                 match persist_step(
                     &job,
-                    StepInput::model_call(&next, job.model.model(), latency),
+                    StepInput::model_call(&next, job.model.model(), latency)
+                        .with_cost(cost, first_token_ms),
                 )
                 .await
                 {
@@ -369,13 +442,28 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
     }
 }
 
+/// 流式调用的聚合结果：正文与用量之外，记录首包耗时。
+#[derive(Debug, Clone)]
+pub struct StreamOutcome {
+    /// 聚合后的完整回复
+    pub completion: Completion,
+    /// 首个增量到达的耗时（毫秒）；无任何增量时为空
+    pub first_token_ms: Option<i64>,
+}
+
 /// 单次模型调用：一次总超时覆盖建连与整段流式读取。
 async fn call_model(
     job: &RunJob,
     request: crate::domain::llm::ChatRequest,
-) -> Result<Completion, ModelError> {
+    started: Instant,
+) -> Result<StreamOutcome, ModelError> {
     let stream = job.model.stream(request).await?;
-    match tokio::time::timeout(job.timeout, stream_with_tracking(stream, job.sink.as_ref())).await {
+    match tokio::time::timeout(
+        job.timeout,
+        stream_with_tracking(stream, job.sink.as_ref(), started),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(ModelError::new(ModelErrorKind::Timeout, "模型回复超时")),
     }
@@ -385,15 +473,20 @@ async fn call_model(
 pub async fn stream_with_tracking(
     mut stream: ChatEventStream,
     sink: &dyn RunSink,
-) -> Result<Completion, ModelError> {
+    started: Instant,
+) -> Result<StreamOutcome, ModelError> {
     let mut completion = Completion::default();
     let mut emitted = false;
+    let mut first_token_ms: Option<i64> = None;
 
     while let Some(event) = stream.next().await {
         match event? {
             ChatEvent::ContentDelta(text) => {
                 if text.is_empty() {
                     continue;
+                }
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(elapsed_ms(started));
                 }
                 completion.content.push_str(&text);
                 emitted = true;
@@ -403,6 +496,9 @@ pub async fn stream_with_tracking(
                 if text.is_empty() {
                     continue;
                 }
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(elapsed_ms(started));
+                }
                 completion
                     .reasoning
                     .get_or_insert_with(String::new)
@@ -410,6 +506,9 @@ pub async fn stream_with_tracking(
                 sink.emit(RunEvent::Reasoning { text });
             }
             ChatEvent::ToolCall(call) => {
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(elapsed_ms(started));
+                }
                 sink.emit(RunEvent::ToolCall { call: call.clone() });
                 completion.tool_calls.push(call);
             }
@@ -425,6 +524,9 @@ pub async fn stream_with_tracking(
                 // 提供方只在结束态给出完整内容时补发一次增量
                 if !emitted && let Some(text) = content.filter(|text| !text.is_empty()) {
                     completion.content = text.clone();
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(elapsed_ms(started));
+                    }
                     sink.emit(RunEvent::Content { text });
                 }
                 if completion
@@ -440,7 +542,10 @@ pub async fn stream_with_tracking(
         }
     }
 
-    Ok(completion)
+    Ok(StreamOutcome {
+        completion,
+        first_token_ms,
+    })
 }
 
 /// 收尾：先落库再回执；正常完成且标题待生成时顺带总结标题。
@@ -803,6 +908,8 @@ mod tests {
             system_prompt: "你是助手".to_string(),
             temperature: None,
             max_tokens: None,
+            trace_id: None,
+            observability: LlmObservabilityConfig::default(),
         }
     }
 
@@ -851,7 +958,10 @@ mod tests {
             Ok(end("tool_calls")),
         ]));
 
-        let completion = stream_with_tracking(stream, &sink).await.unwrap();
+        let outcome = stream_with_tracking(stream, &sink, Instant::now())
+            .await
+            .unwrap();
+        let completion = outcome.completion;
 
         assert_eq!(completion.tool_calls.len(), 1);
         assert_eq!(completion.tool_calls[0].id, "call-1");
@@ -859,6 +969,10 @@ mod tests {
             completion.reasoning.as_deref(),
             Some("先想一下"),
             "推理内容必须保留"
+        );
+        assert!(
+            outcome.first_token_ms.is_some(),
+            "收到首个增量时应记录首包耗时"
         );
         assert_eq!(
             sink.events.lock().unwrap().as_slice(),

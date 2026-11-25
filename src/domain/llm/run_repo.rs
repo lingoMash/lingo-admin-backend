@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::intent::IntentHint;
 use super::model::{Completion, ModelError, ToolCall};
+use super::observability::QueueMetrics;
 use super::run::{
     RunCounters, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult, ToolRound,
 };
@@ -24,6 +25,8 @@ pub struct RunRecord {
     pub conversation_id: i64,
     /// 发起用户 id
     pub user_id: i64,
+    /// 发起用户所属部门 id；用于用量按部门聚合
+    pub dept_id: Option<i64>,
     /// 当前状态
     pub status: RunStatus,
     /// 已完成 step 数
@@ -34,6 +37,10 @@ pub struct RunRecord {
     pub input_tokens: i64,
     /// 累计输出 token
     pub output_tokens: i64,
+    /// 累计成本（微元）
+    pub cost_micros: i64,
+    /// 追踪标识：串起 run、模型调用与工具执行
+    pub trace_id: Option<String>,
     /// 创建时的最大 step 数
     pub max_steps: u32,
     /// 创建时的最大工具调用次数
@@ -82,6 +89,8 @@ pub struct NewRun {
     pub conversation_id: i64,
     /// 发起用户 id
     pub user_id: i64,
+    /// 发起用户所属部门 id；用于用量按部门聚合
+    pub dept_id: Option<i64>,
     /// 最大 step 数
     pub max_steps: u32,
     /// 最大工具调用次数
@@ -109,8 +118,12 @@ pub struct StepInput {
     pub input_tokens: i64,
     /// 本次输出 token
     pub output_tokens: i64,
+    /// 本次成本（微元）
+    pub cost_micros: i64,
     /// 本次耗时
     pub latency_ms: Option<i64>,
+    /// 流式首包耗时（毫秒）：模型调用专用
+    pub first_token_ms: Option<i64>,
 }
 
 impl StepInput {
@@ -133,7 +146,9 @@ impl StepInput {
             model: Some(model.to_string()),
             input_tokens: completion.usage.input,
             output_tokens: completion.usage.output,
+            cost_micros: 0,
             latency_ms: Some(latency_ms),
+            first_token_ms: None,
         }
     }
 
@@ -147,7 +162,9 @@ impl StepInput {
             model: Some(model.to_string()),
             input_tokens: 0,
             output_tokens: 0,
+            cost_micros: 0,
             latency_ms: Some(latency_ms),
+            first_token_ms: None,
         }
     }
 
@@ -170,8 +187,17 @@ impl StepInput {
             model: None,
             input_tokens: 0,
             output_tokens: 0,
+            cost_micros: 0,
             latency_ms: None,
+            first_token_ms: None,
         }
+    }
+
+    /// 附上成本与首包耗时：单价由配置给出，编排层算好后写入 step。
+    pub fn with_cost(mut self, cost_micros: i64, first_token_ms: Option<i64>) -> Self {
+        self.cost_micros = cost_micros;
+        self.first_token_ms = first_token_ms;
+        self
     }
 }
 
@@ -272,6 +298,9 @@ pub trait RunRepository: Send + Sync {
 
     /// 按序号读取已完成步骤。
     async fn steps(&self, run_id: i64) -> anyhow::Result<Vec<StoredStep>>;
+
+    /// 队列健康度：按状态计数、重试与死信数、领取延迟均值。
+    async fn queue_metrics(&self) -> anyhow::Result<QueueMetrics>;
 }
 
 /// 从已完成步骤还原循环状态。
@@ -478,11 +507,14 @@ mod tests {
             id: 9,
             conversation_id: 3,
             user_id: 5,
+            dept_id: Some(2),
             status: RunStatus::Running,
             step_count: 2,
             tool_call_count: 1,
             input_tokens: 10,
             output_tokens: 4,
+            cost_micros: 120,
+            trace_id: Some("trace-9".to_string()),
             max_steps: 7,
             max_tool_calls: 9,
             deadline_at: None,

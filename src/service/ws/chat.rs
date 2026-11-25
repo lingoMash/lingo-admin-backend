@@ -353,6 +353,7 @@ impl ChatSession {
                 NewRun {
                     conversation_id: conversation.id,
                     user_id: self.user_id,
+                    dept_id: caller.dept_id,
                     max_steps: limits.max_steps,
                     max_tool_calls: limits.max_tool_calls,
                     max_attempts: self.state.config.llm.worker.max_attempts,
@@ -435,6 +436,8 @@ impl ChatSession {
             system_prompt: self.state.config.llm.system_prompt.clone(),
             temperature: self.state.config.llm.temperature,
             max_tokens: self.state.config.llm.max_tokens,
+            trace_id: run_record.trace_id.clone(),
+            observability: self.state.config.llm.observability.clone(),
         };
         let semaphore = self.state.llm_semaphore.clone();
         let handle = tokio::spawn(async move {

@@ -14,6 +14,7 @@ mod conversation;
 mod intent;
 mod memory;
 mod model;
+mod observability;
 mod repo;
 mod run;
 mod run_repo;
@@ -36,6 +37,7 @@ pub use model::{
     ModelError, ModelErrorKind, Role, TokenUsage, ToolCall, collect, compact, estimate_text_tokens,
     estimate_tokens,
 };
+pub use observability::{QueueMetrics, cost_micros};
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{
     NextAction, RunCounters, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult,

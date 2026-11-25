@@ -84,8 +84,16 @@ impl Worker {
         let base_poll = Duration::from_millis(config.poll_interval_ms);
         let max_poll = Duration::from_millis(config.max_poll_interval_ms);
         let recover_every = Duration::from_secs(config.recover_interval_secs);
+        let metrics_every = Duration::from_secs(
+            self.state
+                .config
+                .llm
+                .observability
+                .queue_metrics_interval_secs,
+        );
         let mut tasks = JoinSet::new();
         let mut next_recover = Instant::now();
+        let mut next_metrics = Instant::now() + metrics_every;
         let mut idle = base_poll;
         // 启动期先清空遗留排队 run，之后只领取重试
         let mut startup = true;
@@ -96,6 +104,11 @@ impl Worker {
             if Instant::now() >= next_recover {
                 self.recover_sweep(&config).await;
                 next_recover = Instant::now() + recover_every;
+            }
+
+            if Instant::now() >= next_metrics {
+                self.log_queue_metrics().await;
+                next_metrics = Instant::now() + metrics_every;
             }
 
             let free = self.state.llm_semaphore.available_permits();
@@ -148,6 +161,25 @@ impl Worker {
             }
 
             sleep(idle).await;
+        }
+    }
+
+    /// 队列指标：状态计数、重试 / 死信与领取延迟，供日志与监控采集。
+    async fn log_queue_metrics(&self) {
+        match self.state.repos.runs.queue_metrics().await {
+            Ok(metrics) => tracing::info!(
+                queued = metrics.queued,
+                running = metrics.running,
+                waiting_approval = metrics.waiting_approval,
+                completed = metrics.completed,
+                failed = metrics.failed,
+                cancelled = metrics.cancelled,
+                dead_letters = metrics.dead_letters,
+                retries = metrics.retries,
+                claim_latency_avg_ms = metrics.claim_latency_avg_ms,
+                "LLM 队列指标"
+            ),
+            Err(error) => tracing::warn!(error = %error, "队列指标读取失败"),
         }
     }
 
@@ -286,6 +318,8 @@ async fn build_job(
         system_prompt: state.config.llm.system_prompt.clone(),
         temperature: state.config.llm.temperature,
         max_tokens: state.config.llm.max_tokens,
+        trace_id: record.trace_id.clone(),
+        observability: state.config.llm.observability.clone(),
     })
 }
 

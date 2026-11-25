@@ -371,6 +371,8 @@ pub struct LlmConfig {
     pub memory: LlmMemoryConfig,
     /// 队列 worker：并发上限、轮询节奏、恢复与重试
     pub worker: LlmWorkerConfig,
+    /// 可观测性：内容采集、单价与队列指标节奏
+    pub observability: LlmObservabilityConfig,
 }
 
 impl Default for LlmConfig {
@@ -397,6 +399,7 @@ impl Default for LlmConfig {
             context_token_budget: 24_000,
             memory: LlmMemoryConfig::default(),
             worker: LlmWorkerConfig::default(),
+            observability: LlmObservabilityConfig::default(),
         }
     }
 }
@@ -452,6 +455,48 @@ impl LlmConfig {
         }
         self.memory.validate()?;
         self.worker.validate()?;
+        self.observability.validate()?;
+        Ok(())
+    }
+}
+
+/// 可观测性配置：默认只记长度与指纹，成本由单价换算后落库。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmObservabilityConfig {
+    /// 是否把 prompt / 回复正文写入日志；默认关闭，只记长度与指纹
+    pub capture_content: bool,
+    /// 输入单价：每百万 token 的微元数；0 表示不计成本
+    pub price_input_micros: i64,
+    /// 输出单价：每百万 token 的微元数；0 表示不计成本
+    pub price_output_micros: i64,
+    /// 队列指标日志间隔（秒）
+    pub queue_metrics_interval_secs: u64,
+}
+
+impl Default for LlmObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            capture_content: false,
+            price_input_micros: 0,
+            price_output_micros: 0,
+            queue_metrics_interval_secs: 60,
+        }
+    }
+}
+
+impl LlmObservabilityConfig {
+    /// 启动期校验：单价与指标节奏必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.price_input_micros < 0 {
+            anyhow::bail!("输入单价不得为负：llm.observability.price_input_micros");
+        }
+        if self.price_output_micros < 0 {
+            anyhow::bail!("输出单价不得为负：llm.observability.price_output_micros");
+        }
+        if self.queue_metrics_interval_secs == 0 {
+            anyhow::bail!("队列指标间隔必须大于 0：llm.observability.queue_metrics_interval_secs");
+        }
         Ok(())
     }
 }

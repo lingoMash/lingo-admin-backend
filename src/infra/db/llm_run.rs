@@ -4,27 +4,30 @@ use serde_json::Value;
 use sqlx::FromRow;
 
 use crate::domain::llm::{
-    NewRun, RunCounters, RunRecord, RunRepository, RunStatus, StepInput, StepKind, StopReason,
-    StoredStep,
+    NewRun, QueueMetrics, RunCounters, RunRecord, RunRepository, RunStatus, StepInput, StepKind,
+    StopReason, StoredStep,
 };
 
 use super::PgStore;
 
 /// 运行行的读取投影：所有查询共用同一组列，避免遗漏字段。
-const RUN_COLUMNS: &str = "id, conversation_id, user_id, status, step_count, tool_call_count, \
-     input_tokens, output_tokens, max_steps, max_tool_calls, deadline_at, cancel_requested, \
-     attempt";
+const RUN_COLUMNS: &str = "id, conversation_id, user_id, dept_id, status, step_count, \
+     tool_call_count, input_tokens, output_tokens, cost_micros, trace_id, max_steps, \
+     max_tool_calls, deadline_at, cancel_requested, attempt";
 
 #[derive(Debug, FromRow)]
 struct RunRow {
     id: i64,
     conversation_id: i64,
     user_id: i64,
+    dept_id: Option<i64>,
     status: String,
     step_count: i32,
     tool_call_count: i32,
     input_tokens: i64,
     output_tokens: i64,
+    cost_micros: i64,
+    trace_id: Option<String>,
     max_steps: i32,
     max_tool_calls: i32,
     deadline_at: Option<DateTime<Utc>>,
@@ -42,17 +45,54 @@ impl TryFrom<RunRow> for RunRecord {
             id: row.id,
             conversation_id: row.conversation_id,
             user_id: row.user_id,
+            dept_id: row.dept_id,
             status,
             step_count: u32::try_from(row.step_count).unwrap_or(0),
             tool_call_count: u32::try_from(row.tool_call_count).unwrap_or(0),
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            trace_id: row.trace_id,
             max_steps: u32::try_from(row.max_steps).unwrap_or(0),
             max_tool_calls: u32::try_from(row.max_tool_calls).unwrap_or(0),
             deadline_at: row.deadline_at,
             cancel_requested: row.cancel_requested,
             attempt: u32::try_from(row.attempt).unwrap_or(0),
         })
+    }
+}
+
+/// 追踪标识：由 run id 生成十六进制文本，跨实例唯一且可由 run 反查。
+fn trace_id_for(run_id: i64) -> String {
+    format!("{run_id:016x}")
+}
+
+#[derive(Debug, FromRow)]
+struct QueueMetricRow {
+    queued: i64,
+    running: i64,
+    waiting_approval: i64,
+    completed: i64,
+    failed: i64,
+    cancelled: i64,
+    dead_letters: i64,
+    retries: i64,
+    claim_latency_avg_ms: i64,
+}
+
+impl From<QueueMetricRow> for QueueMetrics {
+    fn from(row: QueueMetricRow) -> Self {
+        Self {
+            queued: row.queued,
+            running: row.running,
+            waiting_approval: row.waiting_approval,
+            completed: row.completed,
+            failed: row.failed,
+            cancelled: row.cancelled,
+            dead_letters: row.dead_letters,
+            retries: row.retries,
+            claim_latency_avg_ms: row.claim_latency_avg_ms,
+        }
     }
 }
 
@@ -124,6 +164,7 @@ impl PgStore {
                  lease_owner = $1,
                  lease_until = now() + ($3::bigint * interval '1 second'),
                  attempt = attempt + 1,
+                 started_at = COALESCE(started_at, now()),
                  version = version + 1,
                  updated_at = now()
              FROM claimed c
@@ -148,15 +189,19 @@ impl PgStore {
 impl RunRepository for PgStore {
     async fn create(&self, input: NewRun) -> anyhow::Result<RunRecord> {
         let id = self.ids.next_id()?;
+        let trace_id = trace_id_for(id);
         let row = sqlx::query_as::<_, RunRow>(&format!(
             "INSERT INTO llm_run
-                 (id, conversation_id, user_id, max_steps, max_tool_calls, max_attempts, deadline_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 (id, conversation_id, user_id, dept_id, trace_id, max_steps, max_tool_calls,
+                  max_attempts, deadline_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              RETURNING {RUN_COLUMNS}"
         ))
         .bind(id)
         .bind(input.conversation_id)
         .bind(input.user_id)
+        .bind(input.dept_id)
+        .bind(trace_id)
         .bind(i32::try_from(input.max_steps).unwrap_or(i32::MAX))
         .bind(i32::try_from(input.max_tool_calls).unwrap_or(i32::MAX))
         .bind(i32::try_from(input.max_attempts).unwrap_or(i32::MAX))
@@ -173,17 +218,21 @@ impl RunRepository for PgStore {
         lease_seconds: i64,
     ) -> anyhow::Result<RunRecord> {
         let id = self.ids.next_id()?;
+        let trace_id = trace_id_for(id);
         let row = sqlx::query_as::<_, RunRow>(&format!(
             "INSERT INTO llm_run
-                 (id, conversation_id, user_id, status, max_steps, max_tool_calls, max_attempts,
-                  deadline_at, lease_owner, lease_until, attempt)
-             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8,
-                     now() + ($9::bigint * interval '1 second'), 1)
+                 (id, conversation_id, user_id, status, dept_id, trace_id, max_steps,
+                  max_tool_calls, max_attempts, deadline_at, lease_owner, lease_until,
+                  attempt, started_at)
+             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8, $9, $10,
+                     now() + ($11::bigint * interval '1 second'), 1, now())
              RETURNING {RUN_COLUMNS}"
         ))
         .bind(id)
         .bind(input.conversation_id)
         .bind(input.user_id)
+        .bind(input.dept_id)
+        .bind(trace_id)
         .bind(i32::try_from(input.max_steps).unwrap_or(i32::MAX))
         .bind(i32::try_from(input.max_tool_calls).unwrap_or(i32::MAX))
         .bind(i32::try_from(input.max_attempts).unwrap_or(i32::MAX))
@@ -260,6 +309,7 @@ impl RunRepository for PgStore {
                  last_error = '超过最大重试次数，进入死信',
                  lease_owner = NULL,
                  lease_until = NULL,
+                 finished_at = now(),
                  version = version + 1,
                  updated_at = now()
              WHERE status = 'running'
@@ -285,6 +335,7 @@ impl RunRepository for PgStore {
                  lease_owner = $2,
                  lease_until = now() + ($3::bigint * interval '1 second'),
                  attempt = attempt + CASE WHEN status = 'queued' THEN 1 ELSE 0 END,
+                 started_at = COALESCE(started_at, now()),
                  version = version + 1,
                  updated_at = now()
              WHERE id = $1 AND (status = 'queued' OR (status = 'running' AND lease_owner = $2))
@@ -338,6 +389,7 @@ impl RunRepository for PgStore {
                  stop_reason = $3,
                  lease_owner = NULL,
                  lease_until = NULL,
+                 finished_at = now(),
                  version = version + 1,
                  updated_at = now()
              WHERE id = $1 AND status IN ('queued', 'running')",
@@ -357,6 +409,7 @@ impl RunRepository for PgStore {
                  last_error = $2,
                  lease_owner = NULL,
                  lease_until = NULL,
+                 finished_at = now(),
                  version = version + 1,
                  updated_at = now()
              WHERE id = $1 AND status IN ('queued', 'running')",
@@ -379,6 +432,7 @@ impl RunRepository for PgStore {
                  tool_call_count = tool_call_count + $2,
                  input_tokens = input_tokens + $3,
                  output_tokens = output_tokens + $4,
+                 cost_micros = cost_micros + $5,
                  version = version + 1,
                  updated_at = now()
              WHERE id = $1 AND status = 'running'
@@ -388,6 +442,7 @@ impl RunRepository for PgStore {
         .bind(tool_increment)
         .bind(step.input_tokens)
         .bind(step.output_tokens)
+        .bind(step.cost_micros)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow::anyhow!("运行不在执行状态：{run_id}"))?;
@@ -395,8 +450,8 @@ impl RunRepository for PgStore {
         sqlx::query(
             "INSERT INTO llm_run_step
                  (id, run_id, seq, kind, status, request, response, error, model,
-                  input_tokens, output_tokens, latency_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                  input_tokens, output_tokens, cost_micros, latency_ms, first_token_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(id)
         .bind(run_id)
@@ -413,12 +468,47 @@ impl RunRepository for PgStore {
         .bind(step.model.as_deref())
         .bind(step.input_tokens)
         .bind(step.output_tokens)
+        .bind(step.cost_micros)
         .bind(
             step.latency_ms
                 .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX)),
         )
+        .bind(
+            step.first_token_ms
+                .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX)),
+        )
         .execute(&mut *tx)
         .await?;
+
+        // 用量按天聚合：只统计成功的模型调用，失败调用不计次与成本
+        if step.kind == StepKind::ModelCall
+            && step.error.is_none()
+            && let Some(model) = step.model.as_deref()
+        {
+            sqlx::query(
+                "INSERT INTO llm_usage_daily
+                     (user_id, dept_id, day, model, calls, input_tokens, output_tokens, cost_micros)
+                 SELECT user_id, COALESCE(dept_id, 0),
+                        (now() AT TIME ZONE 'Asia/Shanghai')::date,
+                        $2, 1, $3, $4, $5
+                 FROM llm_run
+                 WHERE id = $1
+                 ON CONFLICT (user_id, day, model) DO UPDATE
+                 SET calls = llm_usage_daily.calls + 1,
+                     input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
+                     output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
+                     cost_micros = llm_usage_daily.cost_micros + EXCLUDED.cost_micros,
+                     dept_id = EXCLUDED.dept_id,
+                     updated_at = now()",
+            )
+            .bind(run_id)
+            .bind(model)
+            .bind(step.input_tokens)
+            .bind(step.output_tokens)
+            .bind(step.cost_micros)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(counters.into())
@@ -435,6 +525,30 @@ impl RunRepository for PgStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn queue_metrics(&self) -> anyhow::Result<QueueMetrics> {
+        let row = sqlx::query_as::<_, QueueMetricRow>(
+            "SELECT
+                 COUNT(*) FILTER (WHERE status = 'queued') AS queued,
+                 COUNT(*) FILTER (WHERE status = 'running') AS running,
+                 COUNT(*) FILTER (WHERE status = 'waiting_approval') AS waiting_approval,
+                 COUNT(*) FILTER (WHERE status = 'completed') AS completed,
+                 COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                 COUNT(*) FILTER (WHERE status = 'cancelled') AS cancelled,
+                 COUNT(*) FILTER (WHERE status = 'failed' AND attempt >= max_attempts)
+                     AS dead_letters,
+                 COALESCE(SUM(GREATEST(attempt - 1, 0)), 0) AS retries,
+                 COALESCE(
+                     AVG(EXTRACT(EPOCH FROM (started_at - created_at)) * 1000)
+                         FILTER (WHERE started_at IS NOT NULL),
+                     0
+                 )::bigint AS claim_latency_avg_ms
+             FROM llm_run",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
     }
 }
 
@@ -465,6 +579,7 @@ mod pg_tests {
             .create(NewRun {
                 conversation_id: conversation.id,
                 user_id: user,
+                dept_id: Some(7),
                 max_steps: 24,
                 max_tool_calls: 48,
                 max_attempts: 3,
@@ -488,6 +603,11 @@ mod pg_tests {
         let created = store.load(run_id).await.unwrap().unwrap();
         assert_eq!(created.status, RunStatus::Queued);
         assert_eq!(created.step_count, 0);
+        assert_eq!(created.dept_id, Some(7));
+        assert!(
+            created.trace_id.as_deref().is_some_and(|id| !id.is_empty()),
+            "创建时应生成追踪标识"
+        );
 
         // 领取后由同一持有者起跑不应重复计次
         let owner = format!("owner-{run_id}");
@@ -513,7 +633,10 @@ mod pg_tests {
             ..Completion::default()
         };
         let counters = store
-            .append_step(run_id, &StepInput::model_call(&completion, "stub", 25))
+            .append_step(
+                run_id,
+                &StepInput::model_call(&completion, "stub", 25).with_cost(120, Some(9)),
+            )
             .await
             .unwrap();
         assert_eq!(counters.step_count, 1);
@@ -542,6 +665,29 @@ mod pg_tests {
         assert_eq!(recovered.rounds.len(), 1);
         assert_eq!(recovered.completion.unwrap().tool_calls.len(), 1);
 
+        // 成本与首包耗时落在 step，run 级成本同步累加
+        let step_cost: (i64, Option<i32>) = sqlx::query_as(
+            "SELECT cost_micros, first_token_ms FROM llm_run_step
+             WHERE run_id = $1 AND seq = 1",
+        )
+        .bind(run_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(step_cost, (120, Some(9)));
+
+        // 成功的模型调用按「用户 × 自然日 × 模型」累加
+        let usage: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT calls, input_tokens, output_tokens, cost_micros
+             FROM llm_usage_daily
+             WHERE user_id = $1 AND model = 'stub'",
+        )
+        .bind(created.user_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(usage, (1, 11, 7, 120));
+
         // 续租只对当前持有者生效
         assert!(!store.renew_lease(run_id, "other", 60).await.unwrap());
         assert!(store.renew_lease(run_id, &owner, 60).await.unwrap());
@@ -550,10 +696,16 @@ mod pg_tests {
         let finished = store.load(run_id).await.unwrap().unwrap();
         assert_eq!(finished.status, RunStatus::Completed);
         assert_eq!(finished.step_count, 2);
+        assert_eq!(finished.cost_micros, 120);
         assert!(
             !store.finish(run_id, StopReason::Completed).await.unwrap(),
             "终态不允许重复收尾"
         );
+
+        // 队列指标是全局只读投影，至少能看到本次完成的运行
+        let metrics = store.queue_metrics().await.unwrap();
+        assert!(metrics.completed >= 1);
+        assert!(metrics.claim_latency_avg_ms >= 0);
     }
 
     #[tokio::test]
@@ -689,6 +841,7 @@ mod pg_tests {
         let input = |conversation_id: i64| NewRun {
             conversation_id,
             user_id: user,
+            dept_id: None,
             max_steps: 24,
             max_tool_calls: 48,
             max_attempts: 3,
