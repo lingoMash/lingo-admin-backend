@@ -4,6 +4,7 @@ pub mod dept;
 pub mod dict;
 pub mod file;
 pub mod llm_conversation;
+pub mod llm_memory;
 pub mod llm_run;
 pub mod menu;
 pub mod post;

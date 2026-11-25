@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::bus::Bus;
 use crate::cache::Cache;
 use crate::config::AppConfig;
-use crate::domain::llm::{ChatModel, ConversationRepository, RunRepository};
+use crate::domain::llm::{ChatModel, ConversationRepository, MemoryRepository, RunRepository};
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
     LogRepository, MenuRepository, PostRepository, RoleRepository, StorageRepository,
@@ -47,6 +47,8 @@ pub struct Repositories {
     pub conversations: Arc<dyn ConversationRepository>,
     /// 运行与步骤仓储（run 表即队列）
     pub runs: Arc<dyn RunRepository>,
+    /// 长期记忆仓储（检索注入与保留策略）
+    pub memories: Arc<dyn MemoryRepository>,
 }
 
 /// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。

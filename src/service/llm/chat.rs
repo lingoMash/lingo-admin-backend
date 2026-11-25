@@ -4,7 +4,7 @@
 
 use crate::config::LlmConfig;
 use crate::domain::llm::{
-    ChatMessage, ChatRequest, ConversationRepository, RunLimits, ToolDef, ToolRound,
+    ChatMessage, ChatRequest, ConversationRepository, RunLimits, ToolDef, ToolRound, compact,
 };
 use crate::service::llm_conversation::ConversationService;
 
@@ -12,14 +12,27 @@ use crate::service::llm_conversation::ConversationService;
 pub const CONTEXT_MESSAGE_LIMIT: i64 = 20;
 
 /// 读取最近消息并转为模型上下文（附件以名称占位进入正文）。
+///
+/// 估算 token 超过预算时把旧消息折叠为一条摘要消息；预算为 0 表示不压缩。
 pub async fn assemble_messages(
     repo: &dyn ConversationRepository,
     conversation_id: i64,
     limit: i64,
+    token_budget: i64,
 ) -> anyhow::Result<Vec<ChatMessage>> {
-    ConversationService::new(repo)
+    let mut messages = ConversationService::new(repo)
         .recent_context(conversation_id, limit)
-        .await
+        .await?;
+    let compaction = compact(&mut messages, token_budget);
+    if compaction.is_compacted() {
+        tracing::debug!(
+            conversation_id,
+            dropped = compaction.dropped,
+            estimated_tokens = compaction.estimated_tokens,
+            "上下文超出预算，已折叠为摘要"
+        );
+    }
+    Ok(messages)
 }
 
 /// 构造一次模型调用请求；模型名留空表示使用配置中的默认模型。

@@ -12,6 +12,7 @@
 
 mod conversation;
 mod intent;
+mod memory;
 mod model;
 mod repo;
 mod run;
@@ -26,9 +27,14 @@ pub use intent::{
     IntentHint, IntentKind, Relevance, TOOL_DATA_SAFETY_NOTICE, compose_system_prompt,
     is_relevant_completion, understand_intent,
 };
+pub use memory::{
+    MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, MemoryStatus, NewMemory,
+    extract_keywords, is_expired, render_memory_block, score_memory, select_memories,
+};
 pub use model::{
-    ChatEvent, ChatEventStream, ChatMessage, ChatModel, ChatRequest, Completion, ModelError,
-    ModelErrorKind, Role, TokenUsage, ToolCall, collect,
+    ChatEvent, ChatEventStream, ChatMessage, ChatModel, ChatRequest, Compaction, Completion,
+    ModelError, ModelErrorKind, Role, TokenUsage, ToolCall, collect, compact, estimate_text_tokens,
+    estimate_tokens,
 };
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{

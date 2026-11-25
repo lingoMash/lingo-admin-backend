@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::cache::Cache;
 use crate::domain::llm::{
-    RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk, classify_risk, exposed_tools,
+    MemoryKind, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk, classify_risk, exposed_tools,
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
@@ -26,6 +26,7 @@ use crate::error::AppError;
 use crate::service::access::CallerContext;
 use crate::service::audit::AuditService;
 use crate::service::file::StoragePolicy;
+use crate::service::llm::memory::{MEMORY_SAVE_TOOL, MemoryInput, MemoryWriter, save_tool_def};
 use crate::service::llm::policy::ToolLimits;
 use crate::service::tool_gateway::ToolGateway;
 use crate::state::AppState;
@@ -140,6 +141,8 @@ pub struct ToolBridge {
     caller: CallerContext,
     risk: RiskPolicy,
     limits: ToolLimits,
+    /// 内置记忆写入端口；未开启记忆时为空，模型看不到 `memory.save`
+    memory: Option<Arc<dyn MemoryWriter>>,
     /// 写工具按工具名串行；只在当前 run 内生效
     write_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
@@ -159,11 +162,18 @@ impl ToolBridge {
             caller,
             risk,
             limits,
+            memory: None,
             write_locks: Mutex::new(HashMap::new()),
         }
     }
 
-    /// 模型可见的工具定义：授权集合 ∩ 暴露面 ∩ 风险策略。
+    /// 挂载内置记忆工具：仅在记忆启用时由装配层调用。
+    pub fn with_memory(mut self, memory: Arc<dyn MemoryWriter>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// 模型可见的工具定义：授权集合 ∩ 暴露面 ∩ 风险策略，再追加内置工具。
     pub async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
         let tools = if self.caller.is_super {
             self.tools.list_registered().await?
@@ -173,9 +183,13 @@ impl ToolBridge {
         Ok(self.exposed_of(&tools))
     }
 
-    /// 在给定工具集合上应用暴露面与风险策略（供测试与上层复用）。
+    /// 在给定工具集合上应用暴露面与风险策略，并追加内置记忆工具。
     pub fn exposed_of(&self, tools: &[Tool]) -> Vec<ToolDef> {
-        exposed_tools(tools, self.caller.is_super, &self.risk)
+        let mut defs = exposed_tools(tools, self.caller.is_super, &self.risk);
+        if self.memory.is_some() {
+            defs.push(save_tool_def());
+        }
+        defs
     }
 
     /// 执行一批工具调用，返回与输入同序的结果。
@@ -235,6 +249,11 @@ impl ToolBridge {
             ..raw
         };
 
+        // 内置记忆工具不经业务网关：直接写记忆仓储，仍按写工具串行与超时
+        if name == MEMORY_SAVE_TOOL {
+            return self.execute_memory(call, &arguments).await;
+        }
+
         // 同一 run 内写工具按工具名串行，读工具完全并发
         let _guard = self.write_guard(&name).await;
 
@@ -254,6 +273,48 @@ impl ToolBridge {
                 let message = format!("{}：{}", error_label(&error), error_message(&error));
                 failure(call, message)
             }
+        }
+    }
+
+    /// 内置记忆工具：解析参数后直接写入，参数错误直接回填给模型。
+    async fn execute_memory(&self, call: ToolCall, arguments: &Value) -> ToolResult {
+        let Some(memory) = self.memory.clone() else {
+            return failure(call, "工具不可用：未向模型暴露");
+        };
+        let content = arguments
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if content.is_empty() {
+            return failure(call, "参数错：content 不能为空");
+        }
+        let kind = match arguments.get("kind").and_then(Value::as_str) {
+            Some("preference") => MemoryKind::Preference,
+            _ => MemoryKind::Fact,
+        };
+        let importance = arguments
+            .get("importance")
+            .and_then(Value::as_u64)
+            .map(|value| value.clamp(1, 5) as u8)
+            .unwrap_or(3);
+        let input = MemoryInput {
+            content: content.to_string(),
+            kind,
+            importance,
+        };
+
+        let _guard = self.write_guard(MEMORY_SAVE_TOOL).await;
+        match tokio::time::timeout(self.limits.timeout, memory.save(input)).await {
+            Err(_) => failure(call, "超时：工具执行超时"),
+            Ok(Ok(record)) => ToolResult {
+                call,
+                output: render_value(json!({
+                    "saved": true,
+                    "memoryId": record.id.to_string(),
+                })),
+            },
+            Ok(Err(error)) => failure(call, format!("下游错：{error}")),
         }
     }
 
@@ -359,6 +420,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::domain::llm::MemoryRecord;
     use crate::domain::scope::ScopeCondition;
     use crate::domain::{ToolModulePage, ToolPageQuery};
 
@@ -681,5 +743,119 @@ mod tests {
         let exposed = bridge.exposed().await.unwrap();
         assert_eq!(exposed.len(), 1);
         assert_eq!(exposed[0].name, "system.reset");
+    }
+
+    /// 记忆写入桩：记录入参并回填固定 id。
+    #[derive(Default)]
+    struct StubMemory {
+        saved: Mutex<Vec<(String, MemoryKind, u8)>>,
+    }
+
+    #[async_trait]
+    impl MemoryWriter for StubMemory {
+        async fn save(&self, input: MemoryInput) -> anyhow::Result<MemoryRecord> {
+            self.saved
+                .lock()
+                .unwrap()
+                .push((input.content.clone(), input.kind, input.importance));
+            let now = chrono::Utc::now();
+            Ok(MemoryRecord {
+                id: 9,
+                scope_kind: crate::domain::llm::MemoryScopeKind::User,
+                scope_id: 7,
+                kind: input.kind,
+                content: input.content,
+                source_message_id: None,
+                importance: input.importance,
+                status: crate::domain::llm::MemoryStatus::Active,
+                expires_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_tool_is_exposed_and_bypasses_gateway() {
+        let invoker = Arc::new(StubInvoker::default());
+        let memory = Arc::new(StubMemory::default());
+        let bridge = bridge(
+            vec![tool("user.list", "both", false)],
+            Vec::new(),
+            invoker.clone(),
+            false,
+            ToolLimits::default(),
+        )
+        .with_memory(memory.clone());
+
+        let names: Vec<String> = bridge
+            .exposed()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(names.contains(&MEMORY_SAVE_TOOL.to_string()));
+
+        let results = bridge
+            .execute(&[call(
+                MEMORY_SAVE_TOOL,
+                json!({ "content": "用户偏好中文", "kind": "preference", "importance": 9 }),
+            )])
+            .await;
+        assert!(results[0].output.contains("\"saved\":true"));
+        assert!(invoker.calls().is_empty(), "内置工具不得进入网关");
+        let saved = memory.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].0, "用户偏好中文");
+        assert_eq!(saved[0].1, MemoryKind::Preference);
+        assert_eq!(saved[0].2, 5, "重要度收敛到 1-5");
+    }
+
+    #[tokio::test]
+    async fn memory_tool_is_hidden_without_writer() {
+        let invoker = Arc::new(StubInvoker::default());
+        let bridge = bridge(
+            vec![tool("user.list", "both", false)],
+            Vec::new(),
+            invoker.clone(),
+            false,
+            ToolLimits::default(),
+        );
+
+        let names: Vec<String> = bridge
+            .exposed()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(!names.contains(&MEMORY_SAVE_TOOL.to_string()));
+
+        let results = bridge
+            .execute(&[call(MEMORY_SAVE_TOOL, json!({ "content": "任意" }))])
+            .await;
+        assert!(results[0].output.contains("工具不可用"));
+        assert!(invoker.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_tool_rejects_blank_content() {
+        let invoker = Arc::new(StubInvoker::default());
+        let memory = Arc::new(StubMemory::default());
+        let bridge = bridge(
+            Vec::new(),
+            Vec::new(),
+            invoker,
+            false,
+            ToolLimits::default(),
+        )
+        .with_memory(memory.clone());
+
+        let results = bridge
+            .execute(&[call(MEMORY_SAVE_TOOL, json!({ "content": "   " }))])
+            .await;
+        assert!(results[0].output.contains("content 不能为空"));
+        assert!(memory.saved.lock().unwrap().is_empty());
     }
 }

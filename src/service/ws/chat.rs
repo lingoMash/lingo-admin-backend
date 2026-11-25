@@ -27,6 +27,7 @@ use crate::domain::llm::{
 };
 use crate::service::access::{AccessService, CallerContext, ensure_tool};
 use crate::service::llm::chat as llm_chat;
+use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
 use crate::service::llm::policy;
 use crate::service::llm::runner::{RunEvent, RunJob, RunSink, run};
 use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
@@ -328,14 +329,17 @@ impl ChatSession {
         };
 
         // 先落用户消息再下发 started：客户端拿到的会话 id 对应已持久化的记录
-        if let Err(error) = service
+        let user_message = match service
             .append_with_attachments(conversation.id, Role::User, &content, &attachments)
             .await
         {
-            tracing::warn!(error = %error, conversation_id = conversation.id, "消息写入失败");
-            self.fail(&request_id, "chat_unavailable", "消息保存失败");
-            return;
-        }
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(error = %error, conversation_id = conversation.id, "消息写入失败");
+                self.fail(&request_id, "chat_unavailable", "消息保存失败");
+                return;
+            }
+        };
 
         // run 直接以 running 落库再起跑：worker 不会把在线请求的首次执行当队列任务抢走
         let limits = llm_chat::run_limits(&self.state.config.llm);
@@ -382,13 +386,34 @@ impl ChatSession {
             request_id: request_id.clone(),
             conversation_id: conversation.id,
         });
-        let bridge: Arc<dyn ToolPort> = Arc::new(ToolBridge::new(
+        // 长期记忆：召回注入与显式写入共用同一绑定，来源消息即本轮用户消息
+        let memory = self.state.config.llm.memory.enabled.then(|| {
+            Arc::new(SessionMemory::new(
+                Arc::new(MemoryService::new(
+                    self.state.repos.memories.clone(),
+                    self.state.config.llm.memory.clone(),
+                )),
+                self.user_id,
+                conversation.id,
+                Some(user_message.id),
+            ))
+        });
+        let memory_port: Option<Arc<dyn MemoryPort>> =
+            memory.clone().map(|memory| memory as Arc<dyn MemoryPort>);
+        let memory_writer: Option<Arc<dyn MemoryWriter>> =
+            memory.map(|memory| memory as Arc<dyn MemoryWriter>);
+
+        let mut bridge = ToolBridge::new(
             self.state.repos.tools.clone(),
             Arc::new(GatewayInvoker::from_state(&self.state)),
             caller.clone(),
             policy::risk_policy(&self.state.config.llm),
             policy::tool_limits(&self.state.config.llm),
-        ));
+        );
+        if let Some(writer) = memory_writer {
+            bridge = bridge.with_memory(writer);
+        }
+        let bridge: Arc<dyn ToolPort> = Arc::new(bridge);
         let job = RunJob {
             run_id: run_record.id,
             user_id: self.user_id,
@@ -402,6 +427,8 @@ impl ChatSession {
             lease_seconds,
             sink,
             bridge: Some(bridge),
+            memory: memory_port,
+            context_token_budget: self.state.config.llm.context_token_budget,
             caller,
             limits,
             timeout: Duration::from_secs(self.state.config.llm.timeout_seconds.max(1)),

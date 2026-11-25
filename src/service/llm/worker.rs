@@ -16,6 +16,7 @@ use crate::config::LlmWorkerConfig;
 use crate::domain::llm::{ChatModel, DEFAULT_CONVERSATION_TITLE, Role, RunRecord};
 use crate::service::access::{AccessService, CallerContext};
 use crate::service::llm::chat;
+use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
 use crate::service::llm::policy;
 use crate::service::llm::runner::{self, RunEvent, RunJob, RunSink};
 use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
@@ -168,6 +169,18 @@ impl Worker {
             Ok(count) => tracing::info!(count, "租约过期的运行已按退避重新排队"),
             Err(error) => tracing::warn!(error = %error, "租约回收失败"),
         }
+        // 记忆保留策略与队列恢复同频：到期记录不再参与召回
+        if self.state.config.llm.memory.enabled {
+            let service = MemoryService::new(
+                self.state.repos.memories.clone(),
+                self.state.config.llm.memory.clone(),
+            );
+            match service.maintain().await {
+                Ok(0) => {}
+                Ok(count) => tracing::info!(count, "过期记忆已标记"),
+                Err(error) => tracing::warn!(error = %error, "记忆保留策略执行失败"),
+            }
+        }
     }
 }
 
@@ -212,21 +225,45 @@ async fn build_job(
         .conversations
         .recent_messages(record.conversation_id, chat::CONTEXT_MESSAGE_LIMIT)
         .await?;
-    let user_text = messages
+    let user_message = messages
         .iter()
         .rev()
-        .find(|message| message.role == Role::User)
+        .find(|message| message.role == Role::User);
+    let user_text = user_message
         .map(|message| message.content.clone())
         .unwrap_or_default();
+    let source_message_id = user_message.map(|message| message.id);
 
     let caller = resolve_caller(state, record.user_id).await?;
-    let bridge: Arc<dyn ToolPort> = Arc::new(ToolBridge::new(
+
+    // 长期记忆：恢复运行同样注入历史记忆，来源消息为最后一条用户消息
+    let memory = state.config.llm.memory.enabled.then(|| {
+        Arc::new(SessionMemory::new(
+            Arc::new(MemoryService::new(
+                state.repos.memories.clone(),
+                state.config.llm.memory.clone(),
+            )),
+            record.user_id,
+            record.conversation_id,
+            source_message_id,
+        ))
+    });
+    let memory_port: Option<Arc<dyn MemoryPort>> =
+        memory.clone().map(|memory| memory as Arc<dyn MemoryPort>);
+    let memory_writer: Option<Arc<dyn MemoryWriter>> =
+        memory.map(|memory| memory as Arc<dyn MemoryWriter>);
+
+    let mut bridge = ToolBridge::new(
         state.repos.tools.clone(),
         Arc::new(GatewayInvoker::from_state(state)),
         caller.clone(),
         policy::risk_policy(&state.config.llm),
         policy::tool_limits(&state.config.llm),
-    ));
+    );
+    if let Some(writer) = memory_writer {
+        bridge = bridge.with_memory(writer);
+    }
+    let bridge: Arc<dyn ToolPort> = Arc::new(bridge);
 
     Ok(RunJob {
         run_id: record.id,
@@ -241,6 +278,8 @@ async fn build_job(
         lease_seconds,
         sink: Arc::new(LogSink { run_id: record.id }),
         bridge: Some(bridge),
+        memory: memory_port,
+        context_token_budget: state.config.llm.context_token_budget,
         caller,
         limits: record.apply_limits(chat::run_limits(&state.config.llm)),
         timeout: Duration::from_secs(state.config.llm.timeout_seconds.max(1)),

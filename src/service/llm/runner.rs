@@ -20,6 +20,7 @@ use crate::domain::llm::{
 };
 use crate::service::access::CallerContext;
 use crate::service::llm::chat;
+use crate::service::llm::memory::MemoryPort;
 use crate::service::llm::tool_bridge::ToolPort;
 use crate::service::llm_conversation::summarize_title;
 
@@ -98,6 +99,10 @@ pub struct RunJob {
     pub sink: Arc<dyn RunSink>,
     /// 工具桥：为空时模型不可见任何工具，工具调用按不可用回填
     pub bridge: Option<Arc<dyn ToolPort>>,
+    /// 记忆注入：为空时不注入长期记忆
+    pub memory: Option<Arc<dyn MemoryPort>>,
+    /// 上下文 token 预算；0 表示不压缩
+    pub context_token_budget: i64,
     /// 调用者上下文：工具桥已绑定，保留供日志与审计关联
     #[allow(dead_code)]
     pub caller: CallerContext,
@@ -176,6 +181,18 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
         completion = recovered_completion;
         tool_results = recovered_results;
         rounds = recovered_rounds;
+    }
+
+    // 长期记忆注入：只在本轮起跑时召回一次，失败不阻断；记忆是数据而非指令
+    let mut system_prompt = job.system_prompt.clone();
+    if let Some(memory) = job.memory.as_ref()
+        && let Some(block) = memory.recall_block(&job.user_text).await
+    {
+        system_prompt = if system_prompt.trim().is_empty() {
+            block
+        } else {
+            format!("{}\n\n{block}", system_prompt.trim_end())
+        };
     }
 
     loop {
@@ -259,6 +276,7 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                     job.repo.as_ref(),
                     job.conversation_id,
                     chat::CONTEXT_MESSAGE_LIMIT,
+                    job.context_token_budget,
                 )
                 .await
                 {
@@ -276,8 +294,8 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                 };
 
                 let base = match retry_directive {
-                    Some(directive) => format!("{}\n\n{directive}", job.system_prompt.trim()),
-                    None => job.system_prompt.clone(),
+                    Some(directive) => format!("{}\n\n{directive}", system_prompt.trim()),
+                    None => system_prompt.clone(),
                 };
                 let exposed = match job.bridge.as_ref() {
                     Some(bridge) => match bridge.exposed().await {
@@ -777,6 +795,8 @@ mod tests {
             lease_seconds: 60,
             sink,
             bridge: None,
+            memory: None,
+            context_token_budget: 0,
             caller: caller(),
             limits,
             timeout: Duration::from_secs(1),
@@ -1079,5 +1099,58 @@ mod tests {
             content: "查一下用户".to_string(),
         };
         assert_eq!(message.role, Role::User);
+    }
+
+    #[tokio::test]
+    async fn injects_recalled_memory_into_system_prompt() {
+        /// 记录 system 的模型桩
+        struct MemoryModel {
+            systems: Mutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl ChatModel for MemoryModel {
+            async fn stream(&self, request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+                self.systems.lock().unwrap().push(request.system.clone());
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ChatEvent::ContentDelta("好的".to_string())),
+                    Ok(end("stop")),
+                ])))
+            }
+
+            fn provider(&self) -> &str {
+                "stub"
+            }
+
+            fn model(&self) -> &str {
+                "stub"
+            }
+        }
+
+        /// 固定召回块的记忆桩
+        struct StubMemory;
+
+        #[async_trait]
+        impl MemoryPort for StubMemory {
+            async fn recall_block(&self, query: &str) -> Option<String> {
+                assert_eq!(query, "查一下用户");
+                Some("长期记忆：用户偏好中文".to_string())
+            }
+        }
+
+        let model = Arc::new(MemoryModel {
+            systems: Mutex::new(Vec::new()),
+        });
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+        let mut job = job(model.clone(), repo, sink, RunLimits::default());
+        job.memory = Some(Arc::new(StubMemory));
+        run(job).await.unwrap();
+
+        let systems = model.systems.lock().unwrap();
+        assert_eq!(systems.len(), 1);
+        let system = systems[0].as_deref().unwrap_or_default();
+        assert!(system.contains("你是助手"), "静态提示保留");
+        assert!(system.contains("用户偏好中文"), "记忆块必须注入");
     }
 }

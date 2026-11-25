@@ -68,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
         configs: store.clone(),
         conversations: store.clone(),
         runs: store.clone(),
+        memories: store.clone(),
     });
     bootstrap::run(
         repos.users.as_ref(),

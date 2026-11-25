@@ -365,6 +365,10 @@ pub struct LlmConfig {
     pub tool_result_max_bytes: usize,
     /// 一轮工具调用的最大并发数
     pub tool_concurrency: usize,
+    /// 单次上下文装配的 token 预算；超出后压缩旧消息，0 表示不限制
+    pub context_token_budget: i64,
+    /// 长期记忆：检索注入、显式工具与保留策略
+    pub memory: LlmMemoryConfig,
     /// 队列 worker：并发上限、轮询节奏、恢复与重试
     pub worker: LlmWorkerConfig,
 }
@@ -390,6 +394,8 @@ impl Default for LlmConfig {
             tool_timeout_seconds: 20,
             tool_result_max_bytes: 16 * 1024,
             tool_concurrency: 4,
+            context_token_budget: 24_000,
+            memory: LlmMemoryConfig::default(),
             worker: LlmWorkerConfig::default(),
         }
     }
@@ -441,7 +447,61 @@ impl LlmConfig {
         if self.tool_concurrency == 0 {
             anyhow::bail!("工具并发数必须大于 0：llm.tool_concurrency");
         }
+        if self.context_token_budget < 0 {
+            anyhow::bail!("上下文 token 预算不得为负：llm.context_token_budget");
+        }
+        self.memory.validate()?;
         self.worker.validate()?;
+        Ok(())
+    }
+}
+
+/// 长期记忆配置：默认启用关键词检索，向量召回作为可选演进。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmMemoryConfig {
+    /// 是否启用：关闭时不注入、不暴露 `memory.save`、不执行保留策略
+    pub enabled: bool,
+    /// 每次注入模型的最大记忆条数
+    pub max_inject: usize,
+    /// 每个作用域参与打分的候选上限
+    pub candidate_limit: i64,
+    /// 每个作用域保留的最大记忆条数，超出按更新时间淘汰
+    pub max_per_scope: i64,
+    /// 默认保留天数；0 表示不过期
+    pub default_ttl_days: u32,
+}
+
+impl Default for LlmMemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_inject: 8,
+            candidate_limit: 50,
+            max_per_scope: 500,
+            default_ttl_days: 90,
+        }
+    }
+}
+
+impl LlmMemoryConfig {
+    /// 启动期校验：启用时注入与保留边界必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_inject == 0 {
+            anyhow::bail!("记忆注入条数必须大于 0：llm.memory.max_inject");
+        }
+        if self.candidate_limit <= 0 {
+            anyhow::bail!("记忆候选上限必须大于 0：llm.memory.candidate_limit");
+        }
+        if self.max_per_scope <= 0 {
+            anyhow::bail!("记忆保留条数必须大于 0：llm.memory.max_per_scope");
+        }
+        if self.candidate_limit < i64::try_from(self.max_inject).unwrap_or(i64::MAX) {
+            anyhow::bail!("记忆候选上限不得小于注入条数：llm.memory.candidate_limit");
+        }
         Ok(())
     }
 }

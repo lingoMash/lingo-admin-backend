@@ -136,6 +136,20 @@ tool_timeout_seconds = 20
 tool_result_max_bytes = 16384
 # 一轮工具调用的最大并发数
 tool_concurrency = 4
+# 单次上下文装配的 token 预算；超出后压缩旧消息，0 表示不限制
+context_token_budget = 24000
+
+[llm.memory]
+# 是否启用长期记忆：检索注入 + memory.save 工具 + 保留策略
+enabled = true
+# 每次注入模型的最大记忆条数
+max_inject = 8
+# 每个作用域参与打分的候选上限
+candidate_limit = 50
+# 每个作用域保留的最大记忆条数，超出按更新时间淘汰
+max_per_scope = 500
+# 默认保留天数；0 表示不过期
+default_ttl_days = 90
 
 [llm.worker]
 # 同时执行的 run 上限；超出的 run 留在 queued 排队等待
