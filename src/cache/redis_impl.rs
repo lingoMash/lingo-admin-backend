@@ -15,12 +15,14 @@ pub struct RedisCache {
 }
 
 impl RedisCache {
+    /// 连接 Redis 并建立连接管理器。
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
         let client = redis::Client::open(url)?;
         let conn = client.get_connection_manager().await?;
         Ok(Self { conn })
     }
 
+    /// 读取并反序列化缓存值；键不存在或已过期返回 `None`。
     pub async fn get<T>(&self, key: &str) -> CacheResult<Option<T>>
     where
         T: DeserializeOwned + Send,
@@ -34,6 +36,7 @@ impl RedisCache {
             .transpose()
     }
 
+    /// 序列化并写入缓存值；TTL 取整后至少为 1 秒。
     pub async fn set<T>(&self, key: &str, value: &T, ttl: Duration) -> CacheResult<()>
     where
         T: Serialize + Send + Sync,
@@ -45,6 +48,7 @@ impl RedisCache {
             .map_err(|e| CacheError::Backend(e.to_string()))
     }
 
+    /// 删除缓存键；键不存在视为成功。
     pub async fn delete(&self, key: &str) -> CacheResult<()> {
         let mut conn = self.conn.clone();
         let _: i64 = conn

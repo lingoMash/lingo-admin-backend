@@ -21,68 +21,101 @@ const REMARK_MAX: usize = 200;
 /// 新增角色草稿。
 #[derive(Debug, Clone)]
 pub struct RoleDraft {
+    /// 角色编码，全局唯一
     pub code: String,
+    /// 角色名称
     pub name: String,
+    /// 数据范围取值，限于 DATA_SCOPES
     pub data_scope: String,
+    /// 状态：1 启用，0 停用
     pub status: i16,
+    /// 备注，可为空
     pub remark: Option<String>,
 }
 
 /// 编辑角色草稿：编码仅自定义角色可改，数据范围走独立入口。
 #[derive(Debug, Clone)]
 pub struct RoleEditDraft {
+    /// 角色编码，内置角色不可修改
     pub code: String,
+    /// 角色名称
     pub name: String,
+    /// 状态：1 启用，0 停用
     pub status: i16,
+    /// 备注，可为空
     pub remark: Option<String>,
 }
 
 /// 角色配置段：授权与数据范围均可选，None 表示不变更。
 #[derive(Debug, Clone, Default)]
 pub struct RoleConfigDraft {
+    /// 数据范围取值，None 表示不变更
     pub data_scope: Option<String>,
+    /// 自定义数据范围的部门 id，仅 custom 时生效
     pub dept_ids: Option<Vec<i64>>,
+    /// 菜单授权 id 集合，None 表示不变更
     pub menu_ids: Option<Vec<i64>>,
+    /// 工具授权 id 集合，None 表示不变更
     pub tool_ids: Option<Vec<i64>>,
 }
 
 /// 角色列表项：附带授权数量与可编辑标记。
 #[derive(Debug, Clone)]
 pub struct RoleView {
+    /// 角色实体
     pub role: Role,
+    /// 已授权菜单数量
     pub menu_count: usize,
+    /// 已授权工具数量
     pub tool_count: usize,
+    /// 是否允许编辑，超级管理员角色为否
     pub editable: bool,
 }
 
 /// 授权树节点（按钮节点携带 tool_id）。
 #[derive(Debug, Clone)]
 pub struct MenuGrantNode {
+    /// 菜单节点 id
     pub id: i64,
+    /// 父节点 id，None 表示根节点
     pub pid: Option<i64>,
+    /// 节点类型：dir / menu / button
     pub kind: String,
+    /// 菜单名称
     pub name: String,
+    /// 展示标题
     pub title: String,
+    /// 按钮节点绑定的工具 id
     pub tool_id: Option<i64>,
+    /// 子节点
     pub children: Vec<MenuGrantNode>,
 }
 
 /// 角色授权配置视图。
 #[derive(Debug, Clone)]
 pub struct RoleGrantsView {
+    /// 角色实体
     pub role: Role,
+    /// 候选授权树，限于调用者可用范围
     pub menus: Vec<MenuGrantNode>,
+    /// 当前已授权的菜单 id
     pub menu_ids: Vec<i64>,
+    /// 当前已授权的工具 id
     pub tool_ids: Vec<i64>,
+    /// 候选部门树，限于调用者可见范围
     pub dept_tree: Vec<DeptNode>,
+    /// 当前自定义数据范围的部门 id
     pub dept_ids: Vec<i64>,
+    /// 是否允许编辑，超级管理员角色为否
     pub editable: bool,
 }
 
 /// 新建角色弹窗的候选配置（尚未落库，无当前授权）。
 #[derive(Debug, Clone)]
 pub struct RoleConfigOptions {
+    /// 候选授权树，限于调用者可用范围
     pub menus: Vec<MenuGrantNode>,
+    /// 候选部门树，限于调用者可见范围
     pub dept_tree: Vec<DeptNode>,
 }
 
@@ -105,6 +138,7 @@ pub struct RoleService<'a> {
 }
 
 impl<'a> RoleService<'a> {
+    /// 绑定角色、菜单、工具与部门仓储。
     pub fn new(
         roles: &'a dyn RoleRepository,
         menus: &'a dyn MenuRepository,
@@ -318,6 +352,7 @@ impl<'a> RoleService<'a> {
         })
     }
 
+    /// 删除角色；内置角色不可删除，已分配用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "role.delete").await?;
         let role = self

@@ -13,11 +13,17 @@ use crate::shared::response::ApiResponse;
 /// 便于前端直接展示后端 message。
 #[derive(Debug)]
 pub enum AppError {
+    /// 请求参数不合法
     BadRequest(String),
+    /// 未认证或令牌失效（HTTP 401）
     Unauthorized(String),
+    /// 已认证但无权执行该操作
     Forbidden(String),
+    /// 资源不存在
     NotFound(String),
+    /// 缓存操作失败
     Cache(CacheError),
+    /// 兜底的内部错误
     Internal(anyhow::Error),
 }
 

@@ -21,7 +21,9 @@ use crate::state::AppState;
 
 /// 票据有效期由服务端下发，客户端只按 `expiresAt` 判断是否过期。
 #[derive(Debug, Serialize)]
+    /// 一次性连接票据，握手时经子协议回传
 #[serde(rename_all = "camelCase")]
+    /// 票据过期时间（毫秒时间戳）
 pub struct TicketResponse {
     pub ticket: String,
     pub expires_at: i64,

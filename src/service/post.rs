@@ -8,9 +8,13 @@ const DESCRIPTION_MAX: usize = 2000;
 /// 岗位写入草稿。
 #[derive(Debug, Clone)]
 pub struct PostDraft {
+    /// 岗位名称，全局唯一
     pub name: String,
+    /// 岗位说明，必填
     pub description: String,
+    /// 排序值，不能为负
     pub sort: i32,
+    /// 状态：1 启用，0 停用
     pub status: i16,
 }
 
@@ -21,6 +25,7 @@ pub struct PostService<'a> {
 }
 
 impl<'a> PostService<'a> {
+    /// 绑定岗位与工具仓储。
     pub fn new(posts: &'a dyn PostRepository, tools: &'a dyn ToolRepository) -> Self {
         Self { posts, tools }
     }
@@ -40,6 +45,7 @@ impl<'a> PostService<'a> {
             .ok_or_else(|| AppError::NotFound("岗位不存在".into()))
     }
 
+    /// 新增岗位，名称全局唯一。
     pub async fn create(
         &self,
         caller: &CallerContext,
@@ -53,6 +59,7 @@ impl<'a> PostService<'a> {
         Ok(self.posts.create(&input).await?)
     }
 
+    /// 编辑岗位，名称全局唯一。
     pub async fn update(
         &self,
         caller: &CallerContext,
@@ -70,6 +77,7 @@ impl<'a> PostService<'a> {
             .ok_or_else(|| AppError::NotFound("岗位不存在".into()))
     }
 
+    /// 删除岗位，存在关联用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "post.delete").await?;
         if self.posts.find(id).await?.is_none() {

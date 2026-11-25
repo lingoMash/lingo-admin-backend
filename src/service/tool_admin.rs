@@ -28,6 +28,7 @@ pub struct ToolAdminService<'a> {
 }
 
 impl<'a> ToolAdminService<'a> {
+    /// 绑定工具与菜单仓储。
     pub fn new(tools: &'a dyn ToolRepository, menus: &'a dyn MenuRepository) -> Self {
         Self { tools, menus }
     }

@@ -29,6 +29,7 @@ pub struct S3Driver {
 }
 
 impl S3Driver {
+    /// 按连接配置构造驱动；缺少端点、桶名或密钥时返回错误。
     pub fn new(conn: &Storage) -> anyhow::Result<Self> {
         let endpoint = conn
             .endpoint

@@ -10,6 +10,7 @@ pub struct LocalDriver {
 }
 
 impl LocalDriver {
+    /// 以根目录构造驱动；根目录不能为空。
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let root = root.into();
         if root.as_os_str().is_empty() {

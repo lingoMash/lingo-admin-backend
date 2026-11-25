@@ -8,10 +8,15 @@ pub const MAX_UPLOAD_MB: u64 = 1024;
 /// 应用配置（从 TOML 文件加载，敏感项由环境变量覆盖）
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
+    /// HTTP 服务监听配置
     pub server: ServerConfig,
+    /// 日志配置
     pub log: LogConfig,
+    /// 服务名与版本标识
     pub service: ServiceConfig,
+    /// 缓存配置
     pub cache: CacheConfig,
+    /// 数据库连接配置
     pub database: DatabaseConfig,
     /// 消息总线配置：整段缺省时视为未启用，兼容既有配置文件
     #[serde(default)]
@@ -19,18 +24,25 @@ pub struct AppConfig {
     /// 实时通信配置：整段缺省时默认关闭，兼容既有配置文件
     #[serde(default)]
     pub ws: WsConfig,
+    /// 登录令牌配置
     pub auth: AuthConfig,
+    /// 登录滑块验证配置
     pub captcha: CaptchaConfig,
+    /// 雪花 id 节点配置
     pub snowflake: SnowflakeConfig,
+    /// 文件存储配置
     pub storage: StorageConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     pub host: String,
+/// HTTP 服务监听配置。
     pub port: u16,
 }
+    /// 监听主机地址
 
+    /// 监听端口
 /// 日志配置：运行模式决定是否输出 SQL 与请求 / 响应明细。
 #[derive(Debug, Clone, Deserialize)]
 pub struct LogConfig {
@@ -72,12 +84,16 @@ impl LogMode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServiceConfig {
     pub name: String,
+/// 服务名与版本标识。
     pub version: String,
 }
+    /// 服务名
 
+    /// 服务版本号
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
     /// 缓存后端：memory | redis
+/// 缓存配置。
     pub backend: String,
     /// redis 连接串（backend=redis 时使用；仅 redis-cache feature 编译时读取）
     #[cfg_attr(not(feature = "redis-cache"), allow(dead_code))]
@@ -87,9 +103,12 @@ pub struct CacheConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
+/// 数据库连接配置。
     pub max_connections: u32,
 }
+    /// PostgreSQL 连接串（可由环境变量 DATABASE_URL 覆盖）
 
+    /// 连接池最大连接数
 /// 消息总线配置：只承载发布订阅通知，不参与事务与一致性（规范 11）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -127,10 +146,14 @@ impl Default for BusConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
     pub jwt_secret: String,
+/// 登录令牌配置。
     pub access_ttl_minutes: i64,
     pub refresh_ttl_days: i64,
+    /// JWT 签名密钥（可由环境变量 JWT_SECRET 覆盖）
 }
+    /// 访问令牌有效期（分钟）
 
+    /// 刷新令牌有效期（天）
 /// WebSocket 实时通信配置。
 ///
 /// 认证采用一次性票据：登录态经 REST 换取短时（默认 30 秒）单次票据，
@@ -272,6 +295,7 @@ pub struct CaptchaConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
     /// 本地存储根目录（连接未填写 root_path 时使用）
+/// 文件存储配置。
     pub local_root: String,
     /// 单文件上传上限（MB）
     pub max_upload_mb: u64,
@@ -284,6 +308,7 @@ pub struct StorageConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SnowflakeConfig {
     /// 工作节点，多实例部署时必须互不相同（0-31）
+/// 雪花 id 节点配置。
     pub worker_id: u8,
     /// 数据中心（0-31）
     pub datacenter_id: u8,
@@ -404,3 +429,4 @@ impl AppConfig {
         format!("{}:{}", self.server.host, self.server.port)
     }
 }
+    /// 监听地址：`host:port`

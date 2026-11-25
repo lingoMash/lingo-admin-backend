@@ -24,6 +24,7 @@ pub struct ConfigListParams {
     status: Option<i16>,
 }
 
+/// 新增参数入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigCreateRequest {
@@ -49,6 +50,7 @@ impl ConfigCreateRequest {
     }
 }
 
+/// 编辑参数入参：参数键不可修改。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigUpdateRequest {

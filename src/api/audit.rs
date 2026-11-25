@@ -12,6 +12,7 @@ use crate::service::access::ensure_tool;
 use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
 
+/// 登录日志分页查询条件。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginLogParams {
@@ -21,6 +22,7 @@ pub struct LoginLogParams {
     status: Option<i16>,
 }
 
+/// 操作日志分页查询条件。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperLogParams {

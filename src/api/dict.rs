@@ -28,6 +28,7 @@ pub struct DictItemQuery {
     type_id: Option<i64>,
 }
 
+/// 字典类型新增 / 编辑入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DictTypeRequest {
@@ -50,6 +51,7 @@ impl DictTypeRequest {
     }
 }
 
+/// 字典项新增 / 编辑入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DictItemRequest {

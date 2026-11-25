@@ -15,17 +15,25 @@ const REMARK_MAX: usize = 500;
 /// 存储连接写入草稿。
 #[derive(Debug, Clone)]
 pub struct StorageDraft {
+    /// 连接名称，全局唯一
     pub name: String,
     /// local | s3
     pub driver: String,
+    /// 本地存储根目录，留空回退配置默认值
     pub root_path: Option<String>,
+    /// 对象存储端点（仅 S3 使用）
     pub endpoint: Option<String>,
+    /// 对象存储区域（仅 S3 使用，缺省 us-east-1）
     pub region: Option<String>,
+    /// 存储桶名称（仅 S3 使用）
     pub bucket: Option<String>,
+    /// 访问密钥 ID（仅 S3 使用）
     pub access_key: Option<String>,
     /// 编辑时留空表示保持原值
     pub secret_key: Option<String>,
+    /// 1 启用 / 0 停用
     pub status: i16,
+    /// 备注
     pub remark: Option<String>,
 }
 
@@ -37,6 +45,7 @@ pub struct StorageService<'a> {
 }
 
 impl<'a> StorageService<'a> {
+    /// 绑定仓储、工具授权与存储策略。
     pub fn new(
         storages: &'a dyn StorageRepository,
         tools: &'a dyn ToolRepository,
@@ -49,11 +58,13 @@ impl<'a> StorageService<'a> {
         }
     }
 
+    /// 连接清单：全局配置，不参与数据范围约束。
     pub async fn list(&self, caller: &CallerContext) -> Result<Vec<Storage>, AppError> {
         ensure_tool(caller, self.tools, "storage.list").await?;
         Ok(self.storages.list_all().await?)
     }
 
+    /// 按 id 读取连接详情。
     pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<Storage, AppError> {
         ensure_tool(caller, self.tools, "storage.get").await?;
         self.storages
@@ -62,6 +73,7 @@ impl<'a> StorageService<'a> {
             .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))
     }
 
+    /// 新增连接：首个启用的连接自动成为默认连接。
     pub async fn create(
         &self,
         caller: &CallerContext,
@@ -81,6 +93,7 @@ impl<'a> StorageService<'a> {
         Ok(storage)
     }
 
+    /// 编辑连接：已存文件时限制存储类型与地址变更。
     pub async fn update(
         &self,
         caller: &CallerContext,
@@ -118,6 +131,7 @@ impl<'a> StorageService<'a> {
             .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))
     }
 
+    /// 删除连接：默认连接与仍有文件的连接不可删除。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "storage.delete").await?;
         let existing = self
@@ -141,6 +155,7 @@ impl<'a> StorageService<'a> {
         Ok(())
     }
 
+    /// 设为默认连接：停用的连接不可设为默认。
     pub async fn set_default(&self, caller: &CallerContext, id: i64) -> Result<Storage, AppError> {
         ensure_tool(caller, self.tools, "storage.set_default").await?;
         let existing = self
@@ -182,6 +197,7 @@ impl<'a> StorageService<'a> {
             .await?)
     }
 
+    /// 测试连接可用性。
     pub async fn test(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "storage.test").await?;
         let storage = self

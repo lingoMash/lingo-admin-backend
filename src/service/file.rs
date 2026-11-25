@@ -30,6 +30,7 @@ pub struct StoragePolicy {
 }
 
 impl StoragePolicy {
+    /// 由应用配置装配存储策略：上传上限、链接有效期与签名密钥。
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
             local_root: config.storage.local_root.clone(),
@@ -53,8 +54,11 @@ impl StoragePolicy {
 /// 上传草稿：二进制内容由接口层读取，服务层负责校验与落存储。
 #[derive(Debug, Clone)]
 pub struct FileDraft {
+    /// 原始文件名，落库前会做归一化
     pub name: String,
+    /// 前端声明的类型，最终以内容魔数为准
     pub mime: Option<String>,
+    /// 文件二进制内容
     pub content: Vec<u8>,
     /// 为空时使用默认连接
     pub storage_id: Option<i64>,
@@ -63,8 +67,11 @@ pub struct FileDraft {
 /// 文件视图：元数据 + 临时下载链接。
 #[derive(Debug, Clone)]
 pub struct FileView {
+    /// 文件元数据（只存内容哈希，不存 URL）
     pub record: FileRecord,
+    /// 带时效的临时下载链接
     pub url: String,
+    /// 链接失效时间（毫秒时间戳）
     pub url_expires_at: i64,
 }
 
@@ -78,6 +85,7 @@ pub struct FileService<'a> {
 
 impl<'a> FileService<'a> {
     pub fn new(
+    /// 绑定仓储、引用保护与存储策略。
         files: &'a dyn FileRepository,
         storages: &'a dyn StorageRepository,
         tools: &'a dyn ToolRepository,
@@ -114,6 +122,7 @@ impl<'a> FileService<'a> {
     pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<FileView, AppError> {
         ensure_tool(caller, self.tools, "file.get").await?;
         let record = self
+    /// 按 id 读取文件：先按调用者范围校验，再签发临时链接。
             .files
             .find_scoped(id, &caller.scope)
             .await?
@@ -416,6 +425,7 @@ pub fn file_page_json(total: i64, views: &[FileView]) -> Value {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+/// 文件分页视图。
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;

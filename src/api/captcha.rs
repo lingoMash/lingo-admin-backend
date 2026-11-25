@@ -14,6 +14,7 @@ use crate::service::captcha::CaptchaService;
 use crate::shared::response::ApiResponse;
 use crate::state::AppState;
 
+/// 滑块校验入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyRequest {

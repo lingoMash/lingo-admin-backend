@@ -62,6 +62,7 @@ pub struct ConfigService<'a> {
 }
 
 impl<'a> ConfigService<'a> {
+    /// 绑定参数仓储、工具授权与缓存。
     pub fn new(
         configs: &'a dyn ConfigRepository,
         tools: &'a dyn ToolRepository,

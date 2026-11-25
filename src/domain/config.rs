@@ -47,17 +47,22 @@ pub struct ConfigPage {
     pub list: Vec<ConfigItem>,
 }
 
+/// 配置参数仓储：全局运行参数的读写。
 #[async_trait]
 pub trait ConfigRepository: Send + Sync {
+    /// 按条件分页查询配置参数。
     async fn page(&self, query: &ConfigPageQuery) -> anyhow::Result<ConfigPage>;
 
+    /// 按主键查询配置参数。
     async fn find_by_id(&self, id: i64) -> anyhow::Result<Option<ConfigItem>>;
 
     /// 按参数键查找（含停用项，由服务层决定是否对外可见）。
     async fn find_by_key(&self, key: &str) -> anyhow::Result<Option<ConfigItem>>;
 
+    /// 参数键是否已存在。
     async fn key_exists(&self, key: &str, exclude_id: Option<i64>) -> anyhow::Result<bool>;
 
+    /// 创建配置参数。
     async fn create(
         &self,
         key: &str,
@@ -67,6 +72,7 @@ pub trait ConfigRepository: Send + Sync {
         status: i16,
     ) -> anyhow::Result<ConfigItem>;
 
+    /// 更新配置参数。
     async fn update(
         &self,
         id: i64,
@@ -76,5 +82,6 @@ pub trait ConfigRepository: Send + Sync {
         status: i16,
     ) -> anyhow::Result<Option<ConfigItem>>;
 
+    /// 按 id 删除配置参数，返回是否命中。
     async fn delete(&self, id: i64) -> anyhow::Result<bool>;
 }

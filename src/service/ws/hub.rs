@@ -17,6 +17,7 @@ pub struct Hub {
 }
 
 impl Hub {
+    /// 创建注册表，单用户并发上限至少为 1。
     pub fn new(max_per_user: usize) -> Self {
         Self {
             connections: Mutex::new(HashMap::new()),
@@ -48,6 +49,7 @@ impl Hub {
         true
     }
 
+    /// 移除指定连接；用户无剩余连接时清理该用户条目。
     pub fn unregister(&self, user_id: i64, connection_id: &str) {
         let mut guard = self.connections();
         let Some(connections) = guard.get_mut(&user_id) else {

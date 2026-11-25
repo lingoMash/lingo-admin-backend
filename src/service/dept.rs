@@ -13,18 +13,26 @@ const LEADER_MAX: usize = 64;
 /// 部门写入草稿：由接口层反序列化后传入。
 #[derive(Debug, Clone)]
 pub struct DeptDraft {
+    /// 父部门 id，None 表示根部门
     pub pid: Option<i64>,
+    /// 部门名称，同级唯一
     pub name: String,
+    /// 部门类型，限于 DEPT_TYPES
     pub dept_type: String,
+    /// 排序值，不能为负
     pub sort: i32,
+    /// 负责人，可为空
     pub leader: Option<String>,
+    /// 状态：1 启用，0 停用
     pub status: i16,
 }
 
 /// 部门树节点。
 #[derive(Debug, Clone)]
 pub struct DeptNode {
+    /// 部门实体
     pub dept: Dept,
+    /// 子部门节点
     pub children: Vec<DeptNode>,
 }
 
@@ -35,6 +43,7 @@ pub struct DeptService<'a> {
 }
 
 impl<'a> DeptService<'a> {
+    /// 绑定部门与工具仓储。
     pub fn new(depts: &'a dyn DeptRepository, tools: &'a dyn ToolRepository) -> Self {
         Self { depts, tools }
     }
@@ -67,6 +76,7 @@ impl<'a> DeptService<'a> {
         Ok(dept)
     }
 
+    /// 新增部门，非 super 只能落在自身子树内。
     pub async fn create(
         &self,
         caller: &CallerContext,
@@ -77,6 +87,7 @@ impl<'a> DeptService<'a> {
         Ok(self.depts.create(&input).await?)
     }
 
+    /// 编辑部门，禁止移动到自身子部门下。
     pub async fn update(
         &self,
         caller: &CallerContext,
@@ -114,6 +125,7 @@ impl<'a> DeptService<'a> {
             .ok_or_else(|| AppError::NotFound("部门不存在".into()))
     }
 
+    /// 删除部门，存在下级节点或用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dept.delete").await?;
         if self.depts.find(id).await?.is_none() {

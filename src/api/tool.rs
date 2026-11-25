@@ -13,6 +13,7 @@ use crate::service::tool_gateway::ToolGateway;
 use crate::shared::response::ApiResponse;
 use crate::state::AppState;
 
+/// 工具清单分页查询条件。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolListParams {
@@ -30,6 +31,7 @@ pub struct ToolListParams {
     page_size: Option<i64>,
 }
 
+/// 工具启停入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolStatusRequest {

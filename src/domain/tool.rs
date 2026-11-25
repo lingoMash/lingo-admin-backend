@@ -7,18 +7,27 @@ use async_trait::async_trait;
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Tool {
+    /// 工具 id
     pub id: i64,
+    /// 唯一工具名
     pub name: String,
     /// 功能模块：取工具名首段（如 `user.create` → `user`）
     pub module: String,
+    /// 功能描述，供模型选择工具时参考
     pub description: String,
+    /// 入参 JSON Schema
     pub input_schema: serde_json::Value,
+    /// 出参 JSON Schema；可空
     pub output_schema: Option<serde_json::Value>,
     /// llm | api | both
     pub exposure: String,
+    /// 内部接口路由，仅 api 暴露面使用
     pub route: Option<String>,
+    /// 来源标识
     pub source: String,
+    /// 工具版本
     pub version: String,
+    /// registered | disabled
     pub status: String,
     /// 仅超级管理员可用，不进入角色授权池
     pub super_only: bool,
@@ -27,29 +36,41 @@ pub struct Tool {
 /// 代码注册表中的工具声明：只描述能力，不产生授权。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
+    /// 唯一工具名
     pub name: String,
+    /// 功能描述
     pub description: String,
+    /// 入参 JSON Schema
     pub input_schema: serde_json::Value,
+    /// 出参 JSON Schema；可空
     pub output_schema: Option<serde_json::Value>,
     /// llm | api | both
     pub exposure: String,
+    /// 内部接口路由，仅 api 暴露面使用
     pub route: Option<String>,
+    /// 工具版本
     pub version: String,
+    /// 仅超级管理员可用，不进入角色授权池
     pub super_only: bool,
 }
 
 /// 库内现有工具的对账视图。
 #[derive(Debug, Clone)]
 pub struct ToolRegistryEntry {
+    /// 工具名
     pub name: String,
+    /// 来源标识（代码注册 / 手工维护）
     pub source: String,
 }
 
 /// 对账计划：补登代码有库无的工具，刷新已存在工具的描述，停用库有代码无的代码注册工具。
 #[derive(Debug, Clone, Default)]
 pub struct ReconcilePlan {
+    /// 待补登的工具
     pub inserts: Vec<ToolSpec>,
+    /// 待刷新描述与 schema 的工具
     pub updates: Vec<ToolSpec>,
+    /// 待停用的工具名
     pub disable: Vec<String>,
 }
 
@@ -105,6 +126,7 @@ pub struct ToolQuery {
 /// 工具分页查询：过滤条件 + 以功能模块为单位的分页参数。
 #[derive(Debug, Clone)]
 pub struct ToolPageQuery {
+    /// 过滤条件
     pub filter: ToolQuery,
     /// 页号，从 1 开始
     pub page: i64,
@@ -115,24 +137,31 @@ pub struct ToolPageQuery {
 /// 一个功能模块下的全部工具。
 #[derive(Debug, Clone)]
 pub struct ToolModuleGroup {
+    /// 功能模块名
     pub module: String,
+    /// 该模块下的全部工具
     pub tools: Vec<Tool>,
 }
 
 /// 模块维度分页结果：total 为模块总数。
 #[derive(Debug, Clone, Default)]
 pub struct ToolModulePage {
+    /// 模块总数
     pub total: i64,
+    /// 当前页的模块分组
     pub groups: Vec<ToolModuleGroup>,
 }
 
+/// 工具仓储：工具清单与授权可用性查询、启停与删除维护。
 #[async_trait]
 pub trait ToolRepository: Send + Sync {
+    /// 全部已注册工具。
     async fn list_registered(&self) -> anyhow::Result<Vec<Tool>>;
 
     /// 管理视图：按名称 / 暴露面 / 状态筛选，按功能模块分组分页。
     async fn page_grouped(&self, query: &ToolPageQuery) -> anyhow::Result<ToolModulePage>;
 
+    /// 按 id 查找工具。
     async fn find_tool(&self, id: i64) -> anyhow::Result<Option<Tool>>;
 
     /// 按唯一名称查找（含停用工具，供网关判定使用）。

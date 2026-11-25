@@ -32,44 +32,64 @@ const PASSWORD_MAX: usize = 64;
 /// 新增用户草稿。
 #[derive(Debug, Clone)]
 pub struct UserCreateDraft {
+    /// 登录用户名，3-32 位
     pub user_name: String,
+    /// 初始登录密码，6-64 位
     pub password: String,
+    /// 昵称，可为空
     pub nickname: Option<String>,
+    /// 性别取值，可为空
     pub gender: Option<i16>,
+    /// 邮箱，可为空
     pub email: Option<String>,
+    /// 联系电话，可为空
     pub tel: Option<String>,
+    /// 备注，可为空
     pub remark: Option<String>,
+    /// 所属部门 id
     pub dept_id: i64,
     /// 所属岗位（新增用户必填）
     pub post_id: i64,
+    /// 授予的角色 id 集合
     pub role_ids: Vec<i64>,
+    /// 状态：1 启用，0 停用
     pub status: i16,
 }
 
 /// 编辑用户草稿：资料全量覆盖，部门 / 岗位 / 角色 / 状态按需变更。
 #[derive(Debug, Clone)]
 pub struct UserEditDraft {
+    /// 全量覆盖的资料字段
     pub profile: UserProfileInput,
+    /// 所属部门，None 表示不变更
     pub dept_id: Option<i64>,
     /// None 表示不变更岗位
     pub post_id: Option<i64>,
+    /// 角色 id 集合，None 表示不变更
     pub role_ids: Option<Vec<i64>>,
+    /// 状态：1 启用，0 停用，None 表示不变更
     pub status: Option<i16>,
 }
 
 /// 用户列表项：附带部门名称、岗位名称与角色。
 #[derive(Debug, Clone)]
 pub struct UserListItem {
+    /// 用户实体
     pub user: User,
+    /// 所属部门名称，部门缺失时为空
     pub dept_name: Option<String>,
+    /// 所属岗位名称，岗位缺失时为空
     pub post_name: Option<String>,
+    /// 用户已关联的角色
     pub roles: Vec<UserRole>,
 }
 
 /// 用户分页结果。
 #[derive(Debug, Clone)]
 pub struct UserPageView {
+    /// 满足条件的记录总数
     pub total: i64,
+    /// 当前页用户列表
     pub list: Vec<UserListItem>,
 }
 
@@ -83,6 +103,7 @@ pub struct UserService<'a> {
 }
 
 impl<'a> UserService<'a> {
+    /// 绑定用户、角色、工具、部门与岗位仓储。
     pub fn new(
         users: &'a dyn UserRepository,
         roles: &'a dyn RoleRepository,

@@ -12,6 +12,7 @@ use crate::service::menu::{MenuDraft, MenuService};
 use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
 
+/// 菜单节点新增 / 编辑入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MenuRequest {

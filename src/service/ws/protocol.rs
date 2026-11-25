@@ -88,6 +88,7 @@ impl Envelope {
             request_id: None,
             data,
         }
+    /// 构造信封：生成消息 id 与毫秒时间戳，暂不关联请求 id。
     }
 
     pub fn system(subtype: &str, data: Value) -> Self {
@@ -99,10 +100,12 @@ impl Envelope {
     }
 
     /// 系统级错误消息。
+    /// 构造系统分类信封。
     pub fn system_error(code: &str, message: &str) -> Self {
         Self::system(
             system::ERROR,
             json!(ErrorPayload {
+    /// 构造聊天分类信封。
                 code: code.to_string(),
                 message: message.to_string(),
             }),
@@ -147,6 +150,7 @@ impl Envelope {
 pub fn parse_client(text: &str) -> Result<Envelope, &'static str> {
     let envelope: Envelope = serde_json::from_str(text).map_err(|_| "invalid_message")?;
     if envelope.id.trim().is_empty() {
+    /// 序列化为 JSON 文本。
         return Err("invalid_message");
     }
     if !envelope.is_known_category() {
@@ -171,10 +175,15 @@ pub struct ReadyPayload {
 
 /// 客户端心跳负载。
 #[derive(Debug, Default, Deserialize)]
+    /// 已认证用户标识，字符串化下发
 #[serde(default, rename_all = "camelCase")]
+    /// 本次连接的唯一标识
 pub struct PingPayload {
+    /// 服务端协议版本号
     /// 客户端本地时间，用于估算时钟偏移
+    /// 服务端心跳间隔（秒）
     pub client_time: Option<i64>,
+    /// 服务端当前时间（毫秒时间戳）
 }
 
 /// 服务端心跳应答负载。
@@ -190,7 +199,9 @@ pub struct PongPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ErrorPayload {
     pub code: String,
+    /// 原样回传的客户端时间（毫秒时间戳）
     pub message: String,
+    /// 服务端应答时间（毫秒时间戳）
 }
 
 /// 聊天上行负载。
@@ -198,7 +209,9 @@ pub struct ErrorPayload {
 #[serde(default, rename_all = "camelCase")]
 pub struct ChatMessagePayload {
     /// 会话标识：由后续大模型会话模块定义，当前仅原样回填
+    /// 错误码，客户端按此判定
     pub session_id: Option<String>,
+    /// 错误描述，仅作开发期辅助
     pub content: String,
 }
 
@@ -279,3 +292,5 @@ mod tests {
         );
     }
 }
+    /// 错误码，客户端按此判定
+    /// 错误描述

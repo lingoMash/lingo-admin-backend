@@ -24,33 +24,47 @@ use crate::state::AppState;
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CurrentUser {
+    /// 用户主键
     pub id: i64,
+    /// 用户账号名
     pub user_name: String,
     /// 令牌版本：WebSocket 连接建立后按此值复核账号状态
     pub ver: i64,
+    /// 令牌唯一标识（撤销时写入撤销表）
     pub jti: String,
+    /// 令牌过期时间（秒级 Unix 时间戳）
     pub exp: i64,
 }
 
+/// JWT 令牌载荷。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
+    /// 用户主键
     pub uid: i64,
+    /// 用户账号名
     pub name: String,
     /// access | refresh
     pub typ: String,
     /// 令牌版本：与用户当前 token_version 不一致即失效
     #[serde(default)]
     pub ver: i64,
+    /// 令牌唯一标识（撤销时写入撤销表）
     pub jti: String,
+    /// 签发时间（秒级 Unix 时间戳）
     pub iat: i64,
+    /// 过期时间（秒级 Unix 时间戳）
     pub exp: i64,
 }
 
+/// 登录签发的访问令牌与刷新令牌。
 pub struct TokenPair {
+    /// 访问令牌
     pub access_token: String,
+    /// 刷新令牌
     pub refresh_token: String,
 }
 
+/// 以 Argon2 生成密码哈希。
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
@@ -59,6 +73,7 @@ pub fn hash_password(password: &str) -> anyhow::Result<String> {
         .map_err(|e| anyhow::anyhow!("密码哈希失败: {e}"))
 }
 
+/// 校验明文密码与哈希是否匹配。
 pub fn verify_password(hash: &str, password: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|parsed| {
         Argon2::default()
@@ -120,6 +135,7 @@ fn issue(
     Ok(token)
 }
 
+/// 解析并校验访问令牌，失败时转为未授权错误。
 pub fn decode_token(cfg: &AuthConfig, token: &str) -> Result<Claims, AppError> {
     jsonwebtoken::decode::<Claims>(
         token,

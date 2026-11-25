@@ -9,28 +9,46 @@ use crate::domain::scope::ScopeCondition;
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct User {
+    /// 用户 id
     pub id: i64,
+    /// 所属部门 id
     pub dept_id: i64,
     /// 所属岗位（历史数据可为空；新增用户必填）
     pub post_id: Option<i64>,
+    /// 登录账号
     pub user_name: String,
+    /// 密码哈希
     pub password_hash: String,
+    /// 昵称
     pub nickname: Option<String>,
+    /// 头像文件 id
     pub avatar: Option<String>,
+    /// 性别：0 女 / 1 男
     pub gender: Option<i16>,
+    /// 邮箱
     pub email: Option<String>,
+    /// 联系电话
     pub tel: Option<String>,
+    /// 1 启用 / 0 禁用
     pub status: i16,
+    /// 备注
     pub remark: Option<String>,
+    /// 创建人 id
     pub create_by: Option<i64>,
+    /// 创建时间
     pub create_time: DateTime<Utc>,
+    /// 更新人 id
     pub update_by: Option<i64>,
+    /// 更新时间
     pub update_time: DateTime<Utc>,
 }
 
+/// 用户分页结果。
 #[derive(Debug, Clone)]
 pub struct UserPage {
+    /// 总条数
     pub total: i64,
+    /// 当前页用户
     pub list: Vec<User>,
 }
 
@@ -63,24 +81,36 @@ pub struct UserProfileInput {
 /// 新增用户参数。
 #[derive(Debug, Clone)]
 pub struct UserCreateInput {
+    /// 登录账号
     pub user_name: String,
+    /// 密码哈希
     pub password_hash: String,
+    /// 昵称
     pub nickname: Option<String>,
+    /// 性别：0 女 / 1 男
     pub gender: Option<i16>,
+    /// 邮箱
     pub email: Option<String>,
+    /// 联系电话
     pub tel: Option<String>,
+    /// 备注
     pub remark: Option<String>,
+    /// 所属部门 id
     pub dept_id: i64,
     /// 所属岗位（新增用户必填）
     pub post_id: i64,
+    /// 初始角色 id 列表
     pub role_ids: Vec<i64>,
+    /// 1 启用 / 0 禁用
     pub status: i16,
+    /// 创建人 id
     pub create_by: Option<i64>,
 }
 
 /// 用户编辑参数：资料全量覆盖，部门 / 岗位 / 角色为可选变更。
 #[derive(Debug, Clone, Default)]
 pub struct UserUpdateInput {
+    /// 资料字段（全量覆盖语义）
     pub profile: UserProfileInput,
     /// None 表示不变更部门
     pub dept_id: Option<i64>,
@@ -95,10 +125,13 @@ pub struct UserUpdateInput {
 /// 用户分页查询条件。
 #[derive(Debug, Clone, Default)]
 pub struct UserPageQuery {
+    /// 页号
     pub page: i64,
+    /// 每页条数
     pub page_size: i64,
     /// 关键字：用户名 / 昵称
     pub keyword: Option<String>,
+    /// 1 启用 / 0 禁用；None 表示不限
     pub status: Option<i16>,
     /// 部门筛选（含子树，由服务层展开）
     pub dept_ids: Option<Vec<i64>>,
@@ -115,6 +148,7 @@ pub struct UserAuthState {
     pub token_version: i64,
 }
 
+/// 用户仓储：提供账号查询、认证状态读取与用户增改等持久化操作。
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     /// 按用户名查找未删除用户。
@@ -164,6 +198,7 @@ pub trait UserRepository: Send + Sync {
     /// 新增用户并写入角色关联（同一事务）。
     async fn create(&self, input: &UserCreateInput) -> anyhow::Result<User>;
 
+    /// 按角色编码为用户分配角色。
     async fn assign_role_by_code(&self, user_id: i64, role_code: &str) -> anyhow::Result<()>;
 
     /// 更新资料、部门、状态与角色（同一事务，写入叠加范围条件）；返回 None 表示目标不存在或越权。

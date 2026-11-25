@@ -12,6 +12,7 @@ use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
 use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
 
+/// 用户分页查询条件。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPageParams {

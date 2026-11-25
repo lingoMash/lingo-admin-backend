@@ -33,6 +33,7 @@ use crate::shared::time::unix_millis;
 /// 审计接收端：网关只依赖写入能力，测试可替换为内存实现。
 #[async_trait]
 pub trait AuditSink: Send + Sync {
+    /// 写入一条操作审计。
     async fn record(&self, entry: OperLogEntry) -> anyhow::Result<()>;
 }
 

@@ -9,26 +9,42 @@ use crate::domain::scope::ScopeCondition;
 /// 业务表只存内容哈希；对象 key 由哈希派生，不存桶名、路径或 URL（规范 04）。
 #[derive(Debug, Clone)]
 pub struct FileRecord {
+    /// 文件 id
     pub id: i64,
+    /// 所属存储连接 id
     pub storage_id: i64,
+    /// 存储连接名称
     pub storage_name: String,
+    /// 存储驱动标识
     pub driver: String,
+    /// 内容哈希（对象 key 由哈希派生）
     pub content_hash: String,
+    /// 文件名
     pub name: String,
+    /// 文件扩展名
     pub ext: Option<String>,
+    /// 内容类型
     pub mime: Option<String>,
+    /// 字节数
     pub size: i64,
+    /// 归属部门 id
     pub dept_id: i64,
+    /// 归属部门名称
     pub dept_name: Option<String>,
+    /// 上传人用户 id
     pub create_by: i64,
+    /// 上传人名称
     pub uploader_name: Option<String>,
+    /// 上传时间
     pub create_time: DateTime<Utc>,
 }
 
 /// 文件分页结果。
 #[derive(Debug, Clone)]
 pub struct FilePage {
+    /// 总条数
     pub total: i64,
+    /// 当前页文件
     pub list: Vec<FileRecord>,
 }
 
@@ -49,24 +65,36 @@ pub struct FileRef {
 /// 文件分页查询条件。
 #[derive(Debug, Clone, Default)]
 pub struct FilePageQuery {
+    /// 页号
     pub page: i64,
+    /// 每页条数
     pub page_size: i64,
     /// 关键字：文件名模糊匹配
     pub keyword: Option<String>,
+    /// 存储连接筛选；None 表示不限
     pub storage_id: Option<i64>,
+    /// 内容类型筛选；None 表示不限
     pub mime: Option<String>,
 }
 
 /// 文件元数据写入参数：归属字段由服务端按调用者填充。
 #[derive(Debug, Clone)]
 pub struct FileCreateInput {
+    /// 所属存储连接 id
     pub storage_id: i64,
+    /// 内容哈希
     pub content_hash: String,
+    /// 文件名
     pub name: String,
+    /// 文件扩展名
     pub ext: Option<String>,
+    /// 内容类型
     pub mime: Option<String>,
+    /// 字节数
     pub size: i64,
+    /// 归属部门 id
     pub dept_id: i64,
+    /// 上传人用户 id
     pub create_by: i64,
 }
 

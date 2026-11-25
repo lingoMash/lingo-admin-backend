@@ -71,6 +71,7 @@ impl AppState {
         repos: Arc<Repositories>,
         audit: Arc<AuditService>,
         storage_policy: Arc<StoragePolicy>,
+    /// 由装配根构造全局共享状态。
         captcha_backgrounds: Arc<CaptchaBackgrounds>,
         ws: Arc<Hub>,
     ) -> Self {

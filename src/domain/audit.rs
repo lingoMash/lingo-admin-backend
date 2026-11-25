@@ -149,26 +149,32 @@ impl Default for OperLogQuery {
 /// 登录日志分页结果。
 #[derive(Debug, Clone)]
 pub struct LoginLogPage {
+    /// 总条数
     pub total: i64,
+    /// 当前页数据
     pub list: Vec<LoginLog>,
 }
 
 /// 操作日志分页结果。
 #[derive(Debug, Clone)]
 pub struct OperLogPage {
+    /// 总条数
     pub total: i64,
+    /// 当前页数据
     pub list: Vec<OperLog>,
 }
 
 /// 日志读取仓储：查询限定在调用者范围条件内，写操作走系统通道。
 #[async_trait]
 pub trait LogRepository: Send + Sync {
+    /// 按查询条件返回登录日志分页，附加范围条件过滤。
     async fn login_logs(
         &self,
         query: &LoginLogQuery,
         scope: &ScopeCondition,
     ) -> anyhow::Result<LoginLogPage>;
 
+    /// 按查询条件返回操作日志分页，附加范围条件过滤。
     async fn oper_logs(
         &self,
         query: &OperLogQuery,

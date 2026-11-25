@@ -5,20 +5,30 @@ use crate::service::access::{CallerContext, ensure_tool};
 /// 字典类型新增/编辑草稿。
 #[derive(Debug, Clone)]
 pub struct DictTypeDraft {
+    /// 字典编码，字母开头且全局唯一
     pub code: String,
+    /// 字典名称
     pub name: String,
+    /// 状态：1 启用，0 停用
     pub status: i16,
+    /// 备注，可为空
     pub remark: Option<String>,
 }
 
 /// 字典项新增/编辑草稿。
 #[derive(Debug, Clone)]
 pub struct DictItemDraft {
+    /// 所属字典类型 id
     pub type_id: i64,
+    /// 字典标签
     pub label: String,
+    /// 字典值，同一类型下唯一
     pub value: String,
+    /// 排序值，不能为负
     pub sort: i32,
+    /// 状态：1 启用，0 停用
     pub status: i16,
+    /// 备注，可为空
     pub remark: Option<String>,
 }
 
@@ -29,10 +39,12 @@ pub struct DictService<'a> {
 }
 
 impl<'a> DictService<'a> {
+    /// 绑定字典与工具仓储。
     pub fn new(dicts: &'a dyn DictRepository, tools: &'a dyn ToolRepository) -> Self {
         Self { dicts, tools }
     }
 
+    /// 字典类型清单，需字典类型读取工具授权。
     pub async fn list_types(&self, caller: &CallerContext) -> Result<Vec<DictType>, AppError> {
         ensure_tool(caller, self.tools, "dict.type.list").await?;
         Ok(self.dicts.list_dict_types().await?)
@@ -47,6 +59,7 @@ impl<'a> DictService<'a> {
             .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
     }
 
+    /// 新增字典类型，编码与名称校验后落库。
     pub async fn create_type(
         &self,
         caller: &CallerContext,
@@ -67,6 +80,7 @@ impl<'a> DictService<'a> {
             .await?)
     }
 
+    /// 编辑字典类型；编码不可修改。
     pub async fn update_type(
         &self,
         caller: &CallerContext,
@@ -83,6 +97,7 @@ impl<'a> DictService<'a> {
             .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
     }
 
+    /// 删除字典类型。
     pub async fn delete_type(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dict.type.delete").await?;
         if !self.dicts.delete_dict_type(id).await? {
@@ -91,10 +106,12 @@ impl<'a> DictService<'a> {
         Ok(())
     }
 
+    /// 全部启用的字典项，供前端下拉数据使用。
     pub async fn list_enabled_entries(&self) -> anyhow::Result<Vec<DictEntry>> {
         self.dicts.list_enabled_dict_entries().await
     }
 
+    /// 按字典编码读取启用的字典项。
     pub async fn list_by_code(&self, code: Option<&str>) -> Result<Vec<DictItem>, AppError> {
         let code = code
             .map(str::trim)
@@ -103,6 +120,7 @@ impl<'a> DictService<'a> {
         Ok(self.dicts.list_enabled_dict_items(code).await?)
     }
 
+    /// 指定字典类型下的字典项清单。
     pub async fn list_items(
         &self,
         caller: &CallerContext,
@@ -115,6 +133,7 @@ impl<'a> DictService<'a> {
         Ok(self.dicts.list_dict_items(type_id).await?)
     }
 
+    /// 在指定类型下新增字典项。
     pub async fn create_item(
         &self,
         caller: &CallerContext,
@@ -150,6 +169,7 @@ impl<'a> DictService<'a> {
             .await?)
     }
 
+    /// 编辑字典项，同一类型下字典值唯一。
     pub async fn update_item(
         &self,
         caller: &CallerContext,
@@ -183,6 +203,7 @@ impl<'a> DictService<'a> {
             .ok_or_else(|| AppError::NotFound("字典项不存在".into()))
     }
 
+    /// 删除字典项。
     pub async fn delete_item(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dict.item.delete").await?;
         if !self.dicts.delete_dict_item(id).await? {

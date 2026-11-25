@@ -15,6 +15,7 @@ use crate::service::file::{FileDraft, FileService, file_json, file_page_json};
 use crate::shared::response::ApiResponse;
 use crate::state::AppState;
 
+/// 文件分页查询条件。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct FileListParams {
@@ -142,6 +143,7 @@ pub async fn delete(
     Ok(Json(ApiResponse::ok(json!(null))))
 }
 
+/// 本地存储下载的签名参数。
 #[derive(Debug, Deserialize)]
 pub struct ContentParams {
     /// 失效时间（秒级时间戳）
@@ -194,6 +196,7 @@ pub async fn content(
     Ok(response)
 }
 
+/// 构造文件服务，注入仓储与存储策略。
 pub(crate) fn service(state: &AppState) -> FileService<'_> {
     FileService::new(
         state.repos.files.as_ref(),

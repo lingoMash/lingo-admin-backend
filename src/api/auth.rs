@@ -18,6 +18,7 @@ use crate::service::file::FileDraft;
 use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
 
+/// 账号密码登录入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginRequest {
@@ -27,12 +28,14 @@ pub struct LoginRequest {
     captcha_ticket: Option<String>,
 }
 
+/// 刷新令牌入参。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshRequest {
     refresh_token: String,
 }
 
+/// 登出入参：可选携带需一并撤销的刷新令牌。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LogoutRequest {

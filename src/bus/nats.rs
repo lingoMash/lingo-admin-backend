@@ -115,6 +115,7 @@ impl NatsBus {
         }
     }
 
+    /// 订阅主题：后台任务把消息转发到通道，消费端丢弃后转发终止。
     pub async fn subscribe(&self, subject: &str) -> BusResult<Subscription> {
         let mut subscriber = self
             .client
@@ -137,6 +138,7 @@ impl NatsBus {
         Ok(Subscription::new(rx))
     }
 
+    /// 与 broker 的连通状态；已断开或重连中时为 false。
     pub fn is_connected(&self) -> bool {
         matches!(self.client.connection_state(), State::Connected)
     }

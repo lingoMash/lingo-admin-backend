@@ -7,8 +7,11 @@ use crate::error::AppError;
 /// 一次调用中的调用者上下文：身份、有效数据范围与部门子树。
 #[derive(Debug, Clone)]
 pub struct CallerContext {
+    /// 调用者的用户 id
     pub user_id: i64,
+    /// 调用者所属部门 id
     pub dept_id: Option<i64>,
+    /// 是否为超级管理员
     pub is_super: bool,
     /// 由全部有效角色合并出的范围条件
     pub scope: ScopeCondition,
@@ -26,6 +29,7 @@ pub struct AccessService<'a> {
 }
 
 impl<'a> AccessService<'a> {
+    /// 绑定用户、角色与部门仓储。
     pub fn new(
         users: &'a dyn UserRepository,
         roles: &'a dyn RoleRepository,

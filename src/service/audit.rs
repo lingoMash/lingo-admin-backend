@@ -21,6 +21,7 @@ pub struct AuditService {
 }
 
 impl AuditService {
+    /// 绑定系统日志写入通道。
     pub fn new(channel: SystemChannel) -> Self {
         Self { channel }
     }

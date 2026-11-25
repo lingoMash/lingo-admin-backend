@@ -16,7 +16,9 @@ pub use noop::NoopBus;
 /// 订阅端收到的一条消息：主题 + 原始字节载荷，业务模块自行反序列化。
 #[derive(Debug, Clone)]
 pub struct BusMessage {
+    /// 消息主题
     pub subject: String,
+    /// 原始字节载荷
     pub payload: Vec<u8>,
 }
 
@@ -43,6 +45,7 @@ impl Subscription {
 pub enum Bus {
     /// 未启用或连接降级：发布为空操作，订阅立即结束
     Disabled(NoopBus),
+    /// NATS 实现
     #[cfg(feature = "nats-bus")]
     Nats(NatsBus),
 }
@@ -88,6 +91,7 @@ impl Bus {
 /// 消息总线错误：只描述后端操作失败，不含业务语义。
 #[derive(Debug)]
 pub enum BusError {
+    /// 总线后端操作失败
     Backend(String),
 }
 
@@ -101,6 +105,7 @@ impl fmt::Display for BusError {
 
 impl std::error::Error for BusError {}
 
+/// 消息总线操作结果类型。
 pub type BusResult<T> = Result<T, BusError>;
 
 #[cfg(test)]

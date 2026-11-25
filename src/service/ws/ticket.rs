@@ -16,6 +16,7 @@ const KEY_PREFIX: &str = "ws:ticket:";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ticket {
+    /// 票据所属用户 id
     pub user_id: i64,
     /// 访问令牌 jti：连接建立后按撤销表复核
     pub jti: String,
@@ -32,6 +33,7 @@ pub struct TicketStore<'a> {
 }
 
 impl<'a> TicketStore<'a> {
+    /// 创建票据存取器，有效期至少 1 秒。
     pub fn new(cache: &'a Cache, ttl_seconds: u64) -> Self {
         Self {
             cache,

@@ -65,6 +65,7 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
+    /// 创建固定窗口限流器，窗口为 1 秒。
     pub fn new(limit: u32) -> Self {
         Self {
             limit: limit.max(1),
@@ -73,6 +74,7 @@ impl RateLimiter {
         }
     }
 
+    /// 判断当前时刻是否允许通过；被拒绝的请求不计入计数。
     pub fn allow(&mut self) -> bool {
         self.allow_at(Instant::now())
     }

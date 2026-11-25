@@ -6,25 +6,36 @@ use crate::domain::scope::RoleScopeGrant;
 /// 角色领域模型。
 #[derive(Debug, Clone)]
 pub struct Role {
+    /// 主键
     pub id: i64,
+    /// 角色编码（唯一）
     pub code: String,
+    /// 角色名称
     pub name: String,
     /// all | dept | dept_and_children | self | custom
     pub data_scope: String,
+    /// 1 启用 / 0 停用
     pub status: i16,
+    /// 备注
     pub remark: Option<String>,
+    /// 创建时间
     pub created_at: DateTime<Utc>,
+    /// 更新时间
     pub updated_at: DateTime<Utc>,
 }
 
 /// 角色写入参数。
 #[derive(Debug, Clone)]
 pub struct RoleInput {
+    /// 角色编码（唯一）
     pub code: String,
+    /// 角色名称
     pub name: String,
     /// all | dept | dept_and_children | self | custom
     pub data_scope: String,
+    /// 1 启用 / 0 停用
     pub status: i16,
+    /// 备注
     pub remark: Option<String>,
 }
 
@@ -42,12 +53,17 @@ pub struct RoleGrants {
 /// 用户-角色关联（列表展示）。
 #[derive(Debug, Clone)]
 pub struct UserRole {
+    /// 用户 id
     pub user_id: i64,
+    /// 角色 id
     pub role_id: i64,
+    /// 角色编码
     pub role_code: String,
+    /// 角色名称
     pub role_name: String,
 }
 
+/// 角色仓储：角色、授权与数据范围的读写。
 #[async_trait]
 pub trait RoleRepository: Send + Sync {
     /// 用户所属的全部有效角色（授权唯一来源）。
@@ -59,10 +75,13 @@ pub trait RoleRepository: Send + Sync {
     /// 用户是否被授予指定编码的角色（不按角色状态过滤，用于超管保护判定）。
     async fn has_role_code(&self, user_id: i64, code: &str) -> anyhow::Result<bool>;
 
+    /// 全部角色。
     async fn list_all(&self) -> anyhow::Result<Vec<Role>>;
 
+    /// 按 id 查询角色。
     async fn find(&self, id: i64) -> anyhow::Result<Option<Role>>;
 
+    /// 角色编码是否已存在。
     async fn code_exists(&self, code: &str, exclude_id: Option<i64>) -> anyhow::Result<bool>;
 
     /// 创建角色并写入菜单 / 工具授权与自定义部门（同一事务）。
@@ -83,6 +102,7 @@ pub trait RoleRepository: Send + Sync {
         data_scope: Option<(&str, &[i64])>,
     ) -> anyhow::Result<Option<Role>>;
 
+    /// 按 id 删除角色，返回是否命中。
     async fn delete(&self, id: i64) -> anyhow::Result<bool>;
 
     /// 角色的菜单、工具与自定义部门授权。

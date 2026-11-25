@@ -7,16 +7,27 @@ use crate::service::access::{CallerContext, ensure_tool};
 /// 菜单写操作的业务草稿：由接口层反序列化后传入，服务层负责校验与落库。
 #[derive(Debug, Clone)]
 pub struct MenuDraft {
+    /// 父节点 id，None 表示根节点
     pub pid: Option<i64>,
+    /// 节点类型：dir / menu / button
     pub kind: String,
+    /// 菜单名称，全局唯一
     pub name: String,
+    /// 展示标题
     pub title: String,
+    /// 路由路径，menu 节点必填
     pub path: Option<String>,
+    /// 组件路径，menu 节点必填
     pub component_path: Option<String>,
+    /// 图标标识，可为空
     pub icon: Option<String>,
+    /// 排序值，不能为负
     pub sort: i32,
+    /// 绑定工具 id，button 节点必填
     pub tool_id: Option<i64>,
+    /// 附加元数据，须为对象
     pub meta: Option<Value>,
+    /// 状态：1 启用，0 停用
     pub status: i16,
 }
 
@@ -27,10 +38,12 @@ pub struct MenuService<'a> {
 }
 
 impl<'a> MenuService<'a> {
+    /// 绑定菜单与工具仓储。
     pub fn new(menus: &'a dyn MenuRepository, tools: &'a dyn ToolRepository) -> Self {
         Self { menus, tools }
     }
 
+    /// 菜单节点平铺清单，需菜单读取工具授权。
     pub async fn list(&self, caller: &CallerContext) -> Result<Vec<Menu>, AppError> {
         ensure_tool(caller, self.tools, "menu.list").await?;
         Ok(self.menus.list_menus().await?)
@@ -45,6 +58,7 @@ impl<'a> MenuService<'a> {
             .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))
     }
 
+    /// 新增菜单节点，校验父子关系与工具绑定。
     pub async fn create(
         &self,
         caller: &CallerContext,
@@ -55,6 +69,7 @@ impl<'a> MenuService<'a> {
         Ok(self.menus.create_menu(&input).await?)
     }
 
+    /// 编辑菜单节点，存在子节点时不可改节点类型。
     pub async fn update(
         &self,
         caller: &CallerContext,
@@ -83,6 +98,7 @@ impl<'a> MenuService<'a> {
             .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))
     }
 
+    /// 删除菜单节点，存在子节点时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "menu.delete").await?;
         if self.menus.find_menu(id).await?.is_none() {

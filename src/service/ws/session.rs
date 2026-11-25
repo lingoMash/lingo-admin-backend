@@ -45,11 +45,17 @@ pub(crate) enum Outbound {
 pub struct SessionContext {
     pub state: AppState,
     pub user_id: i64,
+    /// 应用状态共享句柄
     pub user_name: String,
+    /// 已认证的用户 id
     pub connection_id: String,
+    /// 用户名称，仅用于日志
     pub jti: String,
+    /// 本次连接的唯一标识
     pub token_version: i64,
+    /// 访问令牌 jti，用于撤销复核
     /// 访问令牌过期时间（秒）：连接不得存活超过签发它的令牌
+    /// 签发令牌时的账号版本
     pub token_exp: i64,
 }
 

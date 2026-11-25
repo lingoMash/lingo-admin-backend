@@ -61,6 +61,7 @@ pub struct PgStore {
 
 impl PgStore {
     pub fn new(pool: PgPool, ids: Arc<Snowflake>) -> Self {
+    /// 用连接池与 id 生成器构造数据访问实现。
         Self { pool, ids }
     }
 }

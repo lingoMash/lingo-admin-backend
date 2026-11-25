@@ -20,12 +20,14 @@ struct Entry {
 }
 
 impl MemoryCache {
+    /// 构造空缓存。
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// 读取并反序列化缓存值；键不存在或已过期返回 `None`。
     pub async fn get<T>(&self, key: &str) -> CacheResult<Option<T>>
     where
         T: DeserializeOwned + Send,
@@ -53,6 +55,7 @@ impl MemoryCache {
         }
     }
 
+    /// 序列化并写入缓存值，`ttl` 为零表示不过期。
     pub async fn set<T>(&self, key: &str, value: &T, ttl: Duration) -> CacheResult<()>
     where
         T: Serialize + Send + Sync,
@@ -73,6 +76,7 @@ impl MemoryCache {
         Ok(())
     }
 
+    /// 删除缓存键；键不存在视为成功。
     pub async fn delete(&self, key: &str) -> CacheResult<()> {
         let mut guard = self
             .inner
