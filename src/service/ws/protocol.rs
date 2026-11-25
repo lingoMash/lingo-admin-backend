@@ -341,6 +341,69 @@ pub struct ChatErrorPayload {
     pub message: String,
 }
 
+/// 增量类别：`chat.delta` 负载中的 `kind` 取值。
+pub mod delta_kind {
+    /// 正文增量
+    pub const CONTENT: &str = "content";
+    /// 推理增量
+    pub const REASONING: &str = "reasoning";
+    /// 模型请求调用工具
+    pub const TOOL_CALL: &str = "tool_call";
+    /// 工具执行结果
+    pub const TOOL_RESULT: &str = "tool_result";
+}
+
+/// 增量负载：正文与推理复用 `content`，工具事件额外带调用标识。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeltaPayload {
+    /// 会话 id，字符串化下发
+    pub conversation_id: String,
+    /// 增量类别，见 [`delta_kind`]
+    pub kind: &'static str,
+    /// 文本内容：正文、推理与工具结果共用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// 工具名，仅工具事件携带
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 工具调用 id，仅工具事件携带
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// 工具入参，仅工具调用携带
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
+}
+
+/// token 用量。
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsagePayload {
+    /// 输入 token 数
+    pub input: i64,
+    /// 输出 token 数
+    pub output: i64,
+    /// 总 token 数
+    pub total: i64,
+}
+
+/// 完成回执负载。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DonePayload {
+    /// 会话 id，字符串化下发
+    pub conversation_id: String,
+    /// 运行 id，字符串化下发
+    pub run_id: String,
+    /// 停止原因：completed / cancelled / max_steps 等
+    pub status: String,
+    /// 提供方结束原因；未知时省略
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    /// 本次运行的累计用量
+    pub usage: UsagePayload,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

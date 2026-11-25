@@ -122,3 +122,9 @@ capture_usage = true
 timeout_seconds = 60
 # 流式读取空闲超时（秒），不得大于总超时
 stream_read_timeout_seconds = 30
+# 单 run 最大 step 数（一次模型调用或一次工具执行各算一步）；0 表示不限
+max_steps = 24
+# 单 run 最大工具调用次数；0 表示不限
+max_tool_calls = 48
+# 单 run 输入 + 输出 token 上限；0 表示不限
+max_total_tokens = 200000

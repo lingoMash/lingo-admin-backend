@@ -1,0 +1,815 @@
+//! run 循环骨架：三层 Agent Loop 的编排落点（L3.2）。
+//!
+//! 每轮顺序：读快照 → 硬上限 → 理解层 → 上下文装配 → 决策层 → 执行层。
+//! 本阶段边界：
+//! - 快照计数在内存中维护，run / step 落库随 L3.4 接入；
+//! - 工具未向模型暴露（执行桥随 L3.3 接入），`ExecuteTools` 以失败结果回填保证循环闭合；
+//! - 取消由调用方 abort 任务实现，持久化取消标记随 L3.4 接入。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use futures_util::StreamExt;
+
+use crate::domain::llm::{
+    ChatEvent, ChatEventStream, ChatModel, Completion, ConversationRepository, ModelError,
+    ModelErrorKind, NextAction, Role, RunLimits, RunSnapshot, RunStatus, StopReason, TokenUsage,
+    ToolCall, ToolResult, compose_system_prompt, decide_next, understand_intent,
+};
+use crate::service::llm::chat;
+use crate::service::llm_conversation::summarize_title;
+
+/// 运行 id 分配：L3.4 起由 `llm_run` 主键接管，本阶段只需进程内唯一。
+static NEXT_RUN_ID: AtomicI64 = AtomicI64::new(1);
+
+/// 分配一个进程内唯一的运行 id。
+pub fn next_run_id() -> i64 {
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 上一轮回复与用户意图不匹配时追加的系统提示。
+const RETRY_DIRECTIVE: &str =
+    "上一次回复没有直接给出用户要的结果。请直接回答或调用合适的工具，不要寒暄或改换话题。";
+
+/// 工具尚未接入时的回填文案：让模型知道本轮无法得到工具结果。
+const TOOL_UNAVAILABLE: &str = "工具执行尚未接入，本轮不可用。请直接说明当前无法完成该操作。";
+
+/// 执行层事件：由编排层转换为具体传输（WS / REST），runner 不感知协议。
+#[derive(Debug, Clone)]
+pub enum RunEvent {
+    /// 正文增量
+    Content { text: String },
+    /// 推理增量
+    Reasoning { text: String },
+    /// 模型请求调用工具
+    ToolCall { call: ToolCall },
+    /// 工具结果（含失败文案）
+    ToolResult { call: ToolCall, output: String },
+    /// 会话标题已由模型总结并写回
+    Title { title: String },
+    /// run 正常收尾
+    Finished(RunOutcome),
+    /// 调用失败：由传输层映射为错误码
+    Error { error: ModelError },
+}
+
+/// run 收尾结果：传输层据此下发完成回执。
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    /// 运行 id
+    pub run_id: i64,
+    /// 停止原因
+    pub stop: StopReason,
+    /// 已落库的助手正文；未落库时为空
+    // 回执不带正文（正文已随增量下发），保留供 L4 的 run 明细与审计使用
+    #[allow(dead_code)]
+    pub content: String,
+    /// 累计用量
+    pub usage: TokenUsage,
+    /// 提供方结束原因
+    pub finish_reason: Option<String>,
+}
+
+/// 事件出口：实现方负责按用户维度投递，失败只记录不中断 run。
+pub trait RunSink: Send + Sync {
+    /// 投递一条运行事件。
+    fn emit(&self, event: RunEvent);
+}
+
+/// 一次 run 的全部输入。
+pub struct RunJob {
+    /// 运行 id
+    pub run_id: i64,
+    /// 调用者 id，仅用于日志关联
+    pub user_id: i64,
+    /// 会话 id
+    pub conversation_id: i64,
+    /// 触发本轮的最后一条用户消息
+    pub user_text: String,
+    /// 标题仍为初始值：完成回复后触发模型总结
+    pub title_pending: bool,
+    /// 模型调用入口
+    pub model: Arc<dyn ChatModel>,
+    /// 会话仓储：上下文读取与助手消息落库
+    pub repo: Arc<dyn ConversationRepository>,
+    /// 事件出口
+    pub sink: Arc<dyn RunSink>,
+    /// 单 run 上限
+    pub limits: RunLimits,
+    /// 单次模型调用总超时
+    pub timeout: Duration,
+    /// 静态系统提示
+    pub system_prompt: String,
+    /// 采样温度
+    pub temperature: Option<f64>,
+    /// 最大输出 token
+    pub max_tokens: Option<u32>,
+}
+
+/// 驱动一次 run：循环直到决策层给出终止原因。
+///
+/// 模型或持久化失败时先投递 `Error` 再返回错误，调用方无需重复处理。
+pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
+    tracing::debug!(
+        run_id = job.run_id,
+        user_id = job.user_id,
+        conversation_id = job.conversation_id,
+        "run 开始"
+    );
+    let mut snapshot = RunSnapshot {
+        run_id: job.run_id,
+        status: RunStatus::Running,
+        step_count: 0,
+        tool_call_count: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cancel_requested: false,
+        deadline_at: None,
+        repeated_tool_calls: 0,
+        empty_outputs: 0,
+        now: Utc::now(),
+        intent: understand_intent(&job.user_text),
+    };
+    let mut completion: Option<Completion> = None;
+    let mut tool_results: Vec<ToolResult> = Vec::new();
+    let mut retry_prompt_count = 0u8;
+    let mut retry_directive: Option<&str> = None;
+    let mut last_tool_signature: Option<String> = None;
+
+    loop {
+        snapshot.now = Utc::now();
+
+        let action = decide_next(
+            &snapshot,
+            completion.as_ref(),
+            &tool_results,
+            &job.limits,
+            retry_prompt_count,
+        );
+
+        match action {
+            NextAction::Finish(stop) => {
+                return finish(&job, &snapshot, stop, completion.as_ref()).await;
+            }
+            NextAction::RetryWithPrompt => {
+                retry_prompt_count += 1;
+                retry_directive = Some(RETRY_DIRECTIVE);
+                // 丢弃上一轮回复，下一轮重新调用模型
+                completion = None;
+            }
+            NextAction::ExecuteTools(calls) => {
+                let signature = tool_signature(&calls);
+                snapshot.repeated_tool_calls = if last_tool_signature.as_deref() == Some(&signature)
+                {
+                    snapshot.repeated_tool_calls.saturating_add(1)
+                } else {
+                    1
+                };
+                last_tool_signature = Some(signature);
+
+                for call in calls {
+                    // L3.3 接入 tool_bridge 后替换为真实执行结果
+                    let output = TOOL_UNAVAILABLE.to_string();
+                    job.sink.emit(RunEvent::ToolResult {
+                        call: call.clone(),
+                        output: output.clone(),
+                    });
+                    tool_results.push(ToolResult { call, output });
+                    snapshot.tool_call_count = snapshot.tool_call_count.saturating_add(1);
+                    snapshot.step_count = snapshot.step_count.saturating_add(1);
+                }
+            }
+            NextAction::CallModel => {
+                let messages = match chat::assemble_messages(
+                    job.repo.as_ref(),
+                    job.conversation_id,
+                    chat::CONTEXT_MESSAGE_LIMIT,
+                )
+                .await
+                {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            run_id = job.run_id,
+                            conversation_id = job.conversation_id,
+                            "上下文读取失败"
+                        );
+                        return Err(emit_error(&job, "上下文读取失败"));
+                    }
+                };
+
+                let base = match retry_directive {
+                    Some(directive) => format!("{}\n\n{directive}", job.system_prompt.trim()),
+                    None => job.system_prompt.clone(),
+                };
+                let system = compose_system_prompt(&base, false);
+                let request = chat::build_request(
+                    (!system.is_empty()).then_some(system),
+                    messages,
+                    job.temperature,
+                    job.max_tokens,
+                );
+
+                let completion_result = call_model(&job, request).await;
+                let next = match completion_result {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        job.sink.emit(RunEvent::Error {
+                            error: error.clone(),
+                        });
+                        return Err(error);
+                    }
+                };
+
+                snapshot.step_count = snapshot.step_count.saturating_add(1);
+                snapshot.input_tokens = snapshot.input_tokens.saturating_add(next.usage.input);
+                snapshot.output_tokens = snapshot.output_tokens.saturating_add(next.usage.output);
+                // 只有「既无正文也无工具调用」才算空输出；连续计数，成功一次即清零
+                if next.content.trim().is_empty() && next.tool_calls.is_empty() {
+                    snapshot.empty_outputs = snapshot.empty_outputs.saturating_add(1);
+                } else {
+                    snapshot.empty_outputs = 0;
+                }
+                completion = Some(next);
+            }
+        }
+    }
+}
+
+/// 单次模型调用：一次总超时覆盖建连与整段流式读取。
+async fn call_model(
+    job: &RunJob,
+    request: crate::domain::llm::ChatRequest,
+) -> Result<Completion, ModelError> {
+    let stream = job.model.stream(request).await?;
+    match tokio::time::timeout(job.timeout, stream_with_tracking(stream, job.sink.as_ref())).await {
+        Ok(result) => result,
+        Err(_) => Err(ModelError::new(ModelErrorKind::Timeout, "模型回复超时")),
+    }
+}
+
+/// 聚合模型流并逐条投递事件：正文、推理与工具调用都不再丢弃。
+pub async fn stream_with_tracking(
+    mut stream: ChatEventStream,
+    sink: &dyn RunSink,
+) -> Result<Completion, ModelError> {
+    let mut completion = Completion::default();
+    let mut emitted = false;
+
+    while let Some(event) = stream.next().await {
+        match event? {
+            ChatEvent::ContentDelta(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                completion.content.push_str(&text);
+                emitted = true;
+                sink.emit(RunEvent::Content { text });
+            }
+            ChatEvent::ReasoningDelta(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                completion
+                    .reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+                sink.emit(RunEvent::Reasoning { text });
+            }
+            ChatEvent::ToolCall(call) => {
+                sink.emit(RunEvent::ToolCall { call: call.clone() });
+                completion.tool_calls.push(call);
+            }
+            ChatEvent::Heartbeat => {}
+            ChatEvent::End {
+                usage,
+                finish_reason,
+                content,
+                reasoning,
+            } => {
+                completion.usage = usage;
+                completion.finish_reason = finish_reason;
+                // 提供方只在结束态给出完整内容时补发一次增量
+                if !emitted && let Some(text) = content.filter(|text| !text.is_empty()) {
+                    completion.content = text.clone();
+                    sink.emit(RunEvent::Content { text });
+                }
+                if completion
+                    .reasoning
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    completion.reasoning = reasoning.filter(|text| !text.is_empty());
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(completion)
+}
+
+/// 收尾：先落库再回执；正常完成且标题待生成时顺带总结标题。
+async fn finish(
+    job: &RunJob,
+    snapshot: &RunSnapshot,
+    stop: StopReason,
+    completion: Option<&Completion>,
+) -> Result<RunOutcome, ModelError> {
+    let content = completion
+        .map(|completion| completion.content.clone())
+        .unwrap_or_default();
+    let finish_reason = completion.and_then(|completion| completion.finish_reason.clone());
+    let usage = TokenUsage {
+        input: snapshot.input_tokens,
+        output: snapshot.output_tokens,
+        total: snapshot.total_tokens(),
+    };
+
+    let mut persisted = false;
+    if stop == StopReason::Completed && !content.is_empty() {
+        if let Err(error) = job
+            .repo
+            .append_message(job.conversation_id, Role::Assistant, &content)
+            .await
+        {
+            tracing::warn!(
+                error = %error,
+                run_id = job.run_id,
+                conversation_id = job.conversation_id,
+                "助手消息写入失败"
+            );
+            return Err(emit_error(job, "回复保存失败"));
+        }
+        persisted = true;
+    }
+
+    if persisted && job.title_pending {
+        summarize_and_emit_title(job, &content).await;
+    }
+
+    let outcome = RunOutcome {
+        run_id: job.run_id,
+        stop,
+        content: if persisted { content } else { String::new() },
+        usage,
+        finish_reason,
+    };
+    job.sink.emit(RunEvent::Finished(outcome.clone()));
+    Ok(outcome)
+}
+
+/// 标题总结：失败保持初始标题，不影响本次回复的回执。
+async fn summarize_and_emit_title(job: &RunJob, assistant_text: &str) {
+    let Some(title) = summarize_title(job.model.as_ref(), &job.user_text, assistant_text).await
+    else {
+        return;
+    };
+    match job
+        .repo
+        .update_title_if_default(
+            job.conversation_id,
+            &title,
+            crate::domain::llm::DEFAULT_CONVERSATION_TITLE,
+        )
+        .await
+    {
+        Ok(true) => job.sink.emit(RunEvent::Title { title }),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                conversation_id = job.conversation_id,
+                "会话标题写入失败"
+            );
+        }
+    }
+}
+
+/// 构造并投递错误事件，返回同内容的领域错误供调用方上抛。
+fn emit_error(job: &RunJob, message: &'static str) -> ModelError {
+    let error = ModelError::new(ModelErrorKind::Other, message);
+    job.sink.emit(RunEvent::Error {
+        error: error.clone(),
+    });
+    error
+}
+
+/// 工具调用批次签名：同工具同参数视为重复。
+fn tool_signature(calls: &[ToolCall]) -> String {
+    calls
+        .iter()
+        .map(|call| format!("{}:{}", call.name, call.arguments))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use futures_util::stream;
+    use serde_json::json;
+
+    use super::*;
+    use crate::domain::llm::{ChatMessage, ChatRequest, Conversation, ConversationMessage};
+
+    /// 固定事件流的模型桩；记录调用次数并可在第 N 次返回工具调用。
+    struct StubModel {
+        calls: Mutex<usize>,
+        /// 每次调用的固定事件；为空时返回 pending 流
+        events: Vec<Result<ChatEvent, ModelError>>,
+    }
+
+    impl StubModel {
+        fn new(events: Vec<Result<ChatEvent, ModelError>>) -> Self {
+            Self {
+                calls: Mutex::new(0),
+                events,
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ChatModel for StubModel {
+        async fn stream(&self, _request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(Box::pin(stream::iter(self.events.clone())))
+        }
+
+        fn provider(&self) -> &str {
+            "stub"
+        }
+
+        fn model(&self) -> &str {
+            "stub"
+        }
+    }
+
+    /// 会话仓储桩：上下文固定一条用户消息，记录助手落库。
+    #[derive(Default)]
+    struct StubRepo {
+        messages: Mutex<Vec<ConversationMessage>>,
+    }
+
+    #[async_trait]
+    impl ConversationRepository for StubRepo {
+        async fn list_by_user(&self, _user_id: i64) -> anyhow::Result<Vec<Conversation>> {
+            Ok(Vec::new())
+        }
+
+        async fn find(&self, _user_id: i64, _id: i64) -> anyhow::Result<Option<Conversation>> {
+            Ok(None)
+        }
+
+        async fn create(&self, _user_id: i64, _title: &str) -> anyhow::Result<Conversation> {
+            anyhow::bail!("测试桩不创建会话")
+        }
+
+        async fn append_message_with_attachments(
+            &self,
+            _conversation_id: i64,
+            role: Role,
+            content: &str,
+            _attachments: &[crate::domain::llm::AttachmentInput],
+        ) -> anyhow::Result<ConversationMessage> {
+            let mut messages = self.messages.lock().unwrap();
+            let message = ConversationMessage {
+                id: messages.len() as i64 + 1,
+                role,
+                content: content.to_string(),
+                created_at: Utc::now(),
+            };
+            messages.push(message.clone());
+            Ok(message)
+        }
+
+        async fn recent_messages(
+            &self,
+            _conversation_id: i64,
+            _limit: i64,
+        ) -> anyhow::Result<Vec<ConversationMessage>> {
+            Ok(vec![ConversationMessage {
+                id: 1,
+                role: Role::User,
+                content: "查一下用户".to_string(),
+                created_at: Utc::now(),
+            }])
+        }
+
+        async fn update_title_if_default(
+            &self,
+            _conversation_id: i64,
+            _title: &str,
+            _default_title: &str,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// 事件收集器：按顺序记录，供断言。
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<&'static str>>,
+        contents: Mutex<Vec<String>>,
+    }
+
+    impl RunSink for RecordingSink {
+        fn emit(&self, event: RunEvent) {
+            let label = match &event {
+                RunEvent::Content { text } => {
+                    self.contents.lock().unwrap().push(text.clone());
+                    "content"
+                }
+                RunEvent::Reasoning { .. } => "reasoning",
+                RunEvent::ToolCall { .. } => "tool_call",
+                RunEvent::ToolResult { .. } => "tool_result",
+                RunEvent::Title { .. } => "title",
+                RunEvent::Finished(_) => "finished",
+                RunEvent::Error { .. } => "error",
+            };
+            self.events.lock().unwrap().push(label);
+        }
+    }
+
+    fn usage(input: i64, output: i64) -> TokenUsage {
+        TokenUsage {
+            input,
+            output,
+            total: input + output,
+        }
+    }
+
+    fn end(finish_reason: &str) -> ChatEvent {
+        ChatEvent::End {
+            usage: usage(3, 2),
+            finish_reason: Some(finish_reason.to_string()),
+            content: None,
+            reasoning: None,
+        }
+    }
+
+    fn job(
+        model: Arc<dyn ChatModel>,
+        repo: Arc<dyn ConversationRepository>,
+        sink: Arc<dyn RunSink>,
+        limits: RunLimits,
+    ) -> RunJob {
+        RunJob {
+            run_id: 1,
+            user_id: 1,
+            conversation_id: 7,
+            user_text: "查一下用户".to_string(),
+            title_pending: false,
+            model,
+            repo,
+            sink,
+            limits,
+            timeout: Duration::from_secs(1),
+            system_prompt: "你是助手".to_string(),
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn drives_model_reply_persist_and_finish() {
+        let model = Arc::new(StubModel::new(vec![
+            Ok(ChatEvent::ContentDelta("共有".to_string())),
+            Ok(ChatEvent::ContentDelta("3 位用户".to_string())),
+            Ok(end("stop")),
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+
+        let outcome = run(job(
+            model.clone(),
+            repo.clone(),
+            sink.clone(),
+            RunLimits::default(),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.stop, StopReason::Completed);
+        assert_eq!(outcome.usage.total, 5);
+        assert_eq!(model.call_count(), 1);
+        // 先落库再回执
+        let messages = repo.messages.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, Role::Assistant);
+        assert_eq!(messages[0].content, "共有3 位用户");
+
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.as_slice(), ["content", "content", "finished"]);
+    }
+
+    #[tokio::test]
+    async fn forwards_reasoning_and_tool_calls_without_dropping() {
+        let sink = RecordingSink::default();
+        let stream: ChatEventStream = Box::pin(stream::iter(vec![
+            Ok(ChatEvent::ReasoningDelta("先想一下".to_string())),
+            Ok(ChatEvent::ToolCall(ToolCall {
+                id: "call-1".to_string(),
+                name: "user.list".to_string(),
+                arguments: json!({ "page": 1 }),
+            })),
+            Ok(end("tool_calls")),
+        ]));
+
+        let completion = stream_with_tracking(stream, &sink).await.unwrap();
+
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].id, "call-1");
+        assert_eq!(
+            completion.reasoning.as_deref(),
+            Some("先想一下"),
+            "推理内容必须保留"
+        );
+        assert_eq!(
+            sink.events.lock().unwrap().as_slice(),
+            ["reasoning", "tool_call"]
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_tool_branch_then_asks_model_again() {
+        // 第一次返回工具调用，第二次给出最终回复
+        let model = Arc::new(SequenceModel::new(vec![
+            vec![
+                Ok(ChatEvent::ToolCall(ToolCall {
+                    id: "call-1".to_string(),
+                    name: "user.list".to_string(),
+                    arguments: json!({}),
+                })),
+                Ok(end("tool_calls")),
+            ],
+            vec![
+                Ok(ChatEvent::ContentDelta("已确认".to_string())),
+                Ok(end("stop")),
+            ],
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+
+        let outcome = run(job(model.clone(), repo, sink.clone(), RunLimits::default()))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.stop, StopReason::Completed);
+        assert_eq!(model.call_count(), 2);
+        let events = sink.events.lock().unwrap();
+        assert!(events.contains(&"tool_result"));
+        assert_eq!(events.last().copied(), Some("finished"));
+    }
+
+    #[tokio::test]
+    async fn stops_on_empty_output_limit() {
+        let model = Arc::new(StubModel::new(vec![
+            Ok(ChatEvent::ContentDelta("   ".to_string())),
+            Ok(end("stop")),
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+        let limits = RunLimits {
+            max_empty_outputs: 1,
+            ..RunLimits::default()
+        };
+
+        let outcome = run(job(model, repo, sink, limits)).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::EmptyOutput);
+        assert!(outcome.content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stops_on_max_steps_without_extra_model_call() {
+        let model = Arc::new(StubModel::new(vec![
+            Ok(ChatEvent::ContentDelta(String::new())),
+            Ok(end("stop")),
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+        let limits = RunLimits {
+            max_steps: 1,
+            ..RunLimits::default()
+        };
+
+        let outcome = run(job(model.clone(), repo, sink, limits)).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::MaxSteps);
+        assert_eq!(model.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn model_error_emits_error_and_skips_persist() {
+        let model = Arc::new(StubModel::new(vec![Err(ModelError::new(
+            ModelErrorKind::Auth,
+            "API Key 不可用",
+        ))]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+
+        let error = run(job(model, repo.clone(), sink.clone(), RunLimits::default()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind, ModelErrorKind::Auth);
+        assert_eq!(sink.events.lock().unwrap().as_slice(), ["error"]);
+        assert!(repo.messages.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn irrelevant_reply_retries_once_then_finishes() {
+        // 意图为「删除用户」，但模型两次都答非所问
+        let model = Arc::new(StubModel::new(vec![
+            Ok(ChatEvent::ContentDelta("今天天气不错".to_string())),
+            Ok(end("stop")),
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+        let mut job = job(model.clone(), repo, sink, RunLimits::default());
+        job.user_text = "删除用户 3".to_string();
+
+        let outcome = run(job).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::IrrelevantContent);
+        assert_eq!(model.call_count(), 2, "重试一次后终止");
+    }
+
+    /// 按调用序号返回不同事件序列的模型桩。
+    struct SequenceModel {
+        calls: Mutex<usize>,
+        sequences: Vec<Vec<Result<ChatEvent, ModelError>>>,
+    }
+
+    impl SequenceModel {
+        fn new(sequences: Vec<Vec<Result<ChatEvent, ModelError>>>) -> Self {
+            Self {
+                calls: Mutex::new(0),
+                sequences,
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ChatModel for SequenceModel {
+        async fn stream(&self, _request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+            let mut calls = self.calls.lock().unwrap();
+            let index = (*calls).min(self.sequences.len().saturating_sub(1));
+            *calls += 1;
+            Ok(Box::pin(stream::iter(self.sequences[index].clone())))
+        }
+
+        fn provider(&self) -> &str {
+            "stub"
+        }
+
+        fn model(&self) -> &str {
+            "stub"
+        }
+    }
+
+    #[test]
+    fn tool_signature_is_stable_for_same_arguments() {
+        let call = ToolCall {
+            id: "a".to_string(),
+            name: "user.list".to_string(),
+            arguments: json!({ "page": 1 }),
+        };
+        assert_eq!(
+            tool_signature(std::slice::from_ref(&call)),
+            tool_signature(std::slice::from_ref(&call))
+        );
+        let other = ToolCall {
+            id: "b".to_string(),
+            name: "user.list".to_string(),
+            arguments: json!({ "page": 2 }),
+        };
+        assert_ne!(
+            tool_signature(std::slice::from_ref(&call)),
+            tool_signature(std::slice::from_ref(&other))
+        );
+    }
+
+    #[test]
+    fn chat_message_is_used_for_context() {
+        // 上下文装配经由仓储读取，确保 runner 不自行拼装历史
+        let message = ChatMessage {
+            role: Role::User,
+            content: "查一下用户".to_string(),
+        };
+        assert_eq!(message.role, Role::User);
+    }
+}

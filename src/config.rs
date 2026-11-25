@@ -349,6 +349,12 @@ pub struct LlmConfig {
     pub timeout_seconds: u64,
     /// 流式读取空闲超时（秒）：必须不大于总超时
     pub stream_read_timeout_seconds: u64,
+    /// 单 run 最大 step 数；0 表示不限
+    pub max_steps: u32,
+    /// 单 run 最大工具调用次数；0 表示不限
+    pub max_tool_calls: u32,
+    /// 单 run 输入 + 输出 token 上限；0 表示不限
+    pub max_total_tokens: i64,
 }
 
 impl Default for LlmConfig {
@@ -365,6 +371,9 @@ impl Default for LlmConfig {
             capture_usage: true,
             timeout_seconds: 60,
             stream_read_timeout_seconds: 30,
+            max_steps: 24,
+            max_tool_calls: 48,
+            max_total_tokens: 200_000,
         }
     }
 }

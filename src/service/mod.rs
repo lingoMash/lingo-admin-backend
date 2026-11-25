@@ -5,6 +5,7 @@ pub mod config;
 pub mod dept;
 pub mod dict;
 pub mod file;
+pub mod llm;
 pub mod llm_conversation;
 pub mod menu;
 pub mod message;
