@@ -1,0 +1,37 @@
+//! LLM 领域契约：模型调用端口、会话仓储、运行状态机与理解层纯函数。
+//!
+//! 分层约束：`api → service → domain ← infra`。本模块不依赖数据库、网络与框架运行时，
+//! 纯函数（决策、意图、暴露面）可直接单测。文件按关注点拆分：
+//! `model`（模型与消息）、`conversation`（会话模型）、`repo`（仓储端口）、
+//! `run`（状态机与决策）、`intent`（理解层）、`tool`（工具暴露面）。
+
+// 模型适配器由 llm-genai feature 决定：未启用时领域契约暂无构造方。
+#![cfg_attr(not(feature = "llm-genai"), allow(dead_code))]
+// 对外契约在 L3.2 接线前，部分条目仓内暂无调用方；重导出即为公开面，不按未使用处理。
+#![allow(unused_imports)]
+
+mod conversation;
+mod intent;
+mod model;
+mod repo;
+mod run;
+mod tool;
+
+pub use conversation::{
+    Conversation, ConversationMessage, DEFAULT_CONVERSATION_TITLE, MAX_ATTACHMENT_NAME_CHARS,
+    MAX_TITLE_CHARS, MessageAttachment,
+};
+pub use intent::{
+    IntentHint, IntentKind, Relevance, TOOL_DATA_SAFETY_NOTICE, compose_system_prompt,
+    is_relevant_completion, understand_intent,
+};
+pub use model::{
+    ChatEvent, ChatEventStream, ChatMessage, ChatModel, ChatRequest, Completion, ModelError,
+    ModelErrorKind, Role, TokenUsage, ToolCall, collect,
+};
+pub use repo::{AttachmentInput, ConversationRepository};
+pub use run::{
+    NextAction, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult, decide_next,
+    should_stop,
+};
+pub use tool::{RiskPolicy, ToolDef, ToolRisk, classify_risk, exposed_tools};

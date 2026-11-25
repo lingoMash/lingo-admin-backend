@@ -1,23 +1,14 @@
-// 模型适配器由 llm-genai feature 决定：未启用时领域契约暂无构造方。
-#![cfg_attr(not(feature = "llm-genai"), allow(dead_code))]
+//! 模型调用契约：消息、事件、用量、错误与 `ChatModel` 端口。
+//!
+//! 只承载与提供方无关的字段；协议差异由 `infra/llm` 的适配器负责。
 
 use std::fmt;
 use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-
-/// 会话初始标题：模型总结成功前保持该值。
-pub const DEFAULT_CONVERSATION_TITLE: &str = "新对话";
-
-/// 生成的标题字符上限。
-pub const MAX_TITLE_CHARS: usize = 24;
-
-/// 附件展示名称的最大字符数：超出截断，避免长文件名撑破界面与上下文。
-pub const MAX_ATTACHMENT_NAME_CHARS: usize = 120;
 
 /// 对话角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +82,7 @@ pub struct TokenUsage {
 }
 
 /// 模型返回的工具调用。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     /// 提供方生成的调用 id，回传结果时需原样带上
     pub id: String,
@@ -150,130 +141,6 @@ pub trait ChatModel: Send + Sync {
 
     /// 默认模型名。
     fn model(&self) -> &str;
-}
-
-/// 对话会话：归属单个用户，标题可被模型总结覆盖。
-#[derive(Debug, Clone)]
-pub struct Conversation {
-    /// 会话 id
-    pub id: i64,
-    /// 会话标题
-    pub title: String,
-    /// 最后一条消息的时间
-    pub last_message_at: DateTime<Utc>,
-}
-
-/// 会话消息：按 seq 升序排列。
-#[derive(Debug, Clone)]
-pub struct ConversationMessage {
-    /// 消息 id
-    pub id: i64,
-    /// 消息角色
-    pub role: Role,
-    /// 消息正文
-    pub content: String,
-    /// 消息创建时间
-    pub created_at: DateTime<Utc>,
-}
-
-/// 消息附件：只记录文件 id 与展示快照，字节保存在对象存储。
-// 行结构按表列完整映射；id、sort、created_at 暂未进入当前展示链路，保留以对齐持久化字段
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct MessageAttachment {
-    /// 附件 id
-    pub id: i64,
-    /// 所属消息 id
-    pub message_id: i64,
-    /// 关联的文件 id
-    pub file_id: i64,
-    /// 展示快照中的文件名
-    pub name: String,
-    /// 展示快照中的内容类型
-    pub mime: Option<String>,
-    /// 展示快照中的字节数
-    pub size: i64,
-    /// 文件夹内相对路径，仅用于展示，不参与任何路径语义
-    pub path: Option<String>,
-    /// 客户端上传顺序
-    pub sort: i32,
-    /// 同一次批量 / 文件夹上传分组
-    pub batch_id: Option<i64>,
-    /// 附件创建时间
-    pub created_at: DateTime<Utc>,
-}
-
-/// 附件写入参数：名称、类型与大小取自文件记录快照。
-#[derive(Debug, Clone)]
-pub struct AttachmentInput {
-    /// 关联的文件 id
-    pub file_id: i64,
-    /// 文件名快照
-    pub name: String,
-    /// 内容类型快照
-    pub mime: Option<String>,
-    /// 字节数快照
-    pub size: i64,
-    /// 文件夹内相对路径，仅用于展示
-    pub path: Option<String>,
-}
-
-/// 会话与消息仓储：读取始终限定调用者，避免越权访问他人会话。
-#[async_trait]
-pub trait ConversationRepository: Send + Sync {
-    /// 调用者名下的会话，按最后消息时间倒序。
-    async fn list_by_user(&self, user_id: i64) -> anyhow::Result<Vec<Conversation>>;
-
-    /// 按 id 读取会话，并校验归属。
-    async fn find(&self, user_id: i64, id: i64) -> anyhow::Result<Option<Conversation>>;
-
-    /// 新建会话，标题取初始值。
-    async fn create(&self, user_id: i64, title: &str) -> anyhow::Result<Conversation>;
-
-    /// 追加消息并推进会话的最后消息时间；seq 在会话行上原子自增。
-    ///
-    /// 默认实现转发到带附件的写入方法，保持无附件调用方的签名不变。
-    async fn append_message(
-        &self,
-        conversation_id: i64,
-        role: Role,
-        content: &str,
-    ) -> anyhow::Result<ConversationMessage> {
-        self.append_message_with_attachments(conversation_id, role, content, &[])
-            .await
-    }
-
-    /// 同一事务内写入消息与附件：任一步失败整体回滚，不允许出现「消息落了、附件没落」。
-    async fn append_message_with_attachments(
-        &self,
-        conversation_id: i64,
-        role: Role,
-        content: &str,
-        attachments: &[AttachmentInput],
-    ) -> anyhow::Result<ConversationMessage>;
-
-    /// 按消息 id 批量读取附件，避免历史回显时 N+1 查询。
-    async fn list_attachments_by_message_ids(
-        &self,
-        _message_ids: &[i64],
-    ) -> anyhow::Result<Vec<MessageAttachment>> {
-        Ok(Vec::new())
-    }
-
-    /// 最近 N 条消息，按 seq 升序返回。
-    async fn recent_messages(
-        &self,
-        conversation_id: i64,
-        limit: i64,
-    ) -> anyhow::Result<Vec<ConversationMessage>>;
-
-    /// 仅当标题仍为初始值时覆盖；返回是否命中。
-    async fn update_title_if_default(
-        &self,
-        conversation_id: i64,
-        title: &str,
-        default_title: &str,
-    ) -> anyhow::Result<bool>;
 }
 
 /// 模型错误分类：供上层决定重试、降级或直接返回。
@@ -426,5 +293,13 @@ mod tests {
     fn role_serializes_lowercase() {
         assert_eq!(serde_json::to_value(Role::User).unwrap(), "user");
         assert_eq!(serde_json::to_value(Role::Assistant).unwrap(), "assistant");
+    }
+
+    #[test]
+    fn role_round_trips_through_db_values() {
+        for role in [Role::System, Role::User, Role::Assistant, Role::Tool] {
+            assert_eq!(Role::from_db(role.as_str()), Some(role));
+        }
+        assert_eq!(Role::from_db("unknown"), None);
     }
 }
