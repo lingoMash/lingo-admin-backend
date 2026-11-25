@@ -27,6 +27,8 @@ pub struct MemoryInput {
     pub content: String,
     /// 记忆类别
     pub kind: MemoryKind,
+    /// 作用域：用户级跨会话，会话级只在本会话生效
+    pub scope: MemoryScopeKind,
     /// 重要度 1-5
     pub importance: u8,
 }
@@ -88,20 +90,30 @@ impl MemoryService {
         render_memory_block(memories)
     }
 
-    /// 写入一条用户级记忆，并按作用域上限淘汰旧记录。
+    /// 写入一条记忆，并按同一作用域的上限淘汰旧记录。
     pub async fn save(
         &self,
         user_id: i64,
+        conversation_id: i64,
         source_message_id: Option<i64>,
         input: MemoryInput,
     ) -> anyhow::Result<MemoryRecord> {
+        let scope_id = match input.scope {
+            MemoryScopeKind::User => user_id,
+            MemoryScopeKind::Conversation => {
+                if conversation_id <= 0 {
+                    anyhow::bail!("会话级记忆缺少有效会话");
+                }
+                conversation_id
+            }
+        };
         let expires_at = (self.config.default_ttl_days > 0)
             .then(|| Utc::now() + chrono::Duration::days(i64::from(self.config.default_ttl_days)));
         let record = self
             .repo
             .insert(NewMemory {
-                scope_kind: MemoryScopeKind::User,
-                scope_id: user_id,
+                scope_kind: input.scope,
+                scope_id,
                 kind: input.kind,
                 content: input.content,
                 source_message_id,
@@ -109,13 +121,18 @@ impl MemoryService {
                 expires_at,
             })
             .await?;
-        // 超出保留上限时删除最旧记录：失败不影响本次写入
+        // 超出保留上限时删除同作用域最旧记录：失败不影响本次写入
         if let Err(error) = self
             .repo
-            .prune_scope(MemoryScopeKind::User, user_id, self.config.max_per_scope)
+            .prune_scope(input.scope, scope_id, self.config.max_per_scope)
             .await
         {
-            tracing::warn!(error = %error, user_id, "记忆保留策略执行失败");
+            tracing::warn!(
+                error = %error,
+                scope_kind = input.scope.as_str(),
+                scope_id,
+                "记忆保留策略执行失败"
+            );
         }
         Ok(record)
     }
@@ -189,7 +206,12 @@ impl MemoryPort for SessionMemory {
 impl MemoryWriter for SessionMemory {
     async fn save(&self, input: MemoryInput) -> anyhow::Result<MemoryRecord> {
         self.service
-            .save(self.user_id, self.source_message_id, input)
+            .save(
+                self.user_id,
+                self.conversation_id,
+                self.source_message_id,
+                input,
+            )
             .await
     }
 }
@@ -212,6 +234,11 @@ pub fn save_tool_def() -> ToolDef {
                     "type": "string",
                     "enum": ["fact", "preference"],
                     "description": "记忆类别，默认 fact"
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["user", "conversation"],
+                    "description": "作用域：user 跨会话生效（默认），conversation 只在本会话生效"
                 },
                 "importance": {
                     "type": "integer",
@@ -313,10 +340,12 @@ mod tests {
         service
             .save(
                 7,
+                21,
                 Some(11),
                 MemoryInput {
                     content: "用户偏好简体中文".to_string(),
                     kind: MemoryKind::Preference,
+                    scope: MemoryScopeKind::User,
                     importance: 4,
                 },
             )
@@ -327,6 +356,61 @@ mod tests {
         let block = service.recall(7, Some(99), "请用中文回答").await.unwrap();
         assert_eq!(block.len(), 1);
         assert_eq!(block[0].source_message_id, Some(11));
+    }
+
+    #[tokio::test]
+    async fn conversation_memories_stay_in_their_conversation() {
+        let repo = Arc::new(StubMemoryRepo::default());
+        let service = service(repo.clone());
+        service
+            .save(
+                7,
+                21,
+                Some(11),
+                MemoryInput {
+                    content: "本会话约定只输出表格".to_string(),
+                    kind: MemoryKind::Fact,
+                    scope: MemoryScopeKind::Conversation,
+                    importance: 3,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 同一会话可召回
+        let same = service.recall(7, Some(21), "输出表格").await.unwrap();
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].scope_kind, MemoryScopeKind::Conversation);
+        assert_eq!(same[0].scope_id, 21);
+
+        // 其它会话不可召回，且未污染用户级作用域
+        assert!(
+            service
+                .recall(7, Some(22), "输出表格")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_scope_requires_valid_conversation() {
+        let repo = Arc::new(StubMemoryRepo::default());
+        let service = service(repo);
+        let result = service
+            .save(
+                7,
+                0,
+                None,
+                MemoryInput {
+                    content: "无会话的临时记忆".to_string(),
+                    kind: MemoryKind::Fact,
+                    scope: MemoryScopeKind::Conversation,
+                    importance: 3,
+                },
+            )
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

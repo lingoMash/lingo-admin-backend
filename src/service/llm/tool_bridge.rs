@@ -15,7 +15,8 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::cache::Cache;
 use crate::domain::llm::{
-    MemoryKind, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk, classify_risk, exposed_tools,
+    MemoryKind, MemoryScopeKind, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk,
+    classify_risk, exposed_tools,
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
@@ -293,6 +294,10 @@ impl ToolBridge {
             Some("preference") => MemoryKind::Preference,
             _ => MemoryKind::Fact,
         };
+        let scope = match arguments.get("scope").and_then(Value::as_str) {
+            Some("conversation") => MemoryScopeKind::Conversation,
+            _ => MemoryScopeKind::User,
+        };
         let importance = arguments
             .get("importance")
             .and_then(Value::as_u64)
@@ -301,6 +306,7 @@ impl ToolBridge {
         let input = MemoryInput {
             content: content.to_string(),
             kind,
+            scope,
             importance,
         };
 
@@ -748,20 +754,22 @@ mod tests {
     /// 记忆写入桩：记录入参并回填固定 id。
     #[derive(Default)]
     struct StubMemory {
-        saved: Mutex<Vec<(String, MemoryKind, u8)>>,
+        saved: Mutex<Vec<(String, MemoryKind, MemoryScopeKind, u8)>>,
     }
 
     #[async_trait]
     impl MemoryWriter for StubMemory {
         async fn save(&self, input: MemoryInput) -> anyhow::Result<MemoryRecord> {
-            self.saved
-                .lock()
-                .unwrap()
-                .push((input.content.clone(), input.kind, input.importance));
+            self.saved.lock().unwrap().push((
+                input.content.clone(),
+                input.kind,
+                input.scope,
+                input.importance,
+            ));
             let now = chrono::Utc::now();
             Ok(MemoryRecord {
                 id: 9,
-                scope_kind: crate::domain::llm::MemoryScopeKind::User,
+                scope_kind: input.scope,
                 scope_id: 7,
                 kind: input.kind,
                 content: input.content,
@@ -809,7 +817,34 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].0, "用户偏好中文");
         assert_eq!(saved[0].1, MemoryKind::Preference);
-        assert_eq!(saved[0].2, 5, "重要度收敛到 1-5");
+        assert_eq!(saved[0].2, MemoryScopeKind::User, "缺省写入用户级");
+        assert_eq!(saved[0].3, 5, "重要度收敛到 1-5");
+    }
+
+    #[tokio::test]
+    async fn memory_tool_accepts_conversation_scope() {
+        let invoker = Arc::new(StubInvoker::default());
+        let memory = Arc::new(StubMemory::default());
+        let bridge = bridge(
+            Vec::new(),
+            Vec::new(),
+            invoker,
+            false,
+            ToolLimits::default(),
+        )
+        .with_memory(memory.clone());
+
+        let results = bridge
+            .execute(&[call(
+                MEMORY_SAVE_TOOL,
+                json!({ "content": "本会话约定只输出表格", "scope": "conversation" }),
+            )])
+            .await;
+        assert!(results[0].output.contains("\"saved\":true"));
+        let saved = memory.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].2, MemoryScopeKind::Conversation);
+        assert_eq!(saved[0].3, 3, "重要度缺省为 3");
     }
 
     #[tokio::test]
