@@ -203,6 +203,19 @@ impl RunSnapshot {
     }
 }
 
+/// step 落库后的累计计数：来自 run 行的权威值，用于覆盖内存快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunCounters {
+    /// 已完成 step 数
+    pub step_count: u32,
+    /// 已执行工具调用次数
+    pub tool_call_count: u32,
+    /// 累计输入 token
+    pub input_tokens: i64,
+    /// 累计输出 token
+    pub output_tokens: i64,
+}
+
 /// 已执行的工具结果：按 `call.id` 与模型给出的工具调用对应。
 #[derive(Debug, Clone)]
 pub struct ToolResult {

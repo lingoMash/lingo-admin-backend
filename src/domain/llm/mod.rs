@@ -3,7 +3,7 @@
 //! 分层约束：`api → service → domain ← infra`。本模块不依赖数据库、网络与框架运行时，
 //! 纯函数（决策、意图、暴露面）可直接单测。文件按关注点拆分：
 //! `model`（模型与消息）、`conversation`（会话模型）、`repo`（仓储端口）、
-//! `run`（状态机与决策）、`intent`（理解层）、`tool`（工具暴露面）。
+//! `run`（状态机与决策）、`run_repo`（运行与步骤仓储）、`intent`（理解层）、`tool`（工具暴露面）。
 
 // 模型适配器由 llm-genai feature 决定：未启用时领域契约暂无构造方。
 #![cfg_attr(not(feature = "llm-genai"), allow(dead_code))]
@@ -15,6 +15,7 @@ mod intent;
 mod model;
 mod repo;
 mod run;
+mod run_repo;
 mod tool;
 
 pub use conversation::{
@@ -31,7 +32,10 @@ pub use model::{
 };
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{
-    NextAction, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult, ToolRound,
-    decide_next, should_stop,
+    NextAction, RunCounters, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult,
+    ToolRound, decide_next, should_stop,
+};
+pub use run_repo::{
+    NewRun, RecoveredRun, RunRecord, RunRepository, StepInput, StoredStep, rebuild_from_steps,
 };
 pub use tool::{RiskPolicy, ToolDef, ToolRisk, classify_risk, exposed_tools};

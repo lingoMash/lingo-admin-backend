@@ -334,7 +334,7 @@ async fn handle_chat(
             Ok(())
         }
         chat::CANCEL => {
-            chat_session.cancel(request_id);
+            chat_session.cancel(request_id).await;
             Ok(())
         }
         chat::CONVERSATION_LIST => {

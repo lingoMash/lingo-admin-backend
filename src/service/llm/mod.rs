@@ -7,3 +7,4 @@ pub mod chat;
 pub mod policy;
 pub mod runner;
 pub mod tool_bridge;
+pub mod worker;

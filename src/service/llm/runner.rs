@@ -1,35 +1,30 @@
-//! run 循环骨架：三层 Agent Loop 的编排落点（L3.2）。
+//! run 循环骨架：三层 Agent Loop 的编排落点（L3.2 起）。
 //!
-//! 每轮顺序：读快照 → 硬上限 → 理解层 → 上下文装配 → 决策层 → 执行层。
+//! 每轮顺序：读库快照 → 硬上限 → 理解层 → 上下文装配 → 决策层 → 执行层。
 //! 本阶段边界：
-//! - 快照计数在内存中维护，run / step 落库随 L3.4 接入；
-//! - 工具未向模型暴露（执行桥随 L3.3 接入），`ExecuteTools` 以失败结果回填保证循环闭合；
-//! - 取消由调用方 abort 任务实现，持久化取消标记随 L3.4 接入。
+//! - run / step 落库与租约随 L3.4 接入，续跑时从已完成步骤还原工具轮次；
+//! - 取消以持久标记为准，同时保留传输层 abort 以立即打断流式读取；
+//! - 队列扫描与退避重试随 L4 接入。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
 
 use crate::domain::llm::{
     ChatEvent, ChatEventStream, ChatModel, Completion, ConversationRepository, ModelError,
-    ModelErrorKind, NextAction, Role, RunLimits, RunSnapshot, RunStatus, StopReason, TokenUsage,
-    ToolCall, ToolResult, ToolRound, compose_system_prompt, decide_next, understand_intent,
+    ModelErrorKind, NextAction, RecoveredRun, Role, RunCounters, RunLimits, RunRepository,
+    RunSnapshot, RunStatus, StepInput, StopReason, TokenUsage, ToolCall, ToolResult, ToolRound,
+    compose_system_prompt, decide_next, rebuild_from_steps, understand_intent,
 };
 use crate::service::access::CallerContext;
 use crate::service::llm::chat;
 use crate::service::llm::tool_bridge::ToolPort;
 use crate::service::llm_conversation::summarize_title;
 
-/// 运行 id 分配：L3.4 起由 `llm_run` 主键接管，本阶段只需进程内唯一。
-static NEXT_RUN_ID: AtomicI64 = AtomicI64::new(1);
-
-/// 分配一个进程内唯一的运行 id。
-pub fn next_run_id() -> i64 {
-    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
-}
+/// 租约时长：必须大于单步最长耗时，每个 step 完成后续租。
+pub const LEASE_SECONDS: i64 = 120;
 
 /// 上一轮回复与用户意图不匹配时追加的系统提示。
 const RETRY_DIRECTIVE: &str =
@@ -96,6 +91,10 @@ pub struct RunJob {
     pub model: Arc<dyn ChatModel>,
     /// 会话仓储：上下文读取与助手消息落库
     pub repo: Arc<dyn ConversationRepository>,
+    /// 运行仓储：为空时退化为纯内存模式（单测）
+    pub run_repo: Option<Arc<dyn RunRepository>>,
+    /// 租约持有者标识：同一 run 只允许一个执行者续租
+    pub worker_id: String,
     /// 事件出口
     pub sink: Arc<dyn RunSink>,
     /// 工具桥：为空时模型不可见任何工具，工具调用按不可用回填
@@ -146,8 +145,53 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
     let mut retry_directive: Option<&str> = None;
     let mut last_tool_signature: Option<String> = None;
 
+    // 落库模式：先接管 run（排队 → 执行 / 租约过期接管），再从已完成步骤还原状态
+    if let Some(repo) = job.run_repo.as_ref() {
+        let record = match repo.start(job.run_id, &job.worker_id, LEASE_SECONDS).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                tracing::debug!(run_id = job.run_id, "运行不可起跑，跳过");
+                return Err(emit_error(&job, "运行不可执行"));
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, run_id = job.run_id, "运行接管失败");
+                return Err(emit_error(&job, "运行接管失败"));
+            }
+        };
+        snapshot = record.snapshot(Utc::now(), understand_intent(&job.user_text));
+        let steps = match repo.steps(job.run_id).await {
+            Ok(steps) => steps,
+            Err(error) => {
+                tracing::warn!(error = %error, run_id = job.run_id, "已完成步骤读取失败，按新运行继续");
+                Vec::new()
+            }
+        };
+        let RecoveredRun {
+            completion: recovered_completion,
+            tool_results: recovered_results,
+            rounds: recovered_rounds,
+        } = rebuild_from_steps(&steps);
+        completion = recovered_completion;
+        tool_results = recovered_results;
+        rounds = recovered_rounds;
+    }
+
     loop {
         snapshot.now = Utc::now();
+
+        // 取消与状态以持久事实为准：每步刷新，重启后仍可见外部取消
+        if let Some(repo) = job.run_repo.as_ref() {
+            match repo.load(job.run_id).await {
+                Ok(Some(record)) => {
+                    snapshot.cancel_requested = record.cancel_requested;
+                    snapshot.status = record.status;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, run_id = job.run_id, "运行快照刷新失败");
+                }
+            }
+        }
 
         let action = decide_next(
             &snapshot,
@@ -196,10 +240,17 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                         output: result.output.clone(),
                     });
                     tool_results.push(result.clone());
-                    snapshot.tool_call_count = snapshot.tool_call_count.saturating_add(1);
-                    snapshot.step_count = snapshot.step_count.saturating_add(1);
+                    // 先执行后落 step：完成态才可续跑，崩溃时该调用会重试（L4 负责幂等收敛）
+                    match persist_step(&job, StepInput::tool_execute(result)).await {
+                        Some(counters) => apply_counters(&mut snapshot, counters),
+                        None => {
+                            snapshot.tool_call_count = snapshot.tool_call_count.saturating_add(1);
+                            snapshot.step_count = snapshot.step_count.saturating_add(1);
+                        }
+                    }
                 }
                 rounds.push(ToolRound { results });
+                renew_lease(&job).await;
             }
             NextAction::CallModel => {
                 let messages = match chat::assemble_messages(
@@ -217,6 +268,7 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                             conversation_id = job.conversation_id,
                             "上下文读取失败"
                         );
+                        fail_run(&job, "上下文读取失败").await;
                         return Err(emit_error(&job, "上下文读取失败"));
                     }
                 };
@@ -250,10 +302,17 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                     job.max_tokens,
                 );
 
-                let completion_result = call_model(&job, request).await;
-                let next = match completion_result {
+                let started = Instant::now();
+                let next = match call_model(&job, request).await {
                     Ok(completion) => completion,
                     Err(error) => {
+                        let latency = elapsed_ms(started);
+                        let _ = persist_step(
+                            &job,
+                            StepInput::model_failure(&error, job.model.model(), latency),
+                        )
+                        .await;
+                        fail_run(&job, &error.message).await;
                         job.sink.emit(RunEvent::Error {
                             error: error.clone(),
                         });
@@ -261,9 +320,23 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                     }
                 };
 
-                snapshot.step_count = snapshot.step_count.saturating_add(1);
-                snapshot.input_tokens = snapshot.input_tokens.saturating_add(next.usage.input);
-                snapshot.output_tokens = snapshot.output_tokens.saturating_add(next.usage.output);
+                let latency = elapsed_ms(started);
+                match persist_step(
+                    &job,
+                    StepInput::model_call(&next, job.model.model(), latency),
+                )
+                .await
+                {
+                    Some(counters) => apply_counters(&mut snapshot, counters),
+                    None => {
+                        snapshot.step_count = snapshot.step_count.saturating_add(1);
+                        snapshot.input_tokens =
+                            snapshot.input_tokens.saturating_add(next.usage.input);
+                        snapshot.output_tokens =
+                            snapshot.output_tokens.saturating_add(next.usage.output);
+                    }
+                }
+                renew_lease(&job).await;
                 // 只有「既无正文也无工具调用」才算空输出；连续计数，成功一次即清零
                 if next.content.trim().is_empty() && next.tool_calls.is_empty() {
                     snapshot.empty_outputs = snapshot.empty_outputs.saturating_add(1);
@@ -351,6 +424,9 @@ pub async fn stream_with_tracking(
 }
 
 /// 收尾：先落库再回执；正常完成且标题待生成时顺带总结标题。
+///
+/// 顺序为「助手消息 → run 终态 → Finished 事件」：崩溃落在消息与终态之间时，
+/// 续跑会重复追加同一条助手消息；工具副作用已由 step 幂等覆盖，消息去重随 L4 恢复策略处理。
 async fn finish(
     job: &RunJob,
     snapshot: &RunSnapshot,
@@ -380,6 +456,7 @@ async fn finish(
                 conversation_id = job.conversation_id,
                 "助手消息写入失败"
             );
+            fail_run(job, "回复保存失败").await;
             return Err(emit_error(job, "回复保存失败"));
         }
         persisted = true;
@@ -387,6 +464,19 @@ async fn finish(
 
     if persisted && job.title_pending {
         summarize_and_emit_title(job, &content).await;
+    }
+
+    // 终态落库先于回执：客户端看到 done 时 run 已可查询
+    if let Some(repo) = job.run_repo.as_ref() {
+        match repo.finish(job.run_id, stop).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(run_id = job.run_id, "运行已是终态，跳过收尾");
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, run_id = job.run_id, "运行收尾写入失败");
+            }
+        }
     }
 
     let outcome = RunOutcome {
@@ -434,6 +524,60 @@ fn emit_error(job: &RunJob, message: &'static str) -> ModelError {
         error: error.clone(),
     });
     error
+}
+
+/// 步骤落库：纯内存模式或写入失败返回 None，由调用方退回本地计数。
+async fn persist_step(job: &RunJob, step: StepInput) -> Option<RunCounters> {
+    let repo = job.run_repo.as_ref()?;
+    match repo.append_step(job.run_id, &step).await {
+        Ok(counters) => Some(counters),
+        Err(error) => {
+            tracing::warn!(error = %error, run_id = job.run_id, "步骤写入失败，按本地计数继续");
+            None
+        }
+    }
+}
+
+/// 用 run 行的权威计数覆盖快照。
+fn apply_counters(snapshot: &mut RunSnapshot, counters: RunCounters) {
+    snapshot.step_count = counters.step_count;
+    snapshot.tool_call_count = counters.tool_call_count;
+    snapshot.input_tokens = counters.input_tokens;
+    snapshot.output_tokens = counters.output_tokens;
+}
+
+/// 每步完成后续租；失败只记录，租约过期会被新实例接管。
+async fn renew_lease(job: &RunJob) {
+    let Some(repo) = job.run_repo.as_ref() else {
+        return;
+    };
+    match repo
+        .renew_lease(job.run_id, &job.worker_id, LEASE_SECONDS)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(run_id = job.run_id, "续租未命中：运行可能已被接管");
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, run_id = job.run_id, "续租失败");
+        }
+    }
+}
+
+/// 失败收尾：尽力把 run 置 failed，避免残留 running 等待租约过期。
+async fn fail_run(job: &RunJob, message: &str) {
+    let Some(repo) = job.run_repo.as_ref() else {
+        return;
+    };
+    if let Err(error) = repo.fail(job.run_id, message).await {
+        tracing::warn!(error = %error, run_id = job.run_id, "运行失败状态写入失败");
+    }
+}
+
+/// 单调时钟耗时换算为毫秒，避免系统时间跳变导致负数。
+fn elapsed_ms(started: Instant) -> i64 {
+    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
 /// 工具调用批次签名：同工具同参数视为重复。
@@ -626,6 +770,8 @@ mod tests {
             title_pending: false,
             model,
             repo,
+            run_repo: None,
+            worker_id: "test".to_string(),
             sink,
             bridge: None,
             caller: caller(),

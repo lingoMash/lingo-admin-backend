@@ -3,7 +3,7 @@
 //! 边界说明：
 //! - 会话与消息持久化在 `llm_conversation` / `llm_message`；
 //! - 多轮循环由 `service::llm::runner` 驱动，本模块只做协议适配与事件翻译；
-//! - 工具执行（L3.3）与 run 落库（L3.4）仍属后续阶段。
+//! - 工具执行（L3.3）与 run 落库（L3.4）已接入；队列扫描与恢复退避随 L4。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -23,12 +23,12 @@ use super::protocol::{
 use super::session::Outbound;
 use crate::domain::llm::{
     AttachmentInput, Conversation, DEFAULT_CONVERSATION_TITLE, MAX_ATTACHMENT_NAME_CHARS,
-    MessageAttachment, ModelError, ModelErrorKind, Role,
+    MessageAttachment, ModelError, ModelErrorKind, NewRun, Role,
 };
 use crate::service::access::{AccessService, CallerContext, ensure_tool};
 use crate::service::llm::chat as llm_chat;
 use crate::service::llm::policy;
-use crate::service::llm::runner::{RunEvent, RunJob, RunSink, next_run_id, run};
+use crate::service::llm::runner::{RunEvent, RunJob, RunSink, run};
 use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
 use crate::service::llm_conversation::ConversationService;
 use crate::service::translate;
@@ -58,6 +58,7 @@ pub struct ChatSession {
 /// 进行中的回复任务：用于互斥与取消。
 struct ActiveRun {
     request_id: String,
+    run_id: i64,
     handle: JoinHandle<()>,
 }
 
@@ -336,6 +337,29 @@ impl ChatSession {
             return;
         }
 
+        // run 先落库再起跑：step 与终态可查询，进程重启后可按过期租约续跑
+        let limits = llm_chat::run_limits(&self.state.config.llm);
+        let run_record = match self
+            .state
+            .repos
+            .runs
+            .create(NewRun {
+                conversation_id: conversation.id,
+                user_id: self.user_id,
+                max_steps: limits.max_steps,
+                max_tool_calls: limits.max_tool_calls,
+                deadline_at: None,
+            })
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(error = %error, conversation_id = conversation.id, "运行创建失败");
+                self.fail(&request_id, "chat_unavailable", "运行创建失败");
+                return;
+            }
+        };
+
         let started = Envelope::chat(
             chat::STARTED,
             json!(StartedPayload {
@@ -359,17 +383,19 @@ impl ChatSession {
             policy::tool_limits(&self.state.config.llm),
         ));
         let job = RunJob {
-            run_id: next_run_id(),
+            run_id: run_record.id,
             user_id: self.user_id,
             conversation_id: conversation.id,
             user_text: content,
             title_pending: conversation.title == DEFAULT_CONVERSATION_TITLE,
             model,
             repo: self.state.repos.conversations.clone(),
+            run_repo: Some(self.state.repos.runs.clone()),
+            worker_id: format!("ws-{}", run_record.id),
             sink,
             bridge: Some(bridge),
             caller,
-            limits: llm_chat::run_limits(&self.state.config.llm),
+            limits,
             timeout: Duration::from_secs(self.state.config.llm.timeout_seconds.max(1)),
             system_prompt: self.state.config.llm.system_prompt.clone(),
             temperature: self.state.config.llm.temperature,
@@ -381,11 +407,15 @@ impl ChatSession {
                 tracing::debug!(error = %error, "run 结束于错误");
             }
         });
-        self.active = Some(ActiveRun { request_id, handle });
+        self.active = Some(ActiveRun {
+            request_id,
+            run_id: run_record.id,
+            handle,
+        });
     }
 
     /// 取消进行中的回复；携带 `request_id` 时只取消匹配的请求。
-    pub fn cancel(&mut self, request_id: Option<String>) {
+    pub async fn cancel(&mut self, request_id: Option<String>) {
         self.reap_finished();
         let matched = self
             .active
@@ -397,6 +427,10 @@ impl ChatSession {
         let Some(run) = self.active.take() else {
             return;
         };
+        // 先写持久取消标记：即使任务已结束，恢复扫描也能看到取消意图
+        if let Err(error) = self.state.repos.runs.request_cancel(run.run_id).await {
+            tracing::warn!(error = %error, run_id = run.run_id, "取消标记写入失败");
+        }
         run.handle.abort();
         // 客户端点击取消时已本地标记；这里补一条协议闭环，避免多端状态不一致
         let error = Envelope::chat_error("cancelled", "已取消").with_request_id(run.request_id);

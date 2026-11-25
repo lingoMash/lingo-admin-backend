@@ -66,7 +66,8 @@ async fn main() -> anyhow::Result<()> {
         file_refs: store.clone(),
         storages: store.clone(),
         configs: store.clone(),
-        conversations: store,
+        conversations: store.clone(),
+        runs: store.clone(),
     });
     bootstrap::run(
         repos.users.as_ref(),
@@ -85,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
     let llm = build_llm(&config)?;
 
     let listen_addr = config.listen_addr();
-    let app = router::build(AppState::new(
+    let state = AppState::new(
         config,
         cache,
         bus,
@@ -95,7 +96,10 @@ async fn main() -> anyhow::Result<()> {
         captcha_backgrounds,
         ws_hub,
         llm,
-    ));
+    );
+    // 启动期恢复：领取排队中或租约过期的 run 续跑（周期扫描随 L4）
+    service::llm::worker::spawn_recovery(state.clone());
+    let app = router::build(state);
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("服务启动: http://{}", listen_addr);
