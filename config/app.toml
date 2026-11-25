@@ -128,3 +128,11 @@ max_steps = 24
 max_tool_calls = 48
 # 单 run 输入 + 输出 token 上限；0 表示不限
 max_total_tokens = 200000
+# 是否向模型暴露高危工具（delete / reset_password / grant / data_scope）；默认关闭且不执行
+expose_high_risk = false
+# 单个工具执行超时（秒），必须小于模型调用总超时
+tool_timeout_seconds = 20
+# 单个工具结果回填的字节上限，超出按字符边界截断
+tool_result_max_bytes = 16384
+# 一轮工具调用的最大并发数
+tool_concurrency = 4

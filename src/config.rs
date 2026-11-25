@@ -355,6 +355,16 @@ pub struct LlmConfig {
     pub max_tool_calls: u32,
     /// 单 run 输入 + 输出 token 上限；0 表示不限
     pub max_total_tokens: i64,
+    /// 是否向模型暴露高危工具（delete / reset_password / grant / data_scope）
+    ///
+    /// 默认关闭：高危工具不进入模型可见列表，即使模型拼出名字也不会执行。
+    pub expose_high_risk: bool,
+    /// 单个工具执行超时（秒）：必须小于模型调用总超时
+    pub tool_timeout_seconds: u64,
+    /// 单个工具结果回填的字节上限，超出按字符边界截断
+    pub tool_result_max_bytes: usize,
+    /// 一轮工具调用的最大并发数
+    pub tool_concurrency: usize,
 }
 
 impl Default for LlmConfig {
@@ -374,6 +384,10 @@ impl Default for LlmConfig {
             max_steps: 24,
             max_tool_calls: 48,
             max_total_tokens: 200_000,
+            expose_high_risk: false,
+            tool_timeout_seconds: 20,
+            tool_result_max_bytes: 16 * 1024,
+            tool_concurrency: 4,
         }
     }
 }
@@ -411,6 +425,18 @@ impl LlmConfig {
             && max_tokens == 0
         {
             anyhow::bail!("最大输出 token 必须大于 0：llm.max_tokens");
+        }
+        if self.tool_timeout_seconds == 0 {
+            anyhow::bail!("工具执行超时必须大于 0：llm.tool_timeout_seconds");
+        }
+        if self.tool_timeout_seconds >= self.timeout_seconds {
+            anyhow::bail!("工具执行超时必须小于模型调用总超时：llm.tool_timeout_seconds");
+        }
+        if self.tool_result_max_bytes == 0 {
+            anyhow::bail!("工具结果字节上限必须大于 0：llm.tool_result_max_bytes");
+        }
+        if self.tool_concurrency == 0 {
+            anyhow::bail!("工具并发数必须大于 0：llm.tool_concurrency");
         }
         Ok(())
     }

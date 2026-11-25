@@ -93,6 +93,8 @@ pub async fn test(
         }],
         temperature: None,
         max_tokens: None,
+        tools: Vec::new(),
+        rounds: Vec::new(),
     };
 
     let timeout = Duration::from_secs(state.config.llm.timeout_seconds.max(1));

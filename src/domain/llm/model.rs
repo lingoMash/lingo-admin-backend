@@ -10,6 +10,9 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
+use super::run::ToolRound;
+use super::tool::ToolDef;
+
 /// 对话角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +67,10 @@ pub struct ChatRequest {
     pub system: Option<String>,
     /// 对话消息列表，按时间顺序排列
     pub messages: Vec<ChatMessage>,
+    /// 模型可见的工具定义；空表示不启用工具调用
+    pub tools: Vec<ToolDef>,
+    /// 本次调用前已完成的工具轮次（assistant 调用 + tool 结果）
+    pub rounds: Vec<ToolRound>,
     /// 采样温度；None 时使用适配器默认值
     pub temperature: Option<f64>,
     /// 输出 token 上限；None 表示不限制

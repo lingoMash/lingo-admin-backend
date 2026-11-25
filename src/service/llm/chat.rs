@@ -3,7 +3,9 @@
 //! 系统提示只在此处合成：静态角色来自配置，工具安全声明与重试纠偏按运行期状态追加。
 
 use crate::config::LlmConfig;
-use crate::domain::llm::{ChatMessage, ChatRequest, ConversationRepository, RunLimits};
+use crate::domain::llm::{
+    ChatMessage, ChatRequest, ConversationRepository, RunLimits, ToolDef, ToolRound,
+};
 use crate::service::llm_conversation::ConversationService;
 
 /// 每次调用模型携带的最近消息条数。
@@ -24,6 +26,8 @@ pub async fn assemble_messages(
 pub fn build_request(
     system: Option<String>,
     messages: Vec<ChatMessage>,
+    tools: Vec<ToolDef>,
+    rounds: Vec<ToolRound>,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
 ) -> ChatRequest {
@@ -31,6 +35,8 @@ pub fn build_request(
         model: None,
         system,
         messages,
+        tools,
+        rounds,
         temperature,
         max_tokens,
     }
@@ -74,10 +80,19 @@ mod tests {
 
     #[test]
     fn request_uses_optional_fields_as_given() {
-        let request = build_request(Some("角色".into()), Vec::new(), Some(0.3), Some(64));
+        let request = build_request(
+            Some("角色".into()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(0.3),
+            Some(64),
+        );
         assert!(request.model.is_none());
         assert_eq!(request.system.as_deref(), Some("角色"));
         assert_eq!(request.temperature, Some(0.3));
         assert_eq!(request.max_tokens, Some(64));
+        assert!(request.tools.is_empty());
+        assert!(request.rounds.is_empty());
     }
 }

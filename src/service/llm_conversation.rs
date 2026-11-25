@@ -139,6 +139,8 @@ pub async fn summarize_title(
         }],
         temperature: Some(0.2),
         max_tokens: Some(64),
+        tools: Vec::new(),
+        rounds: Vec::new(),
     };
 
     let completion = match tokio::time::timeout(TITLE_TIMEOUT, async {

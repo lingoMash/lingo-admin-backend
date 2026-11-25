@@ -27,7 +27,9 @@ use crate::domain::llm::{
 };
 use crate::service::access::{AccessService, CallerContext, ensure_tool};
 use crate::service::llm::chat as llm_chat;
+use crate::service::llm::policy;
 use crate::service::llm::runner::{RunEvent, RunJob, RunSink, next_run_id, run};
+use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
 use crate::service::llm_conversation::ConversationService;
 use crate::service::translate;
 use crate::state::AppState;
@@ -349,6 +351,13 @@ impl ChatSession {
             request_id: request_id.clone(),
             conversation_id: conversation.id,
         });
+        let bridge: Arc<dyn ToolPort> = Arc::new(ToolBridge::new(
+            self.state.repos.tools.clone(),
+            Arc::new(GatewayInvoker::from_state(&self.state)),
+            caller.clone(),
+            policy::risk_policy(&self.state.config.llm),
+            policy::tool_limits(&self.state.config.llm),
+        ));
         let job = RunJob {
             run_id: next_run_id(),
             user_id: self.user_id,
@@ -358,6 +367,8 @@ impl ChatSession {
             model,
             repo: self.state.repos.conversations.clone(),
             sink,
+            bridge: Some(bridge),
+            caller,
             limits: llm_chat::run_limits(&self.state.config.llm),
             timeout: Duration::from_secs(self.state.config.llm.timeout_seconds.max(1)),
             system_prompt: self.state.config.llm.system_prompt.clone(),

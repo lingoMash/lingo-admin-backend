@@ -212,6 +212,16 @@ pub struct ToolResult {
     pub output: String,
 }
 
+/// 一次已完成的工具轮次：模型给出的调用与对应结果。
+///
+/// 用于在下一轮模型调用时还原 `assistant(tool_calls)` 与 `tool(response)` 消息，
+/// 不改变会话消息模型（`ChatMessage` 只承载角色与正文）。
+#[derive(Debug, Clone, Default)]
+pub struct ToolRound {
+    /// 本轮各调用的执行结果
+    pub results: Vec<ToolResult>,
+}
+
 /// 决策层四选一结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum NextAction {

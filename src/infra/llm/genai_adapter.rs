@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
 use genai::chat::{
-    ChatMessage as GenaiMessage, ChatOptions, ChatRequest as GenaiRequest, ChatStreamEvent,
+    ChatMessage as GenaiMessage, ChatOptions, ChatRequest as GenaiRequest, ChatRole,
+    ChatStreamEvent, MessageContent, Tool as GenaiTool, ToolResponse,
 };
 use genai::resolver::{AuthData, Endpoint};
 
@@ -135,20 +136,65 @@ impl ChatModel for GenaiModel {
 }
 
 /// 领域消息映射为 genai 消息；只使用提供方无关的构造函数。
+///
+/// 会话消息保持「角色 + 正文」；工具轮次单独追加为 `assistant(tool_calls)` 与
+/// `tool(tool_response)` 两类消息，保证 OpenAI / Anthropic / Gemini 能关联调用与结果。
 fn to_genai_request(request: ChatRequest) -> GenaiRequest {
+    let mut messages: Vec<GenaiMessage> = request
+        .messages
+        .into_iter()
+        .map(|ChatMessage { role, content }| match role {
+            Role::System => GenaiMessage::system(content),
+            Role::User => GenaiMessage::user(content),
+            Role::Assistant => GenaiMessage::assistant(content),
+            Role::Tool => GenaiMessage::tool(content),
+        })
+        .collect();
+
+    for round in request.rounds {
+        if round.results.is_empty() {
+            continue;
+        }
+        let calls = round
+            .results
+            .iter()
+            .map(|result| genai::chat::ToolCall {
+                call_id: result.call.id.clone(),
+                fn_name: result.call.name.clone(),
+                fn_arguments: result.call.arguments.clone(),
+                thought_signatures: None,
+            })
+            .collect();
+        messages.push(GenaiMessage::new(
+            ChatRole::Assistant,
+            MessageContent::from_tool_calls(calls),
+        ));
+        for result in round.results {
+            let response =
+                ToolResponse::new(result.call.id, result.output).with_fn_name(result.call.name);
+            messages.push(GenaiMessage::new(
+                ChatRole::Tool,
+                MessageContent::from_tool_responses(vec![response]),
+            ));
+        }
+    }
+
+    let tools = (!request.tools.is_empty()).then(|| {
+        request
+            .tools
+            .into_iter()
+            .map(|tool| {
+                GenaiTool::new(tool.name)
+                    .with_description(tool.description)
+                    .with_schema(tool.input_schema)
+            })
+            .collect()
+    });
+
     GenaiRequest {
         system: request.system,
-        messages: request
-            .messages
-            .into_iter()
-            .map(|ChatMessage { role, content }| match role {
-                Role::System => GenaiMessage::system(content),
-                Role::User => GenaiMessage::user(content),
-                Role::Assistant => GenaiMessage::assistant(content),
-                Role::Tool => GenaiMessage::tool(content),
-            })
-            .collect(),
-        tools: None,
+        messages,
+        tools,
         previous_response_id: None,
         store: None,
     }
@@ -279,6 +325,8 @@ mod tests {
             ],
             temperature: None,
             max_tokens: None,
+            tools: Vec::new(),
+            rounds: Vec::new(),
         };
 
         let mapped = to_genai_request(request);
@@ -288,6 +336,46 @@ mod tests {
         assert_eq!(mapped.messages[1].role, genai::chat::ChatRole::Assistant);
         assert_eq!(mapped.messages[2].role, genai::chat::ChatRole::Tool);
         assert!(mapped.tools.is_none());
+    }
+
+    #[test]
+    fn maps_tools_and_tool_rounds() {
+        use crate::domain::llm::{ToolDef, ToolResult, ToolRound};
+
+        let request = ChatRequest {
+            model: None,
+            system: None,
+            messages: vec![ChatMessage {
+                role: Role::User,
+                content: "查一下用户".to_string(),
+            }],
+            tools: vec![ToolDef {
+                name: "user.list".to_string(),
+                description: "用户列表".to_string(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            rounds: vec![ToolRound {
+                results: vec![ToolResult {
+                    call: ToolCall {
+                        id: "call-1".to_string(),
+                        name: "user.list".to_string(),
+                        arguments: serde_json::json!({ "page": 1 }),
+                    },
+                    output: "{\"total\":1}".to_string(),
+                }],
+            }],
+            temperature: None,
+            max_tokens: None,
+        };
+
+        let mapped = to_genai_request(request);
+        let tools = mapped.tools.expect("工具定义必须透传");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name.as_str(), "user.list");
+        // 1 条用户消息 + 1 条 assistant(tool_calls) + 1 条 tool(response)
+        assert_eq!(mapped.messages.len(), 3);
+        assert_eq!(mapped.messages[1].role, genai::chat::ChatRole::Assistant);
+        assert_eq!(mapped.messages[2].role, genai::chat::ChatRole::Tool);
     }
 
     #[test]

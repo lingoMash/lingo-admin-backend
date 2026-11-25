@@ -16,9 +16,11 @@ use futures_util::StreamExt;
 use crate::domain::llm::{
     ChatEvent, ChatEventStream, ChatModel, Completion, ConversationRepository, ModelError,
     ModelErrorKind, NextAction, Role, RunLimits, RunSnapshot, RunStatus, StopReason, TokenUsage,
-    ToolCall, ToolResult, compose_system_prompt, decide_next, understand_intent,
+    ToolCall, ToolResult, ToolRound, compose_system_prompt, decide_next, understand_intent,
 };
+use crate::service::access::CallerContext;
 use crate::service::llm::chat;
+use crate::service::llm::tool_bridge::ToolPort;
 use crate::service::llm_conversation::summarize_title;
 
 /// 运行 id 分配：L3.4 起由 `llm_run` 主键接管，本阶段只需进程内唯一。
@@ -96,6 +98,11 @@ pub struct RunJob {
     pub repo: Arc<dyn ConversationRepository>,
     /// 事件出口
     pub sink: Arc<dyn RunSink>,
+    /// 工具桥：为空时模型不可见任何工具，工具调用按不可用回填
+    pub bridge: Option<Arc<dyn ToolPort>>,
+    /// 调用者上下文：工具桥已绑定，保留供日志与审计关联
+    #[allow(dead_code)]
+    pub caller: CallerContext,
     /// 单 run 上限
     pub limits: RunLimits,
     /// 单次模型调用总超时
@@ -134,6 +141,7 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
     };
     let mut completion: Option<Completion> = None;
     let mut tool_results: Vec<ToolResult> = Vec::new();
+    let mut rounds: Vec<ToolRound> = Vec::new();
     let mut retry_prompt_count = 0u8;
     let mut retry_directive: Option<&str> = None;
     let mut last_tool_signature: Option<String> = None;
@@ -158,6 +166,7 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                 retry_directive = Some(RETRY_DIRECTIVE);
                 // 丢弃上一轮回复，下一轮重新调用模型
                 completion = None;
+                rounds.clear();
             }
             NextAction::ExecuteTools(calls) => {
                 let signature = tool_signature(&calls);
@@ -169,17 +178,28 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                 };
                 last_tool_signature = Some(signature);
 
-                for call in calls {
-                    // L3.3 接入 tool_bridge 后替换为真实执行结果
-                    let output = TOOL_UNAVAILABLE.to_string();
+                let results = match job.bridge.as_ref() {
+                    Some(bridge) => bridge.execute(&calls).await,
+                    None => calls
+                        .iter()
+                        .cloned()
+                        .map(|call| ToolResult {
+                            call,
+                            output: TOOL_UNAVAILABLE.to_string(),
+                        })
+                        .collect(),
+                };
+
+                for result in &results {
                     job.sink.emit(RunEvent::ToolResult {
-                        call: call.clone(),
-                        output: output.clone(),
+                        call: result.call.clone(),
+                        output: result.output.clone(),
                     });
-                    tool_results.push(ToolResult { call, output });
+                    tool_results.push(result.clone());
                     snapshot.tool_call_count = snapshot.tool_call_count.saturating_add(1);
                     snapshot.step_count = snapshot.step_count.saturating_add(1);
                 }
+                rounds.push(ToolRound { results });
             }
             NextAction::CallModel => {
                 let messages = match chat::assemble_messages(
@@ -205,10 +225,27 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
                     Some(directive) => format!("{}\n\n{directive}", job.system_prompt.trim()),
                     None => job.system_prompt.clone(),
                 };
-                let system = compose_system_prompt(&base, false);
+                let exposed = match job.bridge.as_ref() {
+                    Some(bridge) => match bridge.exposed().await {
+                        Ok(tools) => tools,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                run_id = job.run_id,
+                                "工具暴露集合读取失败，本轮按无工具继续"
+                            );
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                let has_tools = !exposed.is_empty();
+                let system = compose_system_prompt(&base, has_tools);
                 let request = chat::build_request(
                     (!system.is_empty()).then_some(system),
                     messages,
+                    exposed,
+                    rounds.clone(),
                     job.temperature,
                     job.max_tokens,
                 );
@@ -418,7 +455,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::domain::llm::{ChatMessage, ChatRequest, Conversation, ConversationMessage};
+    use crate::domain::llm::{
+        ChatMessage, ChatRequest, Conversation, ConversationMessage, ToolDef,
+    };
+    use crate::domain::scope::ScopeCondition;
+    use crate::service::access::CallerContext;
+    use crate::service::llm::tool_bridge::ToolPort;
 
     /// 固定事件流的模型桩；记录调用次数并可在第 N 次返回工具调用。
     struct StubModel {
@@ -559,6 +601,17 @@ mod tests {
         }
     }
 
+    fn caller() -> CallerContext {
+        CallerContext {
+            user_id: 1,
+            dept_id: Some(1),
+            is_super: false,
+            scope: ScopeCondition::SelfOnly { user_id: 1 },
+            dept_subtree: Some(vec![1]),
+            scope_rank: 1,
+        }
+    }
+
     fn job(
         model: Arc<dyn ChatModel>,
         repo: Arc<dyn ConversationRepository>,
@@ -574,6 +627,8 @@ mod tests {
             model,
             repo,
             sink,
+            bridge: None,
+            caller: caller(),
             limits,
             timeout: Duration::from_secs(1),
             system_prompt: "你是助手".to_string(),
@@ -674,6 +729,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exposes_tools_and_feeds_rounds_back_to_model() {
+        /// 工具端口桩：暴露一个工具并把调用回填为固定结果。
+        struct StubPort;
+
+        #[async_trait]
+        impl ToolPort for StubPort {
+            async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
+                Ok(vec![ToolDef {
+                    name: "user.list".to_string(),
+                    description: "用户列表".to_string(),
+                    input_schema: json!({ "type": "object" }),
+                }])
+            }
+
+            async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult> {
+                calls
+                    .iter()
+                    .cloned()
+                    .map(|call| ToolResult {
+                        call,
+                        output: "{\"total\":2}".to_string(),
+                    })
+                    .collect()
+            }
+        }
+
+        let model = Arc::new(SequenceModel::new(vec![
+            vec![
+                Ok(ChatEvent::ToolCall(ToolCall {
+                    id: "call-1".to_string(),
+                    name: "user.list".to_string(),
+                    arguments: json!({}),
+                })),
+                Ok(end("tool_calls")),
+            ],
+            vec![
+                Ok(ChatEvent::ContentDelta("共有 2 位用户".to_string())),
+                Ok(end("stop")),
+            ],
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+        let mut job = job(model.clone(), repo, sink, RunLimits::default());
+        job.bridge = Some(Arc::new(StubPort));
+
+        let outcome = run(job).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::Completed);
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tools.len(), 1, "首轮就应向模型暴露工具");
+        assert!(requests[0].rounds.is_empty());
+        assert_eq!(requests[1].rounds.len(), 1, "工具轮次需在下一轮回填");
+        assert_eq!(requests[1].rounds[0].results[0].output, "{\"total\":2}");
+    }
+
+    #[tokio::test]
     async fn stops_on_empty_output_limit() {
         let model = Arc::new(StubModel::new(vec![
             Ok(ChatEvent::ContentDelta("   ".to_string())),
@@ -748,6 +860,7 @@ mod tests {
     struct SequenceModel {
         calls: Mutex<usize>,
         sequences: Vec<Vec<Result<ChatEvent, ModelError>>>,
+        requests: Mutex<Vec<ChatRequest>>,
     }
 
     impl SequenceModel {
@@ -755,17 +868,23 @@ mod tests {
             Self {
                 calls: Mutex::new(0),
                 sequences,
+                requests: Mutex::new(Vec::new()),
             }
         }
 
         fn call_count(&self) -> usize {
             *self.calls.lock().unwrap()
         }
+
+        fn requests(&self) -> Vec<ChatRequest> {
+            self.requests.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
     impl ChatModel for SequenceModel {
-        async fn stream(&self, _request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+        async fn stream(&self, request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+            self.requests.lock().unwrap().push(request);
             let mut calls = self.calls.lock().unwrap();
             let index = (*calls).min(self.sequences.len().saturating_sub(1));
             *calls += 1;

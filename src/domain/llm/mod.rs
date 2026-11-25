@@ -31,7 +31,7 @@ pub use model::{
 };
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{
-    NextAction, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult, decide_next,
-    should_stop,
+    NextAction, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult, ToolRound,
+    decide_next, should_stop,
 };
 pub use tool::{RiskPolicy, ToolDef, ToolRisk, classify_risk, exposed_tools};

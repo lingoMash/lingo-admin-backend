@@ -4,4 +4,6 @@
 //! runner 只产出 [`runner::RunEvent`]，由传输层决定如何下发。
 
 pub mod chat;
+pub mod policy;
 pub mod runner;
+pub mod tool_bridge;
