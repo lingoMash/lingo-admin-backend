@@ -136,3 +136,19 @@ tool_timeout_seconds = 20
 tool_result_max_bytes = 16384
 # 一轮工具调用的最大并发数
 tool_concurrency = 4
+
+[llm.worker]
+# 同时执行的 run 上限；超出的 run 留在 queued 排队等待
+concurrency = 5
+# 空闲轮询间隔（毫秒）；连续空轮询时指数放大到 max_poll_interval_ms
+poll_interval_ms = 800
+max_poll_interval_ms = 5000
+# 租约过期扫描间隔（秒）
+recover_interval_secs = 30
+# 租约时长（秒）；必须覆盖单次模型调用总超时
+lease_seconds = 120
+# 单 run 最大领取次数，超过即死信（不再重试）
+max_attempts = 3
+# 租约过期后的指数退避：base * 2^(attempt-1)，不超过 max
+backoff_base_secs = 5
+backoff_max_secs = 60

@@ -23,9 +23,6 @@ use crate::service::llm::chat;
 use crate::service::llm::tool_bridge::ToolPort;
 use crate::service::llm_conversation::summarize_title;
 
-/// 租约时长：必须大于单步最长耗时，每个 step 完成后续租。
-pub const LEASE_SECONDS: i64 = 120;
-
 /// 上一轮回复与用户意图不匹配时追加的系统提示。
 const RETRY_DIRECTIVE: &str =
     "上一次回复没有直接给出用户要的结果。请直接回答或调用合适的工具，不要寒暄或改换话题。";
@@ -95,6 +92,8 @@ pub struct RunJob {
     pub run_repo: Option<Arc<dyn RunRepository>>,
     /// 租约持有者标识：同一 run 只允许一个执行者续租
     pub worker_id: String,
+    /// 租约时长（秒）：必须大于单步最长耗时
+    pub lease_seconds: i64,
     /// 事件出口
     pub sink: Arc<dyn RunSink>,
     /// 工具桥：为空时模型不可见任何工具，工具调用按不可用回填
@@ -147,7 +146,10 @@ pub async fn run(job: RunJob) -> Result<RunOutcome, ModelError> {
 
     // 落库模式：先接管 run（排队 → 执行 / 租约过期接管），再从已完成步骤还原状态
     if let Some(repo) = job.run_repo.as_ref() {
-        let record = match repo.start(job.run_id, &job.worker_id, LEASE_SECONDS).await {
+        let record = match repo
+            .start(job.run_id, &job.worker_id, job.lease_seconds)
+            .await
+        {
             Ok(Some(record)) => record,
             Ok(None) => {
                 tracing::debug!(run_id = job.run_id, "运行不可起跑，跳过");
@@ -552,7 +554,7 @@ async fn renew_lease(job: &RunJob) {
         return;
     };
     match repo
-        .renew_lease(job.run_id, &job.worker_id, LEASE_SECONDS)
+        .renew_lease(job.run_id, &job.worker_id, job.lease_seconds)
         .await
     {
         Ok(true) => {}
@@ -772,6 +774,7 @@ mod tests {
             repo,
             run_repo: None,
             worker_id: "test".to_string(),
+            lease_seconds: 60,
             sink,
             bridge: None,
             caller: caller(),

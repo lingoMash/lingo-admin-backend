@@ -365,6 +365,8 @@ pub struct LlmConfig {
     pub tool_result_max_bytes: usize,
     /// 一轮工具调用的最大并发数
     pub tool_concurrency: usize,
+    /// 队列 worker：并发上限、轮询节奏、恢复与重试
+    pub worker: LlmWorkerConfig,
 }
 
 impl Default for LlmConfig {
@@ -388,6 +390,7 @@ impl Default for LlmConfig {
             tool_timeout_seconds: 20,
             tool_result_max_bytes: 16 * 1024,
             tool_concurrency: 4,
+            worker: LlmWorkerConfig::default(),
         }
     }
 }
@@ -437,6 +440,75 @@ impl LlmConfig {
         }
         if self.tool_concurrency == 0 {
             anyhow::bail!("工具并发数必须大于 0：llm.tool_concurrency");
+        }
+        self.worker.validate()?;
+        Ok(())
+    }
+}
+
+/// 队列 worker 配置：run 表即队列，沙箱内并发与重试节奏。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmWorkerConfig {
+    /// 同时执行的 run 上限
+    pub concurrency: usize,
+    /// 空闲轮询间隔（毫秒）
+    pub poll_interval_ms: u64,
+    /// 连续空轮询后的最大间隔（毫秒）
+    pub max_poll_interval_ms: u64,
+    /// 租约过期扫描间隔（秒）
+    pub recover_interval_secs: u64,
+    /// 租约时长（秒）：必须覆盖单次模型调用总超时
+    pub lease_seconds: i64,
+    /// 单 run 最大领取次数，超过即死信
+    pub max_attempts: u32,
+    /// 指数退避基数（秒）
+    pub backoff_base_secs: u64,
+    /// 指数退避上限（秒）
+    pub backoff_max_secs: u64,
+}
+
+impl Default for LlmWorkerConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 5,
+            poll_interval_ms: 800,
+            max_poll_interval_ms: 5_000,
+            recover_interval_secs: 30,
+            lease_seconds: 120,
+            max_attempts: 3,
+            backoff_base_secs: 5,
+            backoff_max_secs: 60,
+        }
+    }
+}
+
+impl LlmWorkerConfig {
+    /// 启动期校验：并发与重试边界必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.concurrency == 0 {
+            anyhow::bail!("run 并发上限必须大于 0：llm.worker.concurrency");
+        }
+        if self.poll_interval_ms == 0 {
+            anyhow::bail!("队列轮询间隔必须大于 0：llm.worker.poll_interval_ms");
+        }
+        if self.max_poll_interval_ms < self.poll_interval_ms {
+            anyhow::bail!("队列最大轮询间隔不得小于基础间隔：llm.worker.max_poll_interval_ms");
+        }
+        if self.recover_interval_secs == 0 {
+            anyhow::bail!("租约扫描间隔必须大于 0：llm.worker.recover_interval_secs");
+        }
+        if self.lease_seconds <= 0 {
+            anyhow::bail!("租约时长必须大于 0：llm.worker.lease_seconds");
+        }
+        if self.max_attempts == 0 {
+            anyhow::bail!("最大领取次数必须大于 0：llm.worker.max_attempts");
+        }
+        if self.backoff_base_secs == 0 {
+            anyhow::bail!("退避基数必须大于 0：llm.worker.backoff_base_secs");
+        }
+        if self.backoff_max_secs < self.backoff_base_secs {
+            anyhow::bail!("退避上限不得小于基数：llm.worker.backoff_max_secs");
         }
         Ok(())
     }

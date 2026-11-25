@@ -337,19 +337,26 @@ impl ChatSession {
             return;
         }
 
-        // run 先落库再起跑：step 与终态可查询，进程重启后可按过期租约续跑
+        // run 直接以 running 落库再起跑：worker 不会把在线请求的首次执行当队列任务抢走
         let limits = llm_chat::run_limits(&self.state.config.llm);
+        let worker_id = format!("ws-{}", self.user_id);
+        let lease_seconds = self.state.config.llm.worker.lease_seconds;
         let run_record = match self
             .state
             .repos
             .runs
-            .create(NewRun {
-                conversation_id: conversation.id,
-                user_id: self.user_id,
-                max_steps: limits.max_steps,
-                max_tool_calls: limits.max_tool_calls,
-                deadline_at: None,
-            })
+            .create_running(
+                NewRun {
+                    conversation_id: conversation.id,
+                    user_id: self.user_id,
+                    max_steps: limits.max_steps,
+                    max_tool_calls: limits.max_tool_calls,
+                    max_attempts: self.state.config.llm.worker.max_attempts,
+                    deadline_at: None,
+                },
+                &worker_id,
+                lease_seconds,
+            )
             .await
         {
             Ok(record) => record,
@@ -391,7 +398,8 @@ impl ChatSession {
             model,
             repo: self.state.repos.conversations.clone(),
             run_repo: Some(self.state.repos.runs.clone()),
-            worker_id: format!("ws-{}", run_record.id),
+            worker_id,
+            lease_seconds,
             sink,
             bridge: Some(bridge),
             caller,
@@ -401,7 +409,12 @@ impl ChatSession {
             temperature: self.state.config.llm.temperature,
             max_tokens: self.state.config.llm.max_tokens,
         };
+        let semaphore = self.state.llm_semaphore.clone();
         let handle = tokio::spawn(async move {
+            // 并发闸门与 worker 共用：超过上限时先在许可队列等待，不占用会话读循环
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
             // 错误已由 runner 通过 sink 投递，这里只留排障日志
             if let Err(error) = run(job).await {
                 tracing::debug!(error = %error, "run 结束于错误");

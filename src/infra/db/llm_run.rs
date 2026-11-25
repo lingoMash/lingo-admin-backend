@@ -98,48 +98,23 @@ impl TryFrom<StepRow> for StoredStep {
     }
 }
 
-#[async_trait]
-impl RunRepository for PgStore {
-    async fn create(&self, input: NewRun) -> anyhow::Result<RunRecord> {
-        let id = self.ids.next_id()?;
-        let row = sqlx::query_as::<_, RunRow>(&format!(
-            "INSERT INTO llm_run (id, conversation_id, user_id, max_steps, max_tool_calls, deadline_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING {RUN_COLUMNS}"
-        ))
-        .bind(id)
-        .bind(input.conversation_id)
-        .bind(input.user_id)
-        .bind(i32::try_from(input.max_steps).unwrap_or(i32::MAX))
-        .bind(i32::try_from(input.max_tool_calls).unwrap_or(i32::MAX))
-        .bind(input.deadline_at)
-        .fetch_one(&self.pool)
-        .await?;
-        row.try_into()
-    }
-
-    async fn load(&self, run_id: i64) -> anyhow::Result<Option<RunRecord>> {
-        let row = sqlx::query_as::<_, RunRow>(&format!(
-            "SELECT {RUN_COLUMNS} FROM llm_run WHERE id = $1"
-        ))
-        .bind(run_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
-    }
-
-    async fn claim(
+impl PgStore {
+    /// 领取排队 run：`FOR UPDATE SKIP LOCKED` 保证同一条 run 只被一个执行者拿到。
+    ///
+    /// `retries_only` 为真时只命中 `attempt > 0`：周期 worker 不碰在线请求刚建好、
+    /// 尚未自行起跑的首次执行，避免与直驱执行抢跑。
+    async fn claim_inner(
         &self,
         owner: &str,
         limit: i64,
         lease_seconds: i64,
+        retries_only: bool,
     ) -> anyhow::Result<Vec<RunRecord>> {
-        // 排队中或租约已过期（进程被强杀后由新实例接管）
+        let attempt_filter = if retries_only { "AND attempt > 0" } else { "" };
         let rows = sqlx::query_as::<_, RunRow>(&format!(
             "WITH claimed AS (
                  SELECT id FROM llm_run
-                 WHERE (status = 'queued' AND run_after <= now())
-                    OR (status = 'running' AND lease_until IS NOT NULL AND lease_until < now())
+                 WHERE status = 'queued' AND run_after <= now() {attempt_filter}
                  ORDER BY run_after, id
                  FOR UPDATE SKIP LOCKED
                  LIMIT $2
@@ -166,6 +141,135 @@ impl RunRepository for PgStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+}
+
+#[async_trait]
+impl RunRepository for PgStore {
+    async fn create(&self, input: NewRun) -> anyhow::Result<RunRecord> {
+        let id = self.ids.next_id()?;
+        let row = sqlx::query_as::<_, RunRow>(&format!(
+            "INSERT INTO llm_run
+                 (id, conversation_id, user_id, max_steps, max_tool_calls, max_attempts, deadline_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING {RUN_COLUMNS}"
+        ))
+        .bind(id)
+        .bind(input.conversation_id)
+        .bind(input.user_id)
+        .bind(i32::try_from(input.max_steps).unwrap_or(i32::MAX))
+        .bind(i32::try_from(input.max_tool_calls).unwrap_or(i32::MAX))
+        .bind(i32::try_from(input.max_attempts).unwrap_or(i32::MAX))
+        .bind(input.deadline_at)
+        .fetch_one(&self.pool)
+        .await?;
+        row.try_into()
+    }
+
+    async fn create_running(
+        &self,
+        input: NewRun,
+        owner: &str,
+        lease_seconds: i64,
+    ) -> anyhow::Result<RunRecord> {
+        let id = self.ids.next_id()?;
+        let row = sqlx::query_as::<_, RunRow>(&format!(
+            "INSERT INTO llm_run
+                 (id, conversation_id, user_id, status, max_steps, max_tool_calls, max_attempts,
+                  deadline_at, lease_owner, lease_until, attempt)
+             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8,
+                     now() + ($9::bigint * interval '1 second'), 1)
+             RETURNING {RUN_COLUMNS}"
+        ))
+        .bind(id)
+        .bind(input.conversation_id)
+        .bind(input.user_id)
+        .bind(i32::try_from(input.max_steps).unwrap_or(i32::MAX))
+        .bind(i32::try_from(input.max_tool_calls).unwrap_or(i32::MAX))
+        .bind(i32::try_from(input.max_attempts).unwrap_or(i32::MAX))
+        .bind(input.deadline_at)
+        .bind(owner)
+        .bind(lease_seconds)
+        .fetch_one(&self.pool)
+        .await?;
+        row.try_into()
+    }
+
+    async fn load(&self, run_id: i64) -> anyhow::Result<Option<RunRecord>> {
+        let row = sqlx::query_as::<_, RunRow>(&format!(
+            "SELECT {RUN_COLUMNS} FROM llm_run WHERE id = $1"
+        ))
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn claim(
+        &self,
+        owner: &str,
+        limit: i64,
+        lease_seconds: i64,
+    ) -> anyhow::Result<Vec<RunRecord>> {
+        self.claim_inner(owner, limit, lease_seconds, false).await
+    }
+
+    async fn claim_retries(
+        &self,
+        owner: &str,
+        limit: i64,
+        lease_seconds: i64,
+    ) -> anyhow::Result<Vec<RunRecord>> {
+        self.claim_inner(owner, limit, lease_seconds, true).await
+    }
+
+    async fn reschedule_expired(
+        &self,
+        backoff_base_secs: u64,
+        backoff_max_secs: u64,
+    ) -> anyhow::Result<u64> {
+        // attempt 越大退避越久：base * 2^(attempt-1)，封顶 max；死信已先行剔除
+        let result = sqlx::query(
+            "UPDATE llm_run
+             SET status = 'queued',
+                 lease_owner = NULL,
+                 lease_until = NULL,
+                 run_after = now() + (
+                     LEAST($1::float8 * power(2, GREATEST(attempt - 1, 0)), $2::float8)
+                     * interval '1 second'
+                 ),
+                 last_error = '租约过期，重新排队',
+                 version = version + 1,
+                 updated_at = now()
+             WHERE status = 'running'
+               AND lease_until IS NOT NULL
+               AND lease_until < now()
+               AND attempt < max_attempts",
+        )
+        .bind(backoff_base_secs as f64)
+        .bind(backoff_max_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn dead_letter_exhausted(&self) -> anyhow::Result<u64> {
+        let result = sqlx::query(
+            "UPDATE llm_run
+             SET status = 'failed',
+                 last_error = '超过最大重试次数，进入死信',
+                 lease_owner = NULL,
+                 lease_until = NULL,
+                 version = version + 1,
+                 updated_at = now()
+             WHERE status = 'running'
+               AND lease_until IS NOT NULL
+               AND lease_until < now()
+               AND attempt >= max_attempts",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     async fn start(
@@ -363,6 +467,7 @@ mod pg_tests {
                 user_id: user,
                 max_steps: 24,
                 max_tool_calls: 48,
+                max_attempts: 3,
                 deadline_at: None,
             })
             .await
@@ -452,7 +557,7 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn expired_lease_is_claimed_by_new_owner() {
+    async fn expired_lease_is_rescheduled_with_backoff_then_claimed() {
         let _guard = CLAIM_LOCK.lock().await;
         let Some(pool) = test_db::connect().await else {
             return;
@@ -472,14 +577,143 @@ mod pg_tests {
             .await
             .unwrap();
 
+        store.reschedule_expired(5, 60).await.unwrap();
+        let rescheduled = store.load(run_id).await.unwrap().unwrap();
+        assert_eq!(rescheduled.status, RunStatus::Queued);
+        assert_eq!(rescheduled.attempt, 1, "回收不增加领取次数");
+
+        // 退避未到期时重试领取不命中
         let second = format!("second-{run_id}");
-        let reclaimed = store.claim(&second, 10_000, 60).await.unwrap();
+        let early = store.claim_retries(&second, 10_000, 60).await.unwrap();
+        assert!(!early.iter().any(|record| record.id == run_id));
+
+        // 模拟退避到期后由新持有者领取
+        sqlx::query("UPDATE llm_run SET run_after = now() - interval '1 second' WHERE id = $1")
+            .bind(run_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let reclaimed = store.claim_retries(&second, 10_000, 60).await.unwrap();
         let record = reclaimed
             .iter()
             .find(|record| record.id == run_id)
-            .expect("租约过期的运行应被新持有者领取");
+            .expect("退避到期的重试运行应被领取");
         assert_eq!(record.attempt, 2);
         assert_eq!(record.status, RunStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn exhausted_run_is_dead_lettered() {
+        let _guard = CLAIM_LOCK.lock().await;
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool, ids.clone());
+        let run_id = seed_run(&store, &ids).await;
+
+        // 领取次数达到上限且租约过期
+        sqlx::query(
+            "UPDATE llm_run
+             SET status = 'running', attempt = max_attempts,
+                 lease_owner = 'dead', lease_until = now() - interval '1 second'
+             WHERE id = $1",
+        )
+        .bind(run_id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        store.dead_letter_exhausted().await.unwrap();
+        let dead = store.load(run_id).await.unwrap().unwrap();
+        assert_eq!(dead.status, RunStatus::Failed);
+
+        // 死信不再被回收或领取
+        store.reschedule_expired(5, 60).await.unwrap();
+        let claimed = store.claim_retries("retry", 10_000, 60).await.unwrap();
+        assert!(!claimed.iter().any(|record| record.id == run_id));
+    }
+
+    #[tokio::test]
+    async fn backoff_grows_exponentially_with_cap() {
+        let _guard = CLAIM_LOCK.lock().await;
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool, ids.clone());
+        let run_id = seed_run(&store, &ids).await;
+
+        // attempt = 10 时 base * 2^9 远超上限，应封顶到 60s（上限放宽避免先判死信）
+        sqlx::query(
+            "UPDATE llm_run
+             SET status = 'running', attempt = 10, max_attempts = 20,
+                 lease_owner = 'slow', lease_until = now() - interval '1 second'
+             WHERE id = $1",
+        )
+        .bind(run_id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        store.reschedule_expired(5, 60).await.unwrap();
+        let (run_after,): (DateTime<Utc>,) =
+            sqlx::query_as("SELECT run_after FROM llm_run WHERE id = $1")
+                .bind(run_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        let delay = (run_after - Utc::now()).num_seconds();
+        assert!(
+            (55..=60).contains(&delay),
+            "退避应封顶在 60s 附近，实际 {delay}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_and_direct_runs_are_not_claimed_as_retries() {
+        let _guard = CLAIM_LOCK.lock().await;
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool, ids.clone());
+        let user = ids.next_id().unwrap();
+        let conversation = crate::domain::llm::ConversationRepository::create(
+            &store,
+            user,
+            DEFAULT_CONVERSATION_TITLE,
+        )
+        .await
+        .unwrap();
+        let input = |conversation_id: i64| NewRun {
+            conversation_id,
+            user_id: user,
+            max_steps: 24,
+            max_tool_calls: 48,
+            max_attempts: 3,
+            deadline_at: None,
+        };
+
+        // 在线直驱：新建即 running，周期 worker 不应看到
+        let direct = store
+            .create_running(input(conversation.id), "ws-test", 60)
+            .await
+            .unwrap();
+        assert_eq!(direct.status, RunStatus::Running);
+        assert_eq!(direct.attempt, 1);
+
+        // 遗留排队：attempt = 0，只在启动期全量领取时命中
+        let queued = store.create(input(conversation.id)).await.unwrap();
+        assert_eq!(queued.status, RunStatus::Queued);
+
+        let retries = store.claim_retries("retry", 10_000, 60).await.unwrap();
+        assert!(!retries.iter().any(|record| record.id == direct.id));
+        assert!(!retries.iter().any(|record| record.id == queued.id));
+
+        let all = store.claim("startup", 10_000, 60).await.unwrap();
+        assert!(all.iter().any(|record| record.id == queued.id));
+        assert!(!all.iter().any(|record| record.id == direct.id));
     }
 
     #[tokio::test]

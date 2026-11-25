@@ -70,6 +70,8 @@ pub struct AppState {
     pub ws: Arc<Hub>,
     /// 模型调用入口；未启用或未编译 llm-genai 时为 None
     pub llm: Option<Arc<dyn ChatModel>>,
+    /// run 并发闸门：在线请求与 worker 共用，超出的 run 排队等待
+    pub llm_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -85,6 +87,9 @@ impl AppState {
         ws: Arc<Hub>,
         llm: Option<Arc<dyn ChatModel>>,
     ) -> Self {
+        let llm_semaphore = Arc::new(tokio::sync::Semaphore::new(
+            config.llm.worker.concurrency.max(1),
+        ));
         Self {
             config: Arc::new(config),
             cache,
@@ -95,6 +100,7 @@ impl AppState {
             captcha_backgrounds,
             ws,
             llm,
+            llm_semaphore,
         }
     }
 }

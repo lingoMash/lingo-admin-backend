@@ -86,6 +86,8 @@ pub struct NewRun {
     pub max_steps: u32,
     /// 最大工具调用次数
     pub max_tool_calls: u32,
+    /// 最大领取次数：超过后进死信
+    pub max_attempts: u32,
     /// 截止时间
     pub deadline_at: Option<DateTime<Utc>>,
 }
@@ -203,16 +205,42 @@ pub trait RunRepository: Send + Sync {
     /// 新建运行，初始为 `queued`。
     async fn create(&self, input: NewRun) -> anyhow::Result<RunRecord>;
 
+    /// 新建并立即起跑：在线请求直驱时避免新 run 出现在队列里被 worker 抢走。
+    async fn create_running(
+        &self,
+        input: NewRun,
+        owner: &str,
+        lease_seconds: i64,
+    ) -> anyhow::Result<RunRecord>;
+
     /// 按 id 读取运行。
     async fn load(&self, run_id: i64) -> anyhow::Result<Option<RunRecord>>;
 
-    /// 领取可执行运行：排队中或租约已过期（重启续跑）；`FOR UPDATE SKIP LOCKED` 避免并发重复领取。
+    /// 领取可执行运行：排队中且已到执行时间；`FOR UPDATE SKIP LOCKED` 避免并发重复领取。
     async fn claim(
         &self,
         owner: &str,
         limit: i64,
         lease_seconds: i64,
     ) -> anyhow::Result<Vec<RunRecord>>;
+
+    /// 领取重试运行：只命中至少领取过一次的排队 run，避免与在线请求直驱的首次执行抢跑。
+    async fn claim_retries(
+        &self,
+        owner: &str,
+        limit: i64,
+        lease_seconds: i64,
+    ) -> anyhow::Result<Vec<RunRecord>>;
+
+    /// 回收租约过期且未超重试上限的运行：置回排队并按 attempt 指数退避；返回回收条数。
+    async fn reschedule_expired(
+        &self,
+        backoff_base_secs: u64,
+        backoff_max_secs: u64,
+    ) -> anyhow::Result<u64>;
+
+    /// 死信：领取次数达到上限且租约过期的运行置 failed，不再重试；返回条数。
+    async fn dead_letter_exhausted(&self) -> anyhow::Result<u64>;
 
     /// 按 id 起跑：`queued` 或由同一持有者接管；不可执行时返回 None。
     async fn start(

@@ -1,22 +1,25 @@
-//! 启动期运行恢复：接管排队中或租约过期的 run 并续跑（L3.4）。
+//! 队列 worker：领取排队 / 重试的 run 并续跑（L4）。
 //!
-//! 现状边界：
-//! - 只在启动时扫描一次，周期扫描 / 指数退避 / 死信随 L4 接入；
+//! 职责边界：
+//! - 在线请求由 WS 以「新建即起跑」直驱，执行前先取共享并发许可；
+//! - 启动期接管所有遗留排队 run；此后周期扫描只领取重试（`attempt > 0`），避免抢跑在线请求；
+//! - 每 30s 先把超限 run 置死信，再把租约过期的 run 按 attempt 指数退避放回队列；
 //! - 没有在线客户端，事件只写日志；正文与终态以数据库为准，客户端可重新拉取。
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep};
+
+use crate::config::LlmWorkerConfig;
 use crate::domain::llm::{ChatModel, DEFAULT_CONVERSATION_TITLE, Role, RunRecord};
 use crate::service::access::{AccessService, CallerContext};
 use crate::service::llm::chat;
 use crate::service::llm::policy;
-use crate::service::llm::runner::{self, LEASE_SECONDS, RunEvent, RunJob, RunSink};
+use crate::service::llm::runner::{self, RunEvent, RunJob, RunSink};
 use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
 use crate::state::AppState;
-
-/// 单次恢复扫描领取的上限：避免启动瞬间打满连接池。
-const RECOVERY_BATCH: i64 = 8;
 
 /// 恢复用事件出口：没有在线客户端，只记录关键节点。
 struct LogSink {
@@ -47,51 +50,147 @@ impl RunSink for LogSink {
     }
 }
 
-/// 启动期恢复入口：未启用模型调用时直接跳过。
-pub fn spawn_recovery(state: AppState) {
+/// 启动队列 worker：未启用模型调用时直接跳过。
+pub fn spawn_worker(state: AppState) {
     if state.llm.is_none() {
         return;
     }
     tokio::spawn(async move {
-        match recover(&state).await {
-            Ok(0) => {}
-            Ok(count) => tracing::info!(count, "已接管未完成的 run"),
-            Err(error) => tracing::warn!(error = %error, "启动期 run 恢复扫描失败"),
+        let Some(model) = state.llm.clone() else {
+            return;
+        };
+        Worker {
+            state,
+            model,
+            owner: format!("worker-{}", std::process::id()),
         }
+        .run_loop()
+        .await;
     });
 }
 
-/// 扫描一次并逐个起跑；单个 run 的失败不影响其他 run。
-async fn recover(state: &AppState) -> anyhow::Result<usize> {
-    let Some(model) = state.llm.clone() else {
-        return Ok(0);
-    };
-    let owner = format!("recover-{}", std::process::id());
-    let records = state
-        .repos
-        .runs
-        .claim(&owner, RECOVERY_BATCH, LEASE_SECONDS)
-        .await?;
+struct Worker {
+    state: AppState,
+    model: Arc<dyn ChatModel>,
+    /// 租约持有者标识：多实例下区分执行者
+    owner: String,
+}
 
-    let mut started = 0;
-    for record in records {
-        let run_id = record.id;
-        match build_job(state, model.clone(), &owner, record).await {
-            Ok(job) => {
-                tokio::spawn(async move {
-                    if let Err(error) = runner::run(job).await {
-                        tracing::debug!(error = %error, "恢复的 run 结束于错误");
+impl Worker {
+    /// 主循环：恢复扫描 + 按空闲许可领取 + 空轮询退避。
+    async fn run_loop(&self) {
+        let config = self.state.config.llm.worker.clone();
+        let base_poll = Duration::from_millis(config.poll_interval_ms);
+        let max_poll = Duration::from_millis(config.max_poll_interval_ms);
+        let recover_every = Duration::from_secs(config.recover_interval_secs);
+        let mut tasks = JoinSet::new();
+        let mut next_recover = Instant::now();
+        let mut idle = base_poll;
+        // 启动期先清空遗留排队 run，之后只领取重试
+        let mut startup = true;
+
+        loop {
+            while tasks.try_join_next().is_some() {}
+
+            if Instant::now() >= next_recover {
+                self.recover_sweep(&config).await;
+                next_recover = Instant::now() + recover_every;
+            }
+
+            let free = self.state.llm_semaphore.available_permits();
+            if free > 0 {
+                let claimed = if startup {
+                    self.state
+                        .repos
+                        .runs
+                        .claim(&self.owner, free as i64, config.lease_seconds)
+                        .await
+                } else {
+                    self.state
+                        .repos
+                        .runs
+                        .claim_retries(&self.owner, free as i64, config.lease_seconds)
+                        .await
+                };
+
+                match claimed {
+                    Ok(records) => {
+                        if startup && records.len() < free {
+                            startup = false;
+                        }
+                        idle = if records.is_empty() {
+                            (idle * 2).min(max_poll)
+                        } else {
+                            base_poll
+                        };
+                        for record in records {
+                            let state = self.state.clone();
+                            let model = self.model.clone();
+                            let owner = self.owner.clone();
+                            let lease_seconds = config.lease_seconds;
+                            tasks.spawn(async move {
+                                // 领取数量按可用许可计算，此处许可应立即可得
+                                let Ok(permit) = state.llm_semaphore.clone().acquire_owned().await
+                                else {
+                                    return;
+                                };
+                                let _permit = permit;
+                                run_claimed(state, model, owner, lease_seconds, record).await;
+                            });
+                        }
                     }
-                });
-                started += 1;
+                    Err(error) => {
+                        tracing::warn!(error = %error, "领取运行失败");
+                        idle = (idle * 2).min(max_poll);
+                    }
+                }
             }
-            Err(error) => {
-                tracing::warn!(error = %error, run_id, "恢复 run 失败");
-                let _ = state.repos.runs.fail(run_id, "恢复运行失败").await;
-            }
+
+            sleep(idle).await;
         }
     }
-    Ok(started)
+
+    /// 恢复扫描：先死信超限 run，再把其余租约过期 run 按退避放回队列。
+    async fn recover_sweep(&self, config: &LlmWorkerConfig) {
+        match self.state.repos.runs.dead_letter_exhausted().await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "运行超过最大重试次数，进入死信"),
+            Err(error) => tracing::warn!(error = %error, "死信扫描失败"),
+        }
+        match self
+            .state
+            .repos
+            .runs
+            .reschedule_expired(config.backoff_base_secs, config.backoff_max_secs)
+            .await
+        {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "租约过期的运行已按退避重新排队"),
+            Err(error) => tracing::warn!(error = %error, "租约回收失败"),
+        }
+    }
+}
+
+/// 执行一条已领取的 run；构造失败直接置 failed，避免反复重试坏数据。
+async fn run_claimed(
+    state: AppState,
+    model: Arc<dyn ChatModel>,
+    owner: String,
+    lease_seconds: i64,
+    record: RunRecord,
+) {
+    let run_id = record.id;
+    match build_job(&state, model, &owner, lease_seconds, record).await {
+        Ok(job) => {
+            if let Err(error) = runner::run(job).await {
+                tracing::debug!(error = %error, run_id, "恢复的 run 结束于错误");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, run_id, "恢复 run 失败");
+            let _ = state.repos.runs.fail(run_id, "恢复运行失败").await;
+        }
+    }
 }
 
 /// 还原一次 run 所需的全部输入：调用者上下文、最后一条用户消息与工具桥。
@@ -99,6 +198,7 @@ async fn build_job(
     state: &AppState,
     model: Arc<dyn ChatModel>,
     owner: &str,
+    lease_seconds: i64,
     record: RunRecord,
 ) -> anyhow::Result<RunJob> {
     let conversation = state
@@ -138,6 +238,7 @@ async fn build_job(
         repo: state.repos.conversations.clone(),
         run_repo: Some(state.repos.runs.clone()),
         worker_id: owner.to_string(),
+        lease_seconds,
         sink: Arc::new(LogSink { run_id: record.id }),
         bridge: Some(bridge),
         caller,
