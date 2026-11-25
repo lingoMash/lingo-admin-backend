@@ -5,7 +5,7 @@ use crate::domain::{
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
-use crate::shared::id_json;
+use crate::utils::id_json;
 
 /// 工具清单与详情所需工具。
 pub const TOOL_LIST: &str = "tool.list";

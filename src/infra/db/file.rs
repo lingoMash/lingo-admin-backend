@@ -134,16 +134,25 @@ impl FileRepository for PgStore {
         Ok(row.map(Into::into))
     }
 
-    async fn list_refs_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<FileRef>> {
+    async fn list_refs_by_ids_scoped(
+        &self,
+        ids: &[i64],
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Vec<FileRef>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query_as::<_, FileRefRow>(
-            "SELECT id, storage_id, content_hash, mime FROM sys_file WHERE id = ANY($1)",
-        )
-        .bind(ids)
-        .fetch_all(&self.pool)
-        .await?;
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT f.id, f.storage_id, f.content_hash, f.mime FROM sys_file f WHERE f.id = ANY(",
+        );
+        qb.push_bind(ids.to_vec()).push(") AND (");
+        push_file_scope(&mut qb, &resolved);
+        qb.push(")");
+        let rows = qb
+            .build_query_as::<FileRefRow>()
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows
             .into_iter()
             .map(|row| FileRef {
@@ -153,6 +162,25 @@ impl FileRepository for PgStore {
                 mime: row.mime,
             })
             .collect())
+    }
+
+    async fn list_records_by_ids_scoped(
+        &self,
+        ids: &[i64],
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Vec<FileRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(FILE_SELECT);
+        qb.push(" WHERE f.id = ANY(")
+            .push_bind(ids.to_vec())
+            .push(") AND (");
+        push_file_scope(&mut qb, &resolved);
+        qb.push(")");
+        let rows = qb.build_query_as::<FileRow>().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     async fn find_scoped(
@@ -252,7 +280,7 @@ mod pg_tests {
     use super::*;
     use crate::infra::db::test_db;
 
-    async fn storage(pool: &sqlx::PgPool, ids: &crate::shared::id::Snowflake) -> i64 {
+    async fn storage(pool: &sqlx::PgPool, ids: &crate::utils::id::Snowflake) -> i64 {
         let id = ids.next_id().unwrap();
         sqlx::query(
             "INSERT INTO sys_storage (id, name, driver, root_path, status)
@@ -326,7 +354,7 @@ mod pg_tests {
             1
         );
         let refs = store
-            .list_refs_by_ids(&[created.id, ids.next_id().unwrap()])
+            .list_refs_by_ids_scoped(&[created.id, ids.next_id().unwrap()], &ScopeCondition::All)
             .await
             .unwrap();
         assert_eq!(refs.len(), 1, "只返回存在的文件引用");

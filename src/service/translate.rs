@@ -10,10 +10,13 @@ use axum::{
 };
 use serde_json::Value;
 
+use crate::auth::CurrentUser;
 use crate::cache::Cache;
 use crate::domain::{
-    DeptRepository, FileRef, FileRepository, Storage, StorageRepository, UserLabel, UserRepository,
+    DeptRepository, FileRef, FileRepository, ScopeCondition, Storage, StorageRepository, UserLabel,
+    UserRepository,
 };
+use crate::service::access::AccessService;
 use crate::service::file::{StoragePolicy, signed_url};
 use crate::state::AppState;
 
@@ -157,7 +160,15 @@ async fn translate_body(state: &AppState, response: Response) -> Response {
         return Response::from_parts(parts, Body::from(bytes));
     }
 
-    let labels = Translator::from_state(state).labels(&ids).await;
+    // 文件链接必须按调用者范围签发；公共响应没有调用者时文件字段置空
+    let scope = if ids.files.is_empty() {
+        None
+    } else {
+        resolve_scope(&parts, state).await
+    };
+    let labels = Translator::from_state(state, scope.as_ref())
+        .labels(&ids)
+        .await;
     apply_labels(data, &labels);
 
     let payload = match serde_json::to_vec(&value) {
@@ -169,6 +180,41 @@ async fn translate_body(state: &AppState, response: Response) -> Response {
     };
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(payload))
+}
+
+/// 从响应扩展取调用者并解析范围条件；认证守卫会把 `CurrentUser` 同步写入响应。
+async fn resolve_scope(
+    parts: &axum::http::response::Parts,
+    state: &AppState,
+) -> Option<ScopeCondition> {
+    let current = parts.extensions.get::<CurrentUser>()?;
+    match AccessService::new(
+        state.repos.users.as_ref(),
+        state.repos.roles.as_ref(),
+        state.repos.depts.as_ref(),
+    )
+    .resolve(current.id)
+    .await
+    {
+        Ok(caller) => Some(caller.scope),
+        Err(error) => {
+            tracing::warn!(error = ?error, user_id = current.id, "出口翻译解析调用者范围失败");
+            None
+        }
+    }
+}
+
+/// 对任意 JSON 值做出口翻译：WS 等不经过 HTTP 中间件的通道复用同一规则与缓存。
+pub async fn translate_value(state: &AppState, scope: &ScopeCondition, value: &mut Value) {
+    let mut ids = RequestedIds::default();
+    collect_ids(value, &mut ids);
+    if ids.is_empty() {
+        return;
+    }
+    let labels = Translator::from_state(state, Some(scope))
+        .labels(&ids)
+        .await;
+    apply_labels(value, &labels);
 }
 
 fn is_json(response: &Response) -> bool {
@@ -308,6 +354,34 @@ fn cache_key(prefix: &str, id: i64) -> String {
     format!("{prefix}{id}")
 }
 
+/// 范围条件的稳定字符串键：文件引用缓存按范围隔离，避免跨范围命中。
+fn scope_key(scope: &ScopeCondition) -> String {
+    match scope {
+        ScopeCondition::All => "all".to_string(),
+        ScopeCondition::Empty => "empty".to_string(),
+        ScopeCondition::SelfOnly { user_id } => format!("self:{user_id}"),
+        ScopeCondition::Depts {
+            include_descendants,
+            ids,
+        } => {
+            let mut ids = ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            format!(
+                "depts:{}:{}",
+                if *include_descendants { 1 } else { 0 },
+                ids.join(",")
+            )
+        }
+        ScopeCondition::Union(items) => {
+            let mut parts: Vec<String> = items.iter().map(scope_key).collect();
+            parts.sort();
+            format!("union:{}", parts.join("|"))
+        }
+    }
+}
+
 /// 出口翻译服务：批量解析 id，并按短 TTL 缓存展示信息。
 struct Translator<'a> {
     users: &'a dyn UserRepository,
@@ -316,10 +390,12 @@ struct Translator<'a> {
     storages: &'a dyn StorageRepository,
     cache: &'a Cache,
     policy: &'a StoragePolicy,
+    /// 文件引用必须按调用者范围解析；为 `None` 时文件链接一律置空
+    scope: Option<&'a ScopeCondition>,
 }
 
 impl<'a> Translator<'a> {
-    fn from_state(state: &'a AppState) -> Self {
+    fn from_state(state: &'a AppState, scope: Option<&'a ScopeCondition>) -> Self {
         Self {
             users: state.repos.users.as_ref(),
             depts: state.repos.depts.as_ref(),
@@ -327,6 +403,7 @@ impl<'a> Translator<'a> {
             storages: state.repos.storages.as_ref(),
             cache: state.cache.as_ref(),
             policy: state.storage_policy.as_ref(),
+            scope,
         }
     }
 
@@ -419,14 +496,15 @@ impl<'a> Translator<'a> {
     }
 
     async fn file_urls(&self, ids: &BTreeSet<i64>) -> HashMap<i64, String> {
+        // 无调用者范围时不签发任何文件链接：宁缺不越权
+        let Some(scope) = self.scope else {
+            return HashMap::new();
+        };
+        let prefix = format!("{FILE_KEY_PREFIX}{}:", scope_key(scope));
         let mut refs = HashMap::new();
         let mut missing = Vec::new();
         for id in ids {
-            match self
-                .cache
-                .get::<FileRef>(&cache_key(FILE_KEY_PREFIX, *id))
-                .await
-            {
+            match self.cache.get::<FileRef>(&cache_key(&prefix, *id)).await {
                 Ok(Some(reference)) => {
                     refs.insert(*id, reference);
                 }
@@ -438,16 +516,12 @@ impl<'a> Translator<'a> {
             }
         }
         if !missing.is_empty() {
-            match self.files.list_refs_by_ids(&missing).await {
+            match self.files.list_refs_by_ids_scoped(&missing, scope).await {
                 Ok(found) => {
                     for reference in found {
                         if let Err(error) = self
                             .cache
-                            .set(
-                                &cache_key(FILE_KEY_PREFIX, reference.id),
-                                &reference,
-                                FILE_TTL,
-                            )
+                            .set(&cache_key(&prefix, reference.id), &reference, FILE_TTL)
                             .await
                         {
                             tracing::warn!(error = %error, file_id = reference.id, "写入文件翻译缓存失败");

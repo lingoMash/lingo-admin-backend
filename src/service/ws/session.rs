@@ -15,13 +15,15 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
+use super::chat::ChatSession;
 use super::protocol::{
-    self, ChatMessagePayload, Envelope, PingPayload, PongPayload, ReadyPayload, chat, system,
+    self, ChatMessagePayload, ConversationOpenPayload, Envelope, PingPayload, PongPayload,
+    ReadyPayload, chat, system,
 };
 use super::security::RateLimiter;
 use crate::error::AppError;
-use crate::shared::{id_json, time as shared_time};
 use crate::state::AppState;
+use crate::utils::{id_json, time as utils_time};
 
 /// 连续协议错误容忍次数：达到后断开，避免异常客户端长期占用连接。
 const MAX_PROTOCOL_ERRORS: u32 = 5;
@@ -43,19 +45,19 @@ pub(crate) enum Outbound {
 
 /// 会话上下文：身份在握手阶段已复核，会话内只按不可变快照工作。
 pub struct SessionContext {
-    pub state: AppState,
-    pub user_id: i64,
     /// 应用状态共享句柄
-    pub user_name: String,
+    pub state: AppState,
     /// 已认证的用户 id
-    pub connection_id: String,
+    pub user_id: i64,
     /// 用户名称，仅用于日志
-    pub jti: String,
+    pub user_name: String,
     /// 本次连接的唯一标识
-    pub token_version: i64,
+    pub connection_id: String,
     /// 访问令牌 jti，用于撤销复核
-    /// 访问令牌过期时间（秒）：连接不得存活超过签发它的令牌
+    pub jti: String,
     /// 签发令牌时的账号版本
+    pub token_version: i64,
+    /// 访问令牌过期时间（秒）：连接不得存活超过签发它的令牌
     pub token_exp: i64,
 }
 
@@ -91,12 +93,17 @@ pub async fn run(socket: WebSocket, ctx: SessionContext) {
             connection_id: ctx.connection_id.clone(),
             protocol_version: protocol::PROTOCOL_VERSION.to_string(),
             heartbeat_interval_seconds: ctx.state.config.ws.heartbeat_interval_seconds,
-            server_time: shared_time::unix_millis(Utc::now()),
+            server_time: utils_time::unix_millis(Utc::now()),
         }),
     );
     let _ = tx.send(Outbound::Envelope(ready)).await;
 
-    let (code, reason) = read_loop(&mut stream, &ctx, &tx).await;
+    let (code, reason) = {
+        let mut chat_session = ChatSession::new(ctx.state.clone(), ctx.user_id, tx.clone());
+        let result = read_loop(&mut stream, &ctx, &tx, &mut chat_session).await;
+        chat_session.shutdown();
+        result
+    };
     let _ = time::timeout(
         Duration::from_secs(1),
         tx.send(Outbound::Close { code, reason }),
@@ -121,6 +128,7 @@ async fn read_loop(
     stream: &mut SplitStream<WebSocket>,
     ctx: &SessionContext,
     tx: &mpsc::Sender<Outbound>,
+    chat_session: &mut ChatSession,
 ) -> (u16, &'static str) {
     let config = &ctx.state.config.ws;
     let idle = Duration::from_secs(config.idle_timeout_seconds.max(1));
@@ -170,7 +178,7 @@ async fn read_loop(
                             ))).await;
                             return (CLOSE_RATE_LIMITED, "rate limited");
                         }
-                        match dispatch(text.as_str(), ctx, tx).await {
+                        match dispatch(text.as_str(), tx, chat_session).await {
                             Ok(()) => protocol_errors = 0,
                             Err(error) => {
                                 protocol_errors += 1;
@@ -232,8 +240,8 @@ struct ProtocolError {
 /// 按一级分类分发；新增业务类型时在此追加分支。
 async fn dispatch(
     text: &str,
-    ctx: &SessionContext,
     tx: &mpsc::Sender<Outbound>,
+    chat_session: &mut ChatSession,
 ) -> Result<(), ProtocolError> {
     let envelope = protocol::parse_client(text).map_err(|code| ProtocolError {
         code,
@@ -241,7 +249,7 @@ async fn dispatch(
     })?;
     match envelope.kind.as_str() {
         protocol::TYPE_SYSTEM => handle_system(envelope, tx).await,
-        protocol::TYPE_CHAT => handle_chat(envelope, ctx, tx).await,
+        protocol::TYPE_CHAT => handle_chat(envelope, chat_session, tx).await,
         _ => Err(ProtocolError {
             code: "unsupported_type",
             message: "不支持的消息分类",
@@ -267,7 +275,7 @@ async fn handle_system(
                 system::PONG,
                 json!(PongPayload {
                     client_time: payload.client_time,
-                    server_time: shared_time::unix_millis(Utc::now()),
+                    server_time: utils_time::unix_millis(Utc::now()),
                 }),
             )
             .with_request_id(id);
@@ -281,17 +289,21 @@ async fn handle_system(
     }
 }
 
-/// 聊天消息：协议已就绪，大模型对话接入前统一回传未启用错误。
+/// 聊天消息：会话管理与会话内回复，增量经本连接回填。
 ///
-/// 扩展点：接入会话服务后，在此把 `chat.message` 转交业务服务，
-/// 由服务后续以 `chat.delta` / `chat.done` 流式回填同一个 `requestId`。
+/// 处理本身不等待模型：`ChatSession::send` 只做校验、落库与入队，增量由后台任务推送，
+/// 读循环继续处理心跳、会话切换与 `chat.cancel`。
 async fn handle_chat(
     envelope: Envelope,
-    _ctx: &SessionContext,
+    chat_session: &mut ChatSession,
     tx: &mpsc::Sender<Outbound>,
 ) -> Result<(), ProtocolError> {
     let Envelope {
-        id, subtype, data, ..
+        id,
+        subtype,
+        data,
+        request_id,
+        ..
     } = envelope;
     match subtype.as_str() {
         chat::MESSAGE => {
@@ -300,26 +312,42 @@ async fn handle_chat(
                     code: "invalid_message",
                     message: "聊天消息格式不合法",
                 })?;
-            tracing::debug!(
-                session_id = ?payload.session_id,
-                content_len = payload.content.chars().count(),
-                "收到聊天消息，能力尚未启用"
-            );
-            if payload.content.trim().is_empty() {
+            if payload.content.trim().is_empty() && payload.attachments.is_empty() {
                 let error =
                     Envelope::chat_error("empty_message", "消息内容不能为空").with_request_id(id);
                 let _ = tx.send(Outbound::Envelope(error)).await;
                 return Ok(());
             }
-            let error =
-                Envelope::chat_error("chat_not_enabled", "聊天能力尚未启用").with_request_id(id);
-            let _ = tx.send(Outbound::Envelope(error)).await;
+            tracing::debug!(
+                content_len = payload.content.chars().count(),
+                attachment_count = payload.attachments.len(),
+                "收到聊天消息，转交模型"
+            );
+            chat_session
+                .send(
+                    id,
+                    payload.conversation_id,
+                    payload.content,
+                    payload.attachments,
+                )
+                .await;
             Ok(())
         }
         chat::CANCEL => {
-            let error =
-                Envelope::chat_error("chat_not_enabled", "聊天能力尚未启用").with_request_id(id);
-            let _ = tx.send(Outbound::Envelope(error)).await;
+            chat_session.cancel(request_id);
+            Ok(())
+        }
+        chat::CONVERSATION_LIST => {
+            chat_session.list(id).await;
+            Ok(())
+        }
+        chat::CONVERSATION_OPEN => {
+            let payload: ConversationOpenPayload =
+                serde_json::from_value(data).map_err(|_| ProtocolError {
+                    code: "invalid_message",
+                    message: "会话标识格式不合法",
+                })?;
+            chat_session.open(id, payload.conversation_id).await;
             Ok(())
         }
         _ => Err(ProtocolError {

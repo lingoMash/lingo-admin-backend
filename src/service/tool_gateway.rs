@@ -6,9 +6,9 @@ use serde_json::{Map, Value, json};
 use crate::cache::Cache;
 use crate::domain::{
     ConfigPageQuery, ConfigRepository, Dept, DeptRepository, DictItem, DictRepository, DictType,
-    FilePageQuery, FileRepository, LogRepository, LoginLogQuery, Menu, MenuRepository,
-    OperLogEntry, OperLogQuery, Post, PostRepository, Role, RoleRepository, StorageRepository,
-    ToolPageQuery, ToolQuery, ToolRepository, UserPageQuery, UserRepository,
+    FilePageQuery, FileReferenceGuard, FileRepository, LogRepository, LoginLogQuery, Menu,
+    MenuRepository, OperLogEntry, OperLogQuery, Post, PostRepository, Role, RoleRepository,
+    StorageRepository, ToolPageQuery, ToolQuery, ToolRepository, UserPageQuery, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
@@ -27,8 +27,8 @@ use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json, tool_pa
 use crate::service::user::{
     UserCreateDraft, UserEditDraft, UserListItem, UserPageView, UserService,
 };
-use crate::shared::id_json;
-use crate::shared::time::unix_millis;
+use crate::utils::id_json;
+use crate::utils::time::unix_millis;
 
 /// 审计接收端：网关只依赖写入能力，测试可替换为内存实现。
 #[async_trait]
@@ -67,6 +67,8 @@ pub struct ToolGateway<'a> {
     pub logs: &'a dyn LogRepository,
     /// 文件仓储：文件读取与删除
     pub files: &'a dyn FileRepository,
+    /// 文件引用保护：删除前判定是否仍被业务数据引用
+    pub file_refs: &'a dyn FileReferenceGuard,
     /// 存储连接仓储：配置管理与默认连接
     pub storages: &'a dyn StorageRepository,
     /// 配置参数仓储：全局参数读取与维护
@@ -614,24 +616,40 @@ impl ToolGateway<'_> {
                         .map(|value| value.trim().to_string())
                         .filter(|value| !value.is_empty()),
                 };
-                let (total, views) =
-                    FileService::new(self.files, self.storages, self.tools, self.storage_policy)
-                        .page(caller, query)
-                        .await?;
+                let (total, views) = FileService::new(
+                    self.files,
+                    self.storages,
+                    self.tools,
+                    self.file_refs,
+                    self.storage_policy,
+                )
+                .page(caller, query)
+                .await?;
                 Ok(file_page_json(total, &views))
             }
             "file.get" => {
-                let view =
-                    FileService::new(self.files, self.storages, self.tools, self.storage_policy)
-                        .get(caller, required_id(params, "id")?)
-                        .await?;
+                let view = FileService::new(
+                    self.files,
+                    self.storages,
+                    self.tools,
+                    self.file_refs,
+                    self.storage_policy,
+                )
+                .get(caller, required_id(params, "id")?)
+                .await?;
                 Ok(file_json(&view))
             }
             "file.delete" => {
                 let id = required_id(params, "id")?;
-                FileService::new(self.files, self.storages, self.tools, self.storage_policy)
-                    .delete(caller, id)
-                    .await?;
+                FileService::new(
+                    self.files,
+                    self.storages,
+                    self.tools,
+                    self.file_refs,
+                    self.storage_policy,
+                )
+                .delete(caller, id)
+                .await?;
                 Ok(json!({ "id": id_json::id_text(id) }))
             }
             "storage.list" => {
@@ -1196,6 +1214,7 @@ mod pg_tests {
             dicts: &store,
             logs: &store,
             files: &store,
+            file_refs: &store,
             storages: &store,
             configs: &store,
             cache: &cache,
@@ -1390,6 +1409,7 @@ mod pg_tests {
             dicts: &store,
             logs: &store,
             files: &store,
+            file_refs: &store,
             storages: &store,
             configs: &store,
             cache: &cache,
@@ -1484,6 +1504,7 @@ mod pg_tests {
             dicts: &store,
             logs: &store,
             files: &store,
+            file_refs: &store,
             storages: &store,
             configs: &store,
             cache: &cache,

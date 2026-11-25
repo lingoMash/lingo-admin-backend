@@ -15,8 +15,8 @@ use crate::error::AppError;
 use crate::service::audit::login_snapshot;
 use crate::service::captcha::CaptchaService;
 use crate::service::file::FileDraft;
-use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
+use crate::utils::{id_json, response::ApiResponse};
 
 /// 账号密码登录入参。
 #[derive(Debug, Deserialize)]
@@ -311,7 +311,7 @@ pub async fn upload_avatar(
     }
 
     let content = content.ok_or_else(|| AppError::BadRequest("缺少上传文件字段 file".into()))?;
-    let mime = crate::shared::mime::detect_image_mime(&content).ok_or_else(|| {
+    let mime = crate::utils::mime::detect_image_mime(&content).ok_or_else(|| {
         AppError::BadRequest("头像必须是 PNG / JPEG / GIF / WebP / BMP 图片".into())
     })?;
 

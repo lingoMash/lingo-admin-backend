@@ -4,8 +4,8 @@ use axum::{Json, extract::State};
 use serde_json::{Value, json};
 
 use crate::error::AppError;
-use crate::shared::response::ApiResponse;
 use crate::state::AppState;
+use crate::utils::response::ApiResponse;
 
 /// 健康检查：缓存读写探测，验证缓存依赖连通
 pub async fn health(State(state): State<AppState>) -> Result<Json<ApiResponse<Value>>, AppError> {

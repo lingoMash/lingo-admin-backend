@@ -3,7 +3,7 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use crate::domain::{LoginLogEntry, OperLogEntry, ToolRegistryEntry, ToolSpec, plan_reconcile};
-use crate::shared::id::Snowflake;
+use crate::utils::id::Snowflake;
 
 /// 启动对账结果。
 #[derive(Debug, Clone, Default)]

@@ -12,8 +12,8 @@ use crate::auth::CurrentUser;
 use crate::domain::FilePageQuery;
 use crate::error::AppError;
 use crate::service::file::{FileDraft, FileService, file_json, file_page_json};
-use crate::shared::response::ApiResponse;
 use crate::state::AppState;
+use crate::utils::response::ApiResponse;
 
 /// 文件分页查询条件。
 #[derive(Debug, Default, Deserialize)]
@@ -166,7 +166,7 @@ pub async fn content(
     let (record, bytes) = files.content(id).await?;
 
     // 类型白名单：历史数据中的 SVG / HTML 等同样回落为八位字节流并强制下载
-    let inline_image = crate::shared::mime::inline_image_mime(record.mime.as_deref());
+    let inline_image = crate::utils::mime::inline_image_mime(record.mime.as_deref());
     let content_type = inline_image.unwrap_or("application/octet-stream");
     let disposition = format!(
         "{}; filename*=UTF-8''{}",
@@ -202,6 +202,7 @@ pub(crate) fn service(state: &AppState) -> FileService<'_> {
         state.repos.files.as_ref(),
         state.repos.storages.as_ref(),
         state.repos.tools.as_ref(),
+        state.repos.file_refs.as_ref(),
         state.storage_policy.as_ref(),
     )
 }

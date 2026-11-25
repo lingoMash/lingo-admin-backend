@@ -10,8 +10,8 @@ use crate::domain::{ToolPageQuery, ToolQuery};
 use crate::error::AppError;
 use crate::service::tool_admin::{ToolAdminService, tool_json, tool_page_json};
 use crate::service::tool_gateway::ToolGateway;
-use crate::shared::response::ApiResponse;
 use crate::state::AppState;
+use crate::utils::response::ApiResponse;
 
 /// 工具清单分页查询条件。
 #[derive(Debug, Default, Deserialize)]
@@ -151,6 +151,7 @@ pub async fn invoke(
         dicts: state.repos.dicts.as_ref(),
         logs: state.repos.logs.as_ref(),
         files: state.repos.files.as_ref(),
+        file_refs: state.repos.file_refs.as_ref(),
         storages: state.repos.storages.as_ref(),
         configs: state.repos.configs.as_ref(),
         cache: state.cache.as_ref(),
@@ -190,6 +191,7 @@ pub async fn test(
         dicts: state.repos.dicts.as_ref(),
         logs: state.repos.logs.as_ref(),
         files: state.repos.files.as_ref(),
+        file_refs: state.repos.file_refs.as_ref(),
         storages: state.repos.storages.as_ref(),
         configs: state.repos.configs.as_ref(),
         cache: state.cache.as_ref(),

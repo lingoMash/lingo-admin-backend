@@ -6,7 +6,7 @@ use crate::cache::Cache;
 use crate::domain::{ConfigItem, ConfigPage, ConfigPageQuery, ConfigRepository, ToolRepository};
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
-use crate::shared::{id_json, time::unix_millis};
+use crate::utils::{id_json, time::unix_millis};
 
 /// 参数清单所需工具。
 pub const CONFIG_LIST: &str = "config.list";

@@ -15,14 +15,13 @@
 
 pub mod protocol;
 
+mod chat;
 mod hub;
-mod push;
 mod security;
 mod session;
 mod ticket;
 
 pub use hub::Hub;
-pub use push::{PUSH_TOOL, PushRequest};
 pub use security::{origin_allowed, supports_protocol, ticket_from_protocols};
 pub use session::{SessionContext, run};
 pub use ticket::{Ticket, TicketStore};

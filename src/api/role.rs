@@ -12,8 +12,8 @@ use crate::service::role::{
     MenuGrantNode, RoleConfigDraft, RoleConfigOptions, RoleDraft, RoleEditDraft, RoleGrantsView,
     RoleService, RoleView,
 };
-use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
+use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
 
 /// 新增角色入参：基本信息、授权与数据范围一次提交。
 #[derive(Debug, Deserialize)]

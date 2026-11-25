@@ -1,4 +1,4 @@
-//! 进程内连接注册表：支撑单用户并发上限与后续消息中心推送。
+//! 进程内连接注册表：支撑单用户并发上限与消息推送投递。
 //!
 //! 多实例部署时由消息总线（`Bus`）承担跨节点分发，本模块只管理本进程连接。
 
@@ -61,7 +61,7 @@ impl Hub {
         }
     }
 
-    /// 向指定用户的全部连接推送；供消息中心与手动推送模块使用。
+    /// 向指定用户的全部连接推送；供消息推送模块使用。
     ///
     /// 慢消费者缓冲写满时丢弃该条消息，不阻塞其它连接；已关闭的连接顺手清理。
     pub fn deliver_to_user(&self, user_id: i64, envelope: Envelope) -> usize {
@@ -77,7 +77,7 @@ impl Hub {
         delivered
     }
 
-    /// 向所有在线连接广播；供系统公告 / 运维通知 / 手动推送使用。
+    /// 向所有在线连接广播；供全部在线推送使用。
     pub fn broadcast(&self, envelope: Envelope) -> usize {
         let mut guard = self.connections();
         let mut delivered = 0;

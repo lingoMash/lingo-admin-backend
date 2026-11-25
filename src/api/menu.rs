@@ -9,8 +9,8 @@ use crate::auth::CurrentUser;
 use crate::domain::Menu;
 use crate::error::AppError;
 use crate::service::menu::{MenuDraft, MenuService};
-use crate::shared::{id_json, response::ApiResponse};
 use crate::state::AppState;
+use crate::utils::{id_json, response::ApiResponse};
 
 /// 菜单节点新增 / 编辑入参。
 #[derive(Debug, Deserialize)]

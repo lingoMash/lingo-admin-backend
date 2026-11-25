@@ -19,7 +19,7 @@ backend = "memory"
 redis_url = "redis://127.0.0.1:6379"
 
 [bus]
-# 消息总线后端：none（不启用）| nats（核心 NATS，需以 --features nats-bus 编译）
+# 消息总线后端：none（不启用）| nats（核心 NATS；启动脚本已全量编译，此处只控制运行期开关）
 backend = "nats"
 # NATS 连接串；含账号密码时不要写在此处，改由环境变量 NATS_URL 注入（backend/.env）
 nats_url = "nats://127.0.0.1:4222"
@@ -97,3 +97,28 @@ max_upload_mb = 10
 presign_ttl_seconds = 900
 # 本地文件预签名链接的外部基地址；留空返回相对路径
 public_base_url = "http://127.0.0.1:8080"
+
+[llm]
+# 是否启用模型调用；启动脚本已全量编译 llm-genai，此处只控制运行期开关
+enabled = true
+# genai 适配器标识：openai | anthropic | gemini | deepseek | moonshot | zai | ollama 等
+# 硅基流动是 OpenAI 兼容协议，使用 openai 适配器 + 自定义 base_url
+provider = "openai"
+# 自定义端点（OpenAI 兼容网关）；必须包含版本段并以 / 结尾，留空使用 provider 默认端点
+base_url = "https://api.siliconflow.cn/v1/"
+# 默认模型名
+model = "Qwen/Qwen3.8-27B"
+# API Key 所在环境变量名；值只放 backend/.env，不写配置文件
+api_key_env = "LLM_API_KEY"
+# 系统提示；留空不带系统提示
+system_prompt = ""
+# 采样温度（留空使用模型默认）
+# temperature = 0.7
+# 最大输出 token（留空使用模型默认）
+# max_tokens = 2048
+# 是否要求流式响应回传 token 用量；遇到首包严重延迟的兼容实现（如硅基流动 Qwen3.5-4B）可关闭
+capture_usage = true
+# 单次模型调用总超时（秒）
+timeout_seconds = 60
+# 流式读取空闲超时（秒），不得大于总超时
+stream_read_timeout_seconds = 30

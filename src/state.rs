@@ -3,10 +3,11 @@ use std::sync::Arc;
 use crate::bus::Bus;
 use crate::cache::Cache;
 use crate::config::AppConfig;
+use crate::domain::llm::{ChatModel, ConversationRepository};
 use crate::domain::{
-    ConfigRepository, DeptRepository, DictRepository, FileRepository, LogRepository,
-    MenuRepository, PostRepository, RoleRepository, StorageRepository, ToolRepository,
-    UserRepository,
+    ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
+    LogRepository, MenuRepository, PostRepository, RoleRepository, StorageRepository,
+    ToolRepository, UserRepository,
 };
 use crate::service::audit::AuditService;
 use crate::service::captcha::CaptchaBackgrounds;
@@ -36,10 +37,14 @@ pub struct Repositories {
     pub logs: Arc<dyn LogRepository>,
     /// 文件仓储（读取限定在范围条件内）
     pub files: Arc<dyn FileRepository>,
+    /// 文件引用保护（删除前由业务模块判定是否仍被引用）
+    pub file_refs: Arc<dyn FileReferenceGuard>,
     /// 存储连接仓储（全局配置，不参与数据范围）
     pub storages: Arc<dyn StorageRepository>,
     /// 配置参数仓储（全局参数，读取走缓存，不参与数据范围）
     pub configs: Arc<dyn ConfigRepository>,
+    /// 对话会话与消息仓储（读取限定当前用户）
+    pub conversations: Arc<dyn ConversationRepository>,
 }
 
 /// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。
@@ -61,9 +66,12 @@ pub struct AppState {
     pub captcha_backgrounds: Arc<CaptchaBackgrounds>,
     /// WebSocket 连接注册表（单实例内存，跨实例推送由消息总线承担）
     pub ws: Arc<Hub>,
+    /// 模型调用入口；未启用或未编译 llm-genai 时为 None
+    pub llm: Option<Arc<dyn ChatModel>>,
 }
 
 impl AppState {
+    /// 由装配根构造全局共享状态。
     pub fn new(
         config: AppConfig,
         cache: Arc<Cache>,
@@ -71,9 +79,9 @@ impl AppState {
         repos: Arc<Repositories>,
         audit: Arc<AuditService>,
         storage_policy: Arc<StoragePolicy>,
-    /// 由装配根构造全局共享状态。
         captcha_backgrounds: Arc<CaptchaBackgrounds>,
         ws: Arc<Hub>,
+        llm: Option<Arc<dyn ChatModel>>,
     ) -> Self {
         Self {
             config: Arc::new(config),
@@ -84,6 +92,7 @@ impl AppState {
             storage_policy,
             captcha_backgrounds,
             ws,
+            llm,
         }
     }
 }

@@ -3,6 +3,7 @@ pub mod config;
 pub mod dept;
 pub mod dict;
 pub mod file;
+pub mod llm;
 pub mod menu;
 pub mod post;
 pub mod role;
@@ -18,7 +19,10 @@ pub use audit::{
 pub use config::{ConfigItem, ConfigPage, ConfigPageQuery, ConfigRepository};
 pub use dept::{Dept, DeptInput, DeptRepository};
 pub use dict::{DictEntry, DictItem, DictRepository, DictType};
-pub use file::{FileCreateInput, FilePage, FilePageQuery, FileRecord, FileRef, FileRepository};
+pub use file::{
+    FileCreateInput, FilePage, FilePageQuery, FileRecord, FileRef, FileReferenceGuard,
+    FileRepository,
+};
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};
 pub use role::{Role, RoleGrants, RoleInput, RoleRepository, UserRole};

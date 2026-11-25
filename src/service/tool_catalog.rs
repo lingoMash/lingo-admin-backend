@@ -727,22 +727,32 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["id"]
             }),
         ),
-        super_tool(
-            "ws.push",
-            "向在线用户推送实时消息（手动联调：system.notice / system.error / chat.delta / chat.done / chat.error）",
+        tool(
+            "message.push",
+            "向在线用户推送系统通知（全部在线或指定多个用户，经实时通道 system.notice 下发）",
             json!({
                 "type": "object",
                 "properties": {
-                    "scope": {"type": "string", "enum": ["all", "user"]},
-                    "userId": id_schema(),
-                    "type": {"type": "string", "enum": ["system", "chat"]},
-                    "subtype": {
-                        "type": "string",
-                        "enum": ["system.notice", "system.error", "chat.delta", "chat.done", "chat.error"]
-                    },
-                    "data": {"type": "object"}
+                    "scope": {"type": "string", "enum": ["all", "users"]},
+                    "userIds": id_array_schema(),
+                    "title": {"type": "string"},
+                    "content": {"type": "string"},
+                    "level": {"type": "string", "enum": ["info", "success", "warning", "error"]},
+                    "type": {"type": "integer", "enum": [0, 1, 2]}
                 },
-                "required": ["scope", "type", "subtype", "data"]
+                "required": ["scope", "title", "content"]
+            }),
+        ),
+        tool(
+            "llm.chat",
+            "与大模型对话（经实时通道 chat.message 发起，按 requestId 流式回填 chat.delta / chat.done；conversationId 缺省时新建会话并通过 chat.started 下发 id）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "conversationId": {"type": "string"}
+                },
+                "required": ["content"]
             }),
         ),
     ]
@@ -752,14 +762,6 @@ pub fn catalog() -> Vec<ToolSpec> {
 fn read_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
     ToolSpec {
         exposure: "both".to_string(),
-        ..tool(name, description, input_schema)
-    }
-}
-
-/// 超级管理员专属工具：不进入角色授权池，仅 super 可调用。
-fn super_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
-    ToolSpec {
-        super_only: true,
         ..tool(name, description, input_schema)
     }
 }

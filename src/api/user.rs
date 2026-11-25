@@ -9,8 +9,8 @@ use crate::auth::CurrentUser;
 use crate::domain::{User, UserPageQuery, UserProfileInput};
 use crate::error::AppError;
 use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
-use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
+use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
 
 /// 用户分页查询条件。
 #[derive(Debug, Deserialize)]

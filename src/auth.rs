@@ -204,12 +204,16 @@ pub async fn guard(
         return Err(AppError::Unauthorized("令牌已失效，请重新登录".into()));
     }
 
-    req.extensions_mut().insert(CurrentUser {
+    let current = CurrentUser {
         id: claims.uid,
         user_name: auth.user_name,
         ver: auth.token_version,
         jti: claims.jti,
         exp: claims.exp,
-    });
-    Ok(next.run(req).await)
+    };
+    req.extensions_mut().insert(current.clone());
+    let mut response = next.run(req).await;
+    // 出口翻译位于更外层，需要从响应扩展读取调用者来限定文件签名范围
+    response.extensions_mut().insert(current);
+    Ok(response)
 }

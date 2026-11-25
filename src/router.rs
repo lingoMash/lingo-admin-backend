@@ -155,16 +155,22 @@ pub fn build(state: AppState) -> Router {
         .route("/system/tools/{id}/test", post(api::tool::test))
         // 统一工具调用网关
         .route("/tools/{name}", post(api::tool::invoke))
+        // LLM 模型调用（状态 / 在线测试，仅超级管理员）
+        .route("/system/llm/status", get(api::llm::status))
+        .route("/system/llm/test", post(api::llm::test))
+        // 聊天附件签名链接刷新（按调用者范围签发）
+        .route("/llm/attachments/links", post(api::llm::attachment_links))
+        // 消息推送（独立功能：可选用户、在线概览、系统通知下发）
+        .route("/system/messages/targets", get(api::message::targets))
+        .route("/system/messages/status", get(api::message::status))
+        .route("/system/messages/push", post(api::message::push))
         // 日志查询（结果叠加调用者范围条件）
         .route("/logs/login", get(api::audit::login_logs))
         .route("/logs/oper", get(api::audit::oper_logs));
 
-    // 实时通信：票据必须登录后签发；手动推送与在线概览仅 super 可用
+    // 实时通信：票据必须登录后签发
     if state.config.ws.enabled {
-        protected = protected
-            .route("/auth/ws-ticket", get(api::ws::ticket))
-            .route("/system/ws/status", get(api::ws::status))
-            .route("/system/ws/push", post(api::ws::push));
+        protected = protected.route("/auth/ws-ticket", get(api::ws::ticket));
     }
 
     let protected = protected

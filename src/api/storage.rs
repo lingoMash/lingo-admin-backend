@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::service::storage_admin::{StorageDraft, StorageService, setting_json, storage_json};
-use crate::shared::response::ApiResponse;
 use crate::state::AppState;
+use crate::utils::response::ApiResponse;
 
 /// 存储连接新增 / 编辑入参。
 #[derive(Debug, Deserialize)]

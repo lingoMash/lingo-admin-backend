@@ -3,13 +3,13 @@ use serde_json::{Value, json};
 
 use crate::config::AppConfig;
 use crate::domain::{
-    FileCreateInput, FilePageQuery, FileRecord, FileRepository, Storage, StorageRepository,
-    ToolRepository,
+    FileCreateInput, FilePageQuery, FileRecord, FileReferenceGuard, FileRepository, Storage,
+    StorageRepository, ToolRepository,
 };
 use crate::error::AppError;
 use crate::infra::storage;
 use crate::service::access::{CallerContext, ensure_tool};
-use crate::shared::time::unix_millis;
+use crate::utils::time::unix_millis;
 
 const NAME_MAX: usize = 255;
 const EXT_MAX: usize = 16;
@@ -80,21 +80,24 @@ pub struct FileService<'a> {
     files: &'a dyn FileRepository,
     storages: &'a dyn StorageRepository,
     tools: &'a dyn ToolRepository,
+    guard: &'a dyn FileReferenceGuard,
     policy: &'a StoragePolicy,
 }
 
 impl<'a> FileService<'a> {
-    pub fn new(
     /// 绑定仓储、引用保护与存储策略。
+    pub fn new(
         files: &'a dyn FileRepository,
         storages: &'a dyn StorageRepository,
         tools: &'a dyn ToolRepository,
+        guard: &'a dyn FileReferenceGuard,
         policy: &'a StoragePolicy,
     ) -> Self {
         Self {
             files,
             storages,
             tools,
+            guard,
             policy,
         }
     }
@@ -119,10 +122,10 @@ impl<'a> FileService<'a> {
         Ok((page.total, views))
     }
 
+    /// 按 id 读取文件：先按调用者范围校验，再签发临时链接。
     pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<FileView, AppError> {
         ensure_tool(caller, self.tools, "file.get").await?;
         let record = self
-    /// 按 id 读取文件：先按调用者范围校验，再签发临时链接。
             .files
             .find_scoped(id, &caller.scope)
             .await?
@@ -167,7 +170,7 @@ impl<'a> FileService<'a> {
         }
         // 类型以内容魔数为准：拒绝 SVG，活动内容类型回落为八位字节流
         let mime =
-            crate::shared::mime::upload_mime(&draft.name, draft.mime.as_deref(), &draft.content)
+            crate::utils::mime::upload_mime(&draft.name, draft.mime.as_deref(), &draft.content)
                 .map_err(|message| AppError::BadRequest(message.to_string()))?;
         let dept_id = caller
             .dept_id
@@ -221,6 +224,13 @@ impl<'a> FileService<'a> {
                 };
             }
         };
+
+        // 业务引用优先于同哈希清理：消息附件仍指向该行时禁止删除，避免历史断链
+        if self.guard.file_referenced(record.id).await? {
+            return Err(AppError::BadRequest(
+                "文件已被会话消息引用，无法删除".into(),
+            ));
+        }
 
         if !self.files.delete_scoped(id, &caller.scope).await? {
             return Err(AppError::NotFound("文件不存在".into()));
@@ -339,7 +349,7 @@ pub async fn signed_url(
     let expires_at = Utc::now().timestamp_millis() + policy.presign_ttl_seconds * 1000;
     let url = if storage.driver == "s3" {
         let driver = storage::build(storage)?;
-        let force_download = crate::shared::mime::inline_image_mime(mime).is_none();
+        let force_download = crate::utils::mime::inline_image_mime(mime).is_none();
         driver
             .presign_get(
                 &storage::object_key(content_hash),
@@ -396,8 +406,8 @@ fn extension_of(name: &str) -> Option<String> {
 pub fn file_json(view: &FileView) -> Value {
     let record = &view.record;
     json!({
-        "id": crate::shared::id_json::id_text(record.id),
-        "storageId": crate::shared::id_json::id_text(record.storage_id),
+        "id": crate::utils::id_json::id_text(record.id),
+        "storageId": crate::utils::id_json::id_text(record.storage_id),
         "storageName": record.storage_name,
         "driver": record.driver,
         "hash": record.content_hash,
@@ -405,9 +415,9 @@ pub fn file_json(view: &FileView) -> Value {
         "ext": record.ext,
         "mime": record.mime,
         "size": record.size,
-        "deptId": crate::shared::id_json::id_text(record.dept_id),
+        "deptId": crate::utils::id_json::id_text(record.dept_id),
         "deptName": record.dept_name,
-        "createBy": crate::shared::id_json::id_text(record.create_by),
+        "createBy": crate::utils::id_json::id_text(record.create_by),
         "uploaderName": record.uploader_name,
         "url": view.url,
         "urlExpiresAt": view.url_expires_at,
@@ -415,6 +425,7 @@ pub fn file_json(view: &FileView) -> Value {
     })
 }
 
+/// 文件分页视图。
 pub fn file_page_json(total: i64, views: &[FileView]) -> Value {
     json!({
         "total": total,
@@ -425,7 +436,6 @@ pub fn file_page_json(total: i64, views: &[FileView]) -> Value {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-/// 文件分页视图。
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
@@ -640,7 +650,6 @@ mod tests {
     }
 
     struct GrantedTools;
-
     #[async_trait::async_trait]
     impl ToolRepository for GrantedTools {
         async fn list_registered(&self) -> anyhow::Result<Vec<Tool>> {
@@ -663,11 +672,11 @@ mod tests {
         }
 
         async fn list_for_user(&self, _user_id: i64) -> anyhow::Result<Vec<Tool>> {
-            Ok(vec![Tool {
+            let tool = |name: &str, description: &str| Tool {
                 id: 1,
-                name: "file.upload".into(),
+                name: name.into(),
                 module: "file".into(),
-                description: "上传文件".into(),
+                description: description.into(),
                 input_schema: json!({"type": "object"}),
                 output_schema: None,
                 exposure: "api".into(),
@@ -676,7 +685,11 @@ mod tests {
                 version: "0.1.0".into(),
                 status: "registered".into(),
                 super_only: false,
-            }])
+            };
+            Ok(vec![
+                tool("file.upload", "上传文件"),
+                tool("file.delete", "删除文件"),
+            ])
         }
 
         async fn update_status(&self, _id: i64, _status: &str) -> anyhow::Result<bool> {
@@ -685,6 +698,26 @@ mod tests {
 
         async fn delete(&self, _id: i64) -> anyhow::Result<bool> {
             Ok(false)
+        }
+    }
+
+    /// 默认无业务引用的保护桩：除专门用例外的删除行为保持不变。
+    struct NoReferences;
+
+    #[async_trait::async_trait]
+    impl FileReferenceGuard for NoReferences {
+        async fn file_referenced(&self, _file_id: i64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// 始终命中引用的保护桩：验证被引用文件禁止删除。
+    struct AlwaysReferenced;
+
+    #[async_trait::async_trait]
+    impl FileReferenceGuard for AlwaysReferenced {
+        async fn file_referenced(&self, _file_id: i64) -> anyhow::Result<bool> {
+            Ok(true)
         }
     }
 
@@ -735,7 +768,7 @@ mod tests {
             public_base_url: String::new(),
             url_secret: "secret".into(),
         };
-        let service = FileService::new(&files, &storages, &GrantedTools, &policy);
+        let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
 
         let first = service.upload(&owner, &draft(b"same")).await.unwrap();
@@ -776,7 +809,7 @@ mod tests {
             public_base_url: String::new(),
             url_secret: "secret".into(),
         };
-        let service = FileService::new(&files, &storages, &GrantedTools, &policy);
+        let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
 
         let cases: [(&str, Option<&str>, &[u8]); 3] = [
@@ -820,7 +853,7 @@ mod tests {
             public_base_url: String::new(),
             url_secret: "secret".into(),
         };
-        let service = FileService::new(&files, &storages, &GrantedTools, &policy);
+        let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
 
         let image = service
@@ -856,6 +889,35 @@ mod tests {
             Some("application/octet-stream"),
             "活动内容类型回落为八位字节流"
         );
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_files_referenced_by_business_data() {
+        let root = std::env::temp_dir().join(format!("lingo-file-ref-{}", uuid::Uuid::new_v4()));
+        let files = FakeFiles::new();
+        let storages = FakeStorages {
+            root: root.to_string_lossy().to_string(),
+            max_upload_mb: 1,
+        };
+        let policy = StoragePolicy {
+            local_root: storages.root.clone(),
+            max_upload_bytes: 10 * 1024 * 1024,
+            presign_ttl_seconds: 900,
+            public_base_url: String::new(),
+            url_secret: "secret".into(),
+        };
+        let service =
+            FileService::new(&files, &storages, &GrantedTools, &AlwaysReferenced, &policy);
+        let owner = caller(7);
+
+        let uploaded = service.upload(&owner, &draft(b"referenced")).await.unwrap();
+        assert!(
+            service.delete(&owner, uploaded.record.id).await.is_err(),
+            "业务仍引用时禁止删除"
+        );
+        assert_eq!(files.count(), 1, "被引用文件保留元数据");
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }

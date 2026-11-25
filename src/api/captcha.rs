@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::api::client_ip;
 use crate::error::AppError;
 use crate::service::captcha::CaptchaService;
-use crate::shared::response::ApiResponse;
 use crate::state::AppState;
+use crate::utils::response::ApiResponse;
 
 /// 滑块校验入参。
 #[derive(Debug, Deserialize)]

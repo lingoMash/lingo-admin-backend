@@ -194,7 +194,7 @@ mod pg_tests {
     use crate::infra::db::{SystemChannel, test_db};
 
     /// 种子：两个部门 + 一个归属部门 A 的用户
-    async fn seed(pool: &sqlx::PgPool, ids: &crate::shared::id::Snowflake) -> (i64, i64, i64) {
+    async fn seed(pool: &sqlx::PgPool, ids: &crate::utils::id::Snowflake) -> (i64, i64, i64) {
         let dept_a = ids.next_id().unwrap();
         let dept_b = ids.next_id().unwrap();
         let user_id = ids.next_id().unwrap();

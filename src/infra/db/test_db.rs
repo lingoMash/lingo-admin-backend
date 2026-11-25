@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
-use crate::shared::id::Snowflake;
+use crate::utils::id::Snowflake;
 
 /// 测试用雪花节点分配：并行用例各取不同工作节点，避免同一毫秒生成相同 id。
 static NEXT_WORKER: AtomicU8 = AtomicU8::new(0);

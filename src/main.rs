@@ -10,8 +10,8 @@ mod infra;
 mod logging;
 mod router;
 mod service;
-mod shared;
 mod state;
+mod utils;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,11 +20,12 @@ use std::time::Duration;
 
 use cache::Cache;
 use config::AppConfig;
+use domain::llm::ChatModel;
 use infra::db::SystemChannel;
 use service::audit::AuditService;
 use service::file::StoragePolicy;
-use shared::id;
 use state::{AppState, Repositories};
+use utils::id;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -62,8 +63,10 @@ async fn main() -> anyhow::Result<()> {
         posts: store.clone(),
         logs: store.clone(),
         files: store.clone(),
+        file_refs: store.clone(),
         storages: store.clone(),
-        configs: store,
+        configs: store.clone(),
+        conversations: store,
     });
     bootstrap::run(
         repos.users.as_ref(),
@@ -79,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));
     let ws_hub = Arc::new(service::ws::Hub::new(config.ws.max_connections_per_user));
+    let llm = build_llm(&config)?;
 
     let listen_addr = config.listen_addr();
     let app = router::build(AppState::new(
@@ -90,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
         storage_policy,
         captcha_backgrounds,
         ws_hub,
+        llm,
     ));
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
@@ -159,6 +164,40 @@ async fn build_bus(config: &AppConfig) -> anyhow::Result<Arc<bus::Bus>> {
             "配置 bus.backend=nats，但当前编译未启用 nats-bus feature（cargo run --features nats-bus）"
         ),
         other => anyhow::bail!("未知消息总线后端: {other}，可选值 none | nats"),
+    }
+}
+
+/// 装配根：按配置构造模型调用入口（规范 04：形态差异只出现在装配根）。
+///
+/// 未启用时返回 None；启用但未编译 `llm-genai` 时启动失败，避免静默降级。
+fn build_llm(config: &AppConfig) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
+    if !config.llm.enabled {
+        return Ok(None);
+    }
+
+    #[cfg(feature = "llm-genai")]
+    {
+        let key_env = config.llm.api_key_env.trim();
+        if std::env::var(key_env).is_err() {
+            tracing::warn!(
+                env = key_env,
+                "模型 API Key 环境变量未设置，调用将返回未授权错误"
+            );
+        }
+        let model = infra::llm::GenaiModel::new(&config.llm)?;
+        tracing::info!(
+            provider = %config.llm.provider,
+            model = %config.llm.model,
+            "LLM 模型调用已启用"
+        );
+        Ok(Some(Arc::new(model)))
+    }
+
+    #[cfg(not(feature = "llm-genai"))]
+    {
+        anyhow::bail!(
+            "配置 llm.enabled=true，但当前编译未启用 llm-genai feature（cargo run --features llm-genai）"
+        )
     }
 }
 

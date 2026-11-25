@@ -11,8 +11,8 @@ use crate::error::AppError;
 use crate::service::config::{
     ConfigDraft, ConfigEditDraft, ConfigService, config_json, config_page_json,
 };
-use crate::shared::response::ApiResponse;
 use crate::state::AppState;
+use crate::utils::response::ApiResponse;
 
 /// 参数清单查询：按参数键 / 名称模糊筛选，可按状态过滤。
 #[derive(Debug, Default, Deserialize)]

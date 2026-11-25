@@ -29,6 +29,7 @@ struct State {
 }
 
 impl Snowflake {
+    /// 构造生成器；节点 id 与数据中心 id 须在 0-31 之间。
     pub fn new(worker_id: u8, datacenter_id: u8) -> anyhow::Result<Self> {
         if u64::from(worker_id) > MAX_WORKER_ID {
             anyhow::bail!("雪花工作节点 id 超出范围：{worker_id}，允许 0-{MAX_WORKER_ID}");

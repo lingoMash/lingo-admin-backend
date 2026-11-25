@@ -3,6 +3,7 @@ pub mod config;
 pub mod dept;
 pub mod dict;
 pub mod file;
+pub mod llm_conversation;
 pub mod menu;
 pub mod post;
 pub mod role;
@@ -26,7 +27,7 @@ use sqlx::{
 };
 
 use crate::config::DatabaseConfig;
-use crate::shared::id::Snowflake;
+use crate::utils::id::Snowflake;
 
 /// 建立连接池；连接串只在数据访问层内使用（规范 01）。
 ///
@@ -60,8 +61,8 @@ pub struct PgStore {
 }
 
 impl PgStore {
-    pub fn new(pool: PgPool, ids: Arc<Snowflake>) -> Self {
     /// 用连接池与 id 生成器构造数据访问实现。
+    pub fn new(pool: PgPool, ids: Arc<Snowflake>) -> Self {
         Self { pool, ids }
     }
 }

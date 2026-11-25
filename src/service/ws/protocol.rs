@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::shared::time;
+use crate::utils::time;
 
 /// 协议版本：信封结构发生不兼容变更时递增。
 pub const PROTOCOL_VERSION: &str = "1";
@@ -34,8 +34,7 @@ pub mod system {
     pub const PING: &str = "system.ping";
     /// 服务端心跳应答。
     pub const PONG: &str = "system.pong";
-    /// 服务端主动通知（预留消息中心 / 公告）。
-    #[allow(dead_code)]
+    /// 服务端主动通知（消息推送 / 通知中心）。
     pub const NOTICE: &str = "system.notice";
     /// 系统级错误：格式、权限、限流、认证失效等。
     pub const ERROR: &str = "system.error";
@@ -45,16 +44,26 @@ pub mod system {
 pub mod chat {
     /// 客户端上行用户消息。
     pub const MESSAGE: &str = "chat.message";
-    /// 服务端下行增量内容（预留流式输出）。
-    #[allow(dead_code)]
+    /// 服务端下行增量内容（流式输出）。
     pub const DELTA: &str = "chat.delta";
     /// 服务端下行完成标记。
-    #[allow(dead_code)]
     pub const DONE: &str = "chat.done";
     /// 服务端下行聊天错误。
     pub const ERROR: &str = "chat.error";
     /// 客户端上行取消请求。
     pub const CANCEL: &str = "chat.cancel";
+    /// 客户端上行：请求会话列表。
+    pub const CONVERSATION_LIST: &str = "chat.conversation.list";
+    /// 客户端上行：打开指定会话并拉取历史。
+    pub const CONVERSATION_OPEN: &str = "chat.conversation.open";
+    /// 服务端下行：会话列表。
+    pub const CONVERSATIONS: &str = "chat.conversations";
+    /// 服务端下行：会话历史消息。
+    pub const HISTORY: &str = "chat.history";
+    /// 服务端下行：本次回复已绑定会话（新会话在此下发 id）。
+    pub const STARTED: &str = "chat.started";
+    /// 服务端下行：会话标题已由模型总结更新。
+    pub const TITLE: &str = "chat.conversation.title";
 }
 
 /// 统一消息信封：双向所有消息均使用该结构。
@@ -79,6 +88,7 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    /// 构造信封：生成消息 id 与毫秒时间戳，暂不关联请求 id。
     pub fn new(kind: &str, subtype: &str, data: Value) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
@@ -88,24 +98,23 @@ impl Envelope {
             request_id: None,
             data,
         }
-    /// 构造信封：生成消息 id 与毫秒时间戳，暂不关联请求 id。
     }
 
+    /// 构造系统分类信封。
     pub fn system(subtype: &str, data: Value) -> Self {
         Self::new(TYPE_SYSTEM, subtype, data)
     }
 
+    /// 构造聊天分类信封。
     pub fn chat(subtype: &str, data: Value) -> Self {
         Self::new(TYPE_CHAT, subtype, data)
     }
 
     /// 系统级错误消息。
-    /// 构造系统分类信封。
     pub fn system_error(code: &str, message: &str) -> Self {
         Self::system(
             system::ERROR,
             json!(ErrorPayload {
-    /// 构造聊天分类信封。
                 code: code.to_string(),
                 message: message.to_string(),
             }),
@@ -141,6 +150,7 @@ impl Envelope {
             .is_some_and(|rest| rest.starts_with('.'))
     }
 
+    /// 序列化为 JSON 文本。
     pub fn to_text(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
@@ -150,7 +160,6 @@ impl Envelope {
 pub fn parse_client(text: &str) -> Result<Envelope, &'static str> {
     let envelope: Envelope = serde_json::from_str(text).map_err(|_| "invalid_message")?;
     if envelope.id.trim().is_empty() {
-    /// 序列化为 JSON 文本。
         return Err("invalid_message");
     }
     if !envelope.is_known_category() {
@@ -166,31 +175,33 @@ pub fn parse_client(text: &str) -> Result<Envelope, &'static str> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadyPayload {
+    /// 已认证用户标识，字符串化下发
     pub user_id: String,
+    /// 本次连接的唯一标识
     pub connection_id: String,
+    /// 服务端协议版本号
     pub protocol_version: String,
+    /// 服务端心跳间隔（秒）
     pub heartbeat_interval_seconds: u64,
+    /// 服务端当前时间（毫秒时间戳）
     pub server_time: i64,
 }
 
 /// 客户端心跳负载。
 #[derive(Debug, Default, Deserialize)]
-    /// 已认证用户标识，字符串化下发
 #[serde(default, rename_all = "camelCase")]
-    /// 本次连接的唯一标识
 pub struct PingPayload {
-    /// 服务端协议版本号
     /// 客户端本地时间，用于估算时钟偏移
-    /// 服务端心跳间隔（秒）
     pub client_time: Option<i64>,
-    /// 服务端当前时间（毫秒时间戳）
 }
 
 /// 服务端心跳应答负载。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PongPayload {
+    /// 原样回传的客户端时间（毫秒时间戳）
     pub client_time: Option<i64>,
+    /// 服务端应答时间（毫秒时间戳）
     pub server_time: i64,
 }
 
@@ -198,28 +209,135 @@ pub struct PongPayload {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorPayload {
+    /// 错误码，客户端按此判定
     pub code: String,
-    /// 原样回传的客户端时间（毫秒时间戳）
+    /// 错误描述，仅作开发期辅助
     pub message: String,
-    /// 服务端应答时间（毫秒时间戳）
 }
 
 /// 聊天上行负载。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ChatMessagePayload {
-    /// 会话标识：由后续大模型会话模块定义，当前仅原样回填
-    /// 错误码，客户端按此判定
-    pub session_id: Option<String>,
-    /// 错误描述，仅作开发期辅助
+    /// 目标会话；缺省时由服务端新建会话并在 `chat.started` 下发 id
+    #[serde(deserialize_with = "crate::utils::id_json::deserialize_opt_id")]
+    pub conversation_id: Option<i64>,
+    /// 用户消息正文；无附件时不得为空
     pub content: String,
+    /// 本次消息携带的附件：名称 / 类型 / 大小由服务端按文件记录补全
+    pub attachments: Vec<AttachmentRefPayload>,
+}
+
+/// 上行附件引用：只传文件 id 与可选展示路径。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRefPayload {
+    /// 引用已上传文件的雪花 id
+    #[serde(deserialize_with = "crate::utils::id_json::deserialize_id")]
+    pub file_id: i64,
+    /// 文件夹内相对路径，仅用于展示
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// 打开会话的上行负载。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationOpenPayload {
+    /// 要打开的会话 id
+    #[serde(deserialize_with = "crate::utils::id_json::deserialize_id")]
+    pub conversation_id: i64,
+}
+
+/// 会话摘要：列表、开始与历史共用。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummaryPayload {
+    /// 雪花 id 以字符串下发，避免前端精度丢失
+    pub id: String,
+    /// 会话标题
+    pub title: String,
+    /// 最后消息时间（毫秒时间戳）
+    pub last_message_at: i64,
+}
+
+/// 会话列表负载。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationListPayload {
+    /// 调用者名下的会话摘要列表
+    pub conversations: Vec<ConversationSummaryPayload>,
+}
+
+/// 回复开始负载：新会话在此拿到 id 与初始标题。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedPayload {
+    /// 本次回复绑定的会话摘要
+    pub conversation: ConversationSummaryPayload,
+}
+
+/// 会话历史负载。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPayload {
+    /// 历史所属会话摘要
+    pub conversation: ConversationSummaryPayload,
+    /// 按时间升序排列的历史消息
+    pub messages: Vec<HistoryMessagePayload>,
+}
+
+/// 历史消息：只读展示，按时间升序。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryMessagePayload {
+    /// 消息 id，字符串化下发
+    pub id: String,
+    /// 消息角色
+    pub role: String,
+    /// 消息正文
+    pub content: String,
+    /// 毫秒时间戳
+    pub created_at: i64,
+    /// 附件列表；`fileUrl` 由出口翻译按调用者范围补齐
+    pub attachments: Vec<HistoryAttachmentPayload>,
+}
+
+/// 历史消息附件：展示快照 + 文件 id。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAttachmentPayload {
+    /// 雪花 id 以字符串下发，避免前端精度丢失
+    pub file_id: String,
+    /// 附件展示名称快照
+    pub name: String,
+    /// 附件 MIME 类型
+    pub mime: Option<String>,
+    /// 附件字节数
+    pub size: i64,
+    /// 文件夹内相对路径，仅用于展示
+    pub path: Option<String>,
+    /// 上传批次标识；无批次时为空
+    pub batch_id: Option<String>,
+}
+
+/// 会话标题更新负载。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTitlePayload {
+    /// 会话 id，字符串化下发
+    pub conversation_id: String,
+    /// 模型总结后的新标题
+    pub title: String,
 }
 
 /// 聊天错误负载。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatErrorPayload {
+    /// 错误码，客户端按此判定
     pub code: String,
+    /// 错误描述
     pub message: String,
 }
 
@@ -292,5 +410,3 @@ mod tests {
         );
     }
 }
-    /// 错误码，客户端按此判定
-    /// 错误描述

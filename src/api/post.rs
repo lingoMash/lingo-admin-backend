@@ -9,8 +9,8 @@ use crate::auth::CurrentUser;
 use crate::domain::Post;
 use crate::error::AppError;
 use crate::service::post::{PostDraft, PostService};
-use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
+use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
 
 /// 岗位新增 / 编辑入参。
 #[derive(Debug, Deserialize)]

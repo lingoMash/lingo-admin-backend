@@ -11,8 +11,8 @@ use crate::auth::CurrentUser;
 use crate::domain::{DictItem, DictType};
 use crate::error::AppError;
 use crate::service::dict::{DictItemDraft, DictService, DictTypeDraft};
-use crate::shared::{id_json, response::ApiResponse, time::unix_millis};
 use crate::state::AppState;
+use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
 
 /// 字典项消费查询：按字典编码返回启用项
 #[derive(Debug, Deserialize)]

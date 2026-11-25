@@ -7,7 +7,7 @@ use crate::error::AppError;
 use crate::infra::storage;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::file::StoragePolicy;
-use crate::shared::time::unix_millis;
+use crate::utils::time::unix_millis;
 
 const NAME_MAX: usize = 64;
 const REMARK_MAX: usize = 500;
@@ -339,7 +339,7 @@ fn required(value: Option<&str>, label: &str) -> Result<String, AppError> {
 /// 存储连接对外视图：SecretKey 只暴露是否已配置。
 pub fn storage_json(storage: &Storage) -> Value {
     json!({
-        "id": crate::shared::id_json::id_text(storage.id),
+        "id": crate::utils::id_json::id_text(storage.id),
         "name": storage.name,
         "driver": storage.driver,
         "rootPath": storage.root_path,
@@ -360,7 +360,7 @@ pub fn storage_json(storage: &Storage) -> Value {
 pub fn setting_json(setting: &StorageSetting) -> Value {
     json!({
         "maxUploadMb": setting.max_upload_mb,
-        "updateBy": setting.update_by.map(crate::shared::id_json::id_text),
+        "updateBy": setting.update_by.map(crate::utils::id_json::id_text),
         "updatedAt": unix_millis(setting.updated_at),
     })
 }

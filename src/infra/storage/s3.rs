@@ -245,7 +245,7 @@ impl StorageDriver for S3Driver {
             request = request.header(reqwest::header::CONTENT_TYPE, mime);
         }
         // 仅白名单栅格图片允许内联展示，其余对象一律以附件形式返回
-        if crate::shared::mime::inline_image_mime(mime).is_none() {
+        if crate::utils::mime::inline_image_mime(mime).is_none() {
             request = request.header(reqwest::header::CONTENT_DISPOSITION, "attachment");
         }
         let response = request.send().await?;

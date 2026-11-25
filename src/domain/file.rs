@@ -98,6 +98,16 @@ pub struct FileCreateInput {
     pub create_by: i64,
 }
 
+/// 文件引用保护端口：删除前由业务模块判定是否仍被引用。
+///
+/// 文件模块不依赖具体业务表结构，引用方实现本端口即可（如 LLM 消息附件）。
+#[async_trait]
+pub trait FileReferenceGuard: Send + Sync {
+    /// 该文件是否仍被业务数据引用。
+    async fn file_referenced(&self, file_id: i64) -> anyhow::Result<bool>;
+}
+
+/// 文件元数据仓储：读取与删除均按调用者的范围条件约束。
 #[async_trait]
 pub trait FileRepository: Send + Sync {
     /// 分页查询：范围条件由仓储落成查询条件。
@@ -107,13 +117,17 @@ pub trait FileRepository: Send + Sync {
     /// 按 id 查询（供预签名下载使用）。
     async fn find(&self, id: i64) -> anyhow::Result<Option<FileRecord>>;
 
-    /// 批量查询签名所需的文件引用（出口翻译用）。
+    /// 按 id 在调用者范围条件内批量查询签名引用。
     ///
     /// 默认实现逐个读取；PostgreSQL 实现单次批量查询。
-    async fn list_refs_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<FileRef>> {
+    async fn list_refs_by_ids_scoped(
+        &self,
+        ids: &[i64],
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Vec<FileRef>> {
         let mut refs = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(record) = self.find(*id).await? {
+            if let Some(record) = self.find_scoped(*id, scope).await? {
                 refs.push(FileRef {
                     id: record.id,
                     storage_id: record.storage_id,
@@ -123,6 +137,23 @@ pub trait FileRepository: Send + Sync {
             }
         }
         Ok(refs)
+    }
+
+    /// 按 id 在调用者范围条件内批量读取文件元数据（附件快照用）。
+    ///
+    /// 默认实现逐个读取；PostgreSQL 实现单次批量查询。
+    async fn list_records_by_ids_scoped(
+        &self,
+        ids: &[i64],
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Vec<FileRecord>> {
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self.find_scoped(*id, scope).await? {
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
 
     /// 按 id 在调用者范围条件内查询。

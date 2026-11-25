@@ -32,17 +32,20 @@ pub struct AppConfig {
     pub snowflake: SnowflakeConfig,
     /// 文件存储配置
     pub storage: StorageConfig,
+    /// LLM 模型调用配置：整段缺省时视为未启用，兼容既有配置文件
+    #[serde(default)]
+    pub llm: LlmConfig,
 }
 
+/// HTTP 服务监听配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
+    /// 监听主机地址
     pub host: String,
-/// HTTP 服务监听配置。
+    /// 监听端口
     pub port: u16,
 }
-    /// 监听主机地址
 
-    /// 监听端口
 /// 日志配置：运行模式决定是否输出 SQL 与请求 / 响应明细。
 #[derive(Debug, Clone, Deserialize)]
 pub struct LogConfig {
@@ -81,34 +84,34 @@ impl LogMode {
     }
 }
 
+/// 服务名与版本标识。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServiceConfig {
+    /// 服务名
     pub name: String,
-/// 服务名与版本标识。
+    /// 服务版本号
     pub version: String,
 }
-    /// 服务名
 
-    /// 服务版本号
+/// 缓存配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
     /// 缓存后端：memory | redis
-/// 缓存配置。
     pub backend: String,
     /// redis 连接串（backend=redis 时使用；仅 redis-cache feature 编译时读取）
     #[cfg_attr(not(feature = "redis-cache"), allow(dead_code))]
     pub redis_url: String,
 }
 
+/// 数据库连接配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
+    /// PostgreSQL 连接串（可由环境变量 DATABASE_URL 覆盖）
     pub url: String,
-/// 数据库连接配置。
+    /// 连接池最大连接数
     pub max_connections: u32,
 }
-    /// PostgreSQL 连接串（可由环境变量 DATABASE_URL 覆盖）
 
-    /// 连接池最大连接数
 /// 消息总线配置：只承载发布订阅通知，不参与事务与一致性（规范 11）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -143,17 +146,17 @@ impl Default for BusConfig {
     }
 }
 
+/// 登录令牌配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
-    pub jwt_secret: String,
-/// 登录令牌配置。
-    pub access_ttl_minutes: i64,
-    pub refresh_ttl_days: i64,
     /// JWT 签名密钥（可由环境变量 JWT_SECRET 覆盖）
-}
+    pub jwt_secret: String,
     /// 访问令牌有效期（分钟）
-
+    pub access_ttl_minutes: i64,
     /// 刷新令牌有效期（天）
+    pub refresh_ttl_days: i64,
+}
+
 /// WebSocket 实时通信配置。
 ///
 /// 认证采用一次性票据：登录态经 REST 换取短时（默认 30 秒）单次票据，
@@ -292,10 +295,10 @@ pub struct CaptchaConfig {
     pub background_dir: String,
 }
 
+/// 文件存储配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
     /// 本地存储根目录（连接未填写 root_path 时使用）
-/// 文件存储配置。
     pub local_root: String,
     /// 单文件上传上限（MB）
     pub max_upload_mb: u64,
@@ -305,13 +308,103 @@ pub struct StorageConfig {
     pub public_base_url: String,
 }
 
+/// 雪花 id 节点配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct SnowflakeConfig {
     /// 工作节点，多实例部署时必须互不相同（0-31）
-/// 雪花 id 节点配置。
     pub worker_id: u8,
     /// 数据中心（0-31）
     pub datacenter_id: u8,
+}
+
+/// LLM 模型调用配置。
+///
+/// 只描述「连哪个模型」与调用边界；API Key 本身只经环境变量注入，
+/// 配置里仅保存变量名。整段缺省时视为未启用。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// 是否启用模型调用；启用需以 `llm-genai` feature 编译
+    pub enabled: bool,
+    /// genai 适配器标识：openai | anthropic | gemini | deepseek | moonshot | zai | ollama 等
+    pub provider: String,
+    /// 自定义端点；留空使用 provider 默认端点
+    pub base_url: String,
+    /// 默认模型名
+    pub model: String,
+    /// API Key 所在环境变量名（值不落配置文件）
+    pub api_key_env: String,
+    /// 系统提示；留空时不带系统提示
+    pub system_prompt: String,
+    /// 采样温度；留空使用模型默认
+    pub temperature: Option<f64>,
+    /// 最大输出 token；留空使用模型默认
+    pub max_tokens: Option<u32>,
+    /// 是否要求提供方在流式响应中回传 token 用量
+    ///
+    /// 开启后 genai 会附带 `stream_options.include_usage`；部分 OpenAI 兼容实现
+    /// （如硅基流动 Qwen3.5 系列）会因此显著延迟首包，可关闭以换取速度。
+    pub capture_usage: bool,
+    /// 单次模型调用总超时（秒）
+    pub timeout_seconds: u64,
+    /// 流式读取空闲超时（秒）：必须不大于总超时
+    pub stream_read_timeout_seconds: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "openai".to_string(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: "LLM_API_KEY".to_string(),
+            system_prompt: String::new(),
+            temperature: None,
+            max_tokens: None,
+            capture_usage: true,
+            timeout_seconds: 60,
+            stream_read_timeout_seconds: 30,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// 启动期校验：启用时提供方、模型与超时边界必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.provider.trim().is_empty() {
+            anyhow::bail!("模型提供方未配置：llm.provider");
+        }
+        if self.model.trim().is_empty() {
+            anyhow::bail!("默认模型未配置：llm.model");
+        }
+        if self.api_key_env.trim().is_empty() {
+            anyhow::bail!("模型 API Key 环境变量名未配置：llm.api_key_env");
+        }
+        if self.timeout_seconds == 0 {
+            anyhow::bail!("模型调用总超时必须大于 0：llm.timeout_seconds");
+        }
+        if self.stream_read_timeout_seconds == 0 {
+            anyhow::bail!("流式读取超时必须大于 0：llm.stream_read_timeout_seconds");
+        }
+        if self.stream_read_timeout_seconds > self.timeout_seconds {
+            anyhow::bail!("流式读取超时不得大于总超时：llm.stream_read_timeout_seconds");
+        }
+        if let Some(temperature) = self.temperature
+            && !(0.0..=2.0).contains(&temperature)
+        {
+            anyhow::bail!("采样温度必须在 0-2 之间：llm.temperature");
+        }
+        if let Some(max_tokens) = self.max_tokens
+            && max_tokens == 0
+        {
+            anyhow::bail!("最大输出 token 必须大于 0：llm.max_tokens");
+        }
+        Ok(())
+    }
 }
 
 impl CaptchaConfig {
@@ -422,11 +515,12 @@ impl AppConfig {
         }
         self.ws.validate()?;
         self.captcha.validate()?;
+        self.llm.validate()?;
         Ok(())
     }
 
+    /// 监听地址：`host:port`
     pub fn listen_addr(&self) -> String {
         format!("{}:{}", self.server.host, self.server.port)
     }
 }
-    /// 监听地址：`host:port`
