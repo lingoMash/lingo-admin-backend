@@ -118,8 +118,9 @@ system_prompt = ""
 # max_tokens = 2048
 # 是否要求流式响应回传 token 用量；遇到首包严重延迟的兼容实现（如硅基流动 Qwen3.5-4B）可关闭
 capture_usage = true
-# 单次模型调用总超时（秒）
-timeout_seconds = 60
+# 单次模型调用总超时（秒）：覆盖建连（等响应头）与整段流式读取；
+# 复杂上下文在 OpenAI 兼容网关上的预填充可能超过 1 分钟，过小会报首包超时
+timeout_seconds = 300
 # 流式读取空闲超时（秒），不得大于总超时
 stream_read_timeout_seconds = 30
 # 单 run 最大 step 数（一次模型调用或一次工具执行各算一步）；0 表示不限
@@ -142,6 +143,9 @@ context_token_budget = 24000
 [llm.memory]
 # 是否启用长期记忆：检索注入 + memory.save 工具 + 保留策略
 enabled = true
+# 检索方式：keyword（关键词 + 重要度 + 时间衰减）| vector（pgvector 语义召回）| hybrid（两路 RRF 融合）
+# vector / hybrid 需同时启用 llm.embedding，并已执行 backend/sql-optional/llm_memory_vector.sql
+retrieval = "hybrid"
 # 每次注入模型的最大记忆条数
 max_inject = 8
 # 每个作用域参与打分的候选上限
@@ -151,6 +155,18 @@ max_per_scope = 500
 # 默认保留天数；0 表示不过期
 default_ttl_days = 90
 
+[llm.embedding]
+# 是否启用文本嵌入：向量 / 混合记忆检索的前置；未启用时只能使用 keyword
+enabled = true
+# 提供方、端点与 Key 变量名留空时复用 [llm] 的配置
+provider = ""
+base_url = ""
+api_key_env = ""
+# 嵌入模型名（如 BAAI/bge-m3）；写入与查询必须同一模型同一维度
+model = "BAAI/bge-m3"
+# 向量维度：必须与 sql-optional 中 vector(n) 列定义一致
+dimension = 1024
+
 [llm.worker]
 # 同时执行的 run 上限；超出的 run 留在 queued 排队等待
 concurrency = 5
@@ -159,8 +175,8 @@ poll_interval_ms = 800
 max_poll_interval_ms = 5000
 # 租约过期扫描间隔（秒）
 recover_interval_secs = 30
-# 租约时长（秒）；必须覆盖单次模型调用总超时
-lease_seconds = 120
+# 租约时长（秒）；必须大于单次模型调用总超时，否则等首包期间会被恢复扫描重复领取
+lease_seconds = 420
 # 单 run 最大领取次数，超过即死信（不再重试）
 max_attempts = 3
 # 租约过期后的指数退避：base * 2^(attempt-1)，不超过 max
