@@ -21,6 +21,8 @@ pub enum AppError {
     Forbidden(String),
     /// 资源不存在
     NotFound(String),
+    /// 资源状态冲突（并发修改、重复提交）
+    Conflict(String),
     /// 缓存操作失败
     Cache(CacheError),
     /// 兜底的内部错误
@@ -34,6 +36,7 @@ impl IntoResponse for AppError {
             AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, 401, m),
             AppError::Forbidden(m) => (StatusCode::OK, 403, m),
             AppError::NotFound(m) => (StatusCode::OK, 404, m),
+            AppError::Conflict(m) => (StatusCode::OK, 409, m),
             AppError::Cache(e) => {
                 tracing::error!(error = %e, "缓存错误");
                 (

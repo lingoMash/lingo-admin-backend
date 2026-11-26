@@ -808,6 +808,7 @@ fn error_result(error: &AppError) -> String {
         AppError::Unauthorized(message) => (401, message.as_str()),
         AppError::Forbidden(message) => (403, message.as_str()),
         AppError::NotFound(message) => (404, message.as_str()),
+        AppError::Conflict(message) => (409, message.as_str()),
         AppError::Cache(_) => (500, "基础设施异常"),
         AppError::Internal(_) => (500, "服务内部错误"),
     };
