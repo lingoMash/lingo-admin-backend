@@ -6,11 +6,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
-use crate::domain::Dept;
 use crate::error::AppError;
-use crate::service::dept::{DeptDraft, DeptNode, DeptService};
+use crate::service::dept::{DeptDraft, DeptService};
+use crate::service::view;
 use crate::state::AppState;
-use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
+use crate::utils::{id_json, response::ApiResponse};
 
 /// 部门新增 / 编辑入参。
 #[derive(Debug, Deserialize)]
@@ -54,7 +54,7 @@ pub async fn list(
     let tree = DeptService::new(state.repos.depts.as_ref(), state.repos.tools.as_ref())
         .tree(&caller)
         .await?;
-    let data: Vec<Value> = tree.into_iter().map(dept_node_json).collect();
+    let data: Vec<Value> = tree.iter().map(view::dept_node_json).collect();
     Ok(Json(ApiResponse::ok(json!(data))))
 }
 
@@ -68,7 +68,7 @@ pub async fn create(
     let dept = DeptService::new(state.repos.depts.as_ref(), state.repos.tools.as_ref())
         .create(&caller, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(dept_json(dept))))
+    Ok(Json(ApiResponse::ok(view::dept_json(&dept))))
 }
 
 /// 编辑部门：PUT /api/v1/system/depts/{id}
@@ -82,7 +82,7 @@ pub async fn update(
     let dept = DeptService::new(state.repos.depts.as_ref(), state.repos.tools.as_ref())
         .update(&caller, id, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(dept_json(dept))))
+    Ok(Json(ApiResponse::ok(view::dept_json(&dept))))
 }
 
 /// 删除部门：DELETE /api/v1/system/depts/{id}
@@ -96,38 +96,4 @@ pub async fn delete(
         .delete(&caller, id)
         .await?;
     Ok(Json(ApiResponse::ok(json!(null))))
-}
-
-/// 部门树节点 JSON（角色数据范围的部门树共用）。
-pub(crate) fn dept_node_json(node: DeptNode) -> Value {
-    let dept = node.dept;
-    json!({
-        "id": id_json::id_text(dept.id),
-        "pid": id_json::opt_id_text(dept.pid),
-        "name": dept.name,
-        "deptType": dept.dept_type,
-        "sort": dept.sort,
-        "leader": dept.leader,
-        "status": dept.status,
-        "userCount": dept.user_count,
-        "createdAt": unix_millis(dept.created_at),
-        "updatedAt": unix_millis(dept.updated_at),
-        "children": node.children.into_iter().map(dept_node_json).collect::<Vec<Value>>(),
-    })
-}
-
-/// 单个部门 JSON。
-pub(crate) fn dept_json(dept: Dept) -> Value {
-    json!({
-        "id": id_json::id_text(dept.id),
-        "pid": id_json::opt_id_text(dept.pid),
-        "name": dept.name,
-        "deptType": dept.dept_type,
-        "sort": dept.sort,
-        "leader": dept.leader,
-        "status": dept.status,
-        "userCount": dept.user_count,
-        "createdAt": unix_millis(dept.created_at),
-        "updatedAt": unix_millis(dept.updated_at),
-    })
 }

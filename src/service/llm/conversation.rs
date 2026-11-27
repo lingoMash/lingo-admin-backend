@@ -1,6 +1,7 @@
 //! 对话会话编排：会话读取、消息落库、上下文装配与标题总结。
 //!
-//! 会话存储统一走 `ConversationRepository`；本模块不感知数据库方言。
+//! 位于 llm 模块接缝内：runner 的标题总结与 chat 的上下文装配都依赖这里；
+//! 会话存储统一走 `ConversationRepository`，本模块不感知数据库方言。
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -41,6 +42,11 @@ impl<'a> ConversationService<'a> {
     /// 新建会话，标题取初始值。
     pub async fn create(&self, user_id: i64, title: &str) -> anyhow::Result<Conversation> {
         self.repo.create(user_id, title).await
+    }
+
+    /// 删除调用者名下的会话；消息、附件、运行记录与会话级记忆一并清理。
+    pub async fn delete(&self, user_id: i64, id: i64) -> anyhow::Result<bool> {
+        self.repo.delete(user_id, id).await
     }
 
     /// 追加消息并携带附件：消息与附件在同一事务内写入。
@@ -97,7 +103,7 @@ impl<'a> ConversationService<'a> {
                 {
                     for name in names {
                         content.push_str("\n[附件: ");
-                        content.push_str(&truncate(&name, MAX_ATTACHMENT_NAME_CHARS));
+                        content.push_str(&truncate_chars(&name, MAX_ATTACHMENT_NAME_CHARS));
                         content.push(']');
                     }
                 }
@@ -127,8 +133,8 @@ pub async fn summarize_title(
 ) -> Option<String> {
     let prompt = format!(
         "用户：{}\n助手：{}",
-        truncate(user_text, 400),
-        truncate(assistant_text, 400)
+        truncate_chars(user_text, 400),
+        truncate_chars(assistant_text, 400)
     );
     let request = ChatRequest {
         model: None,
@@ -187,7 +193,7 @@ pub fn normalize_title(raw: &str) -> Option<String> {
 }
 
 /// 按字符截断，避免把多字节字符切断。
-fn truncate(text: &str, max_chars: usize) -> String {
+fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }

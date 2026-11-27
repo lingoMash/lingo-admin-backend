@@ -13,13 +13,12 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
 use crate::config::LlmWorkerConfig;
-use crate::domain::llm::{ChatModel, DEFAULT_CONVERSATION_TITLE, Role, RunRecord};
+use crate::domain::llm::{ChatModel, Role, RunRecord};
 use crate::service::access::{AccessService, CallerContext};
+use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::chat;
-use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
-use crate::service::llm::policy;
+use crate::service::llm::memory::MemoryService;
 use crate::service::llm::runner::{self, RunEvent, RunJob, RunSink};
-use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
 use crate::state::AppState;
 
 /// 恢复用事件出口：没有在线客户端，只记录关键节点。
@@ -53,13 +52,10 @@ impl RunSink for LogSink {
 
 /// 启动队列 worker：未启用模型调用时直接跳过。
 pub fn spawn_worker(state: AppState) {
-    if state.llm.is_none() {
+    let Some(model) = state.llm.clone() else {
         return;
-    }
+    };
     tokio::spawn(async move {
-        let Some(model) = state.llm.clone() else {
-            return;
-        };
         Worker {
             state,
             model,
@@ -201,17 +197,15 @@ impl Worker {
             Ok(count) => tracing::info!(count, "租约过期的运行已按退避重新排队"),
             Err(error) => tracing::warn!(error = %error, "租约回收失败"),
         }
-        // 记忆保留策略与队列恢复同频：到期记录不再参与召回
-        if self.state.config.llm.memory.enabled {
-            let service = MemoryService::new(
-                self.state.repos.memories.clone(),
-                self.state.config.llm.memory.clone(),
-            );
-            match service.maintain().await {
-                Ok(0) => {}
-                Ok(count) => tracing::info!(count, "过期记忆已标记"),
-                Err(error) => tracing::warn!(error = %error, "记忆保留策略执行失败"),
-            }
+        // 记忆保留策略与队列恢复同频：到期记录不再参与召回；关闭时 maintain 直接返回 0
+        let service = MemoryService::new(
+            self.state.repos.memories.clone(),
+            self.state.config.llm.memory.clone(),
+        );
+        match service.maintain().await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "过期记忆已标记"),
+            Err(error) => tracing::warn!(error = %error, "记忆保留策略执行失败"),
         }
     }
 }
@@ -233,12 +227,16 @@ async fn run_claimed(
         }
         Err(error) => {
             tracing::warn!(error = %error, run_id, "恢复 run 失败");
-            let _ = state.repos.runs.fail(run_id, "恢复运行失败").await;
+            if let Err(fail_error) = state.repos.runs.fail(run_id, "恢复运行失败").await {
+                tracing::warn!(error = %fail_error, run_id, "标记运行失败状态失败，等待租约回收");
+            }
         }
     }
 }
 
-/// 还原一次 run 所需的全部输入：调用者上下文、最后一条用户消息与工具桥。
+/// 还原一次 run 所需的全部输入：调用者上下文、最后一条用户消息与事件出口。
+///
+/// 记忆与工具桥的接线由 `assembly` 统一完成，这里只负责恢复路径的差异。
 async fn build_job(
     state: &AppState,
     model: Arc<dyn ChatModel>,
@@ -246,6 +244,7 @@ async fn build_job(
     lease_seconds: i64,
     record: RunRecord,
 ) -> anyhow::Result<RunJob> {
+    let run_id = record.id;
     let conversation = state
         .repos
         .conversations
@@ -269,58 +268,16 @@ async fn build_job(
     let caller = resolve_caller(state, record.user_id).await?;
 
     // 长期记忆：恢复运行同样注入历史记忆，来源消息为最后一条用户消息
-    let memory = state.config.llm.memory.enabled.then(|| {
-        Arc::new(SessionMemory::new(
-            Arc::new(MemoryService::new(
-                state.repos.memories.clone(),
-                state.config.llm.memory.clone(),
-            )),
-            record.user_id,
-            record.conversation_id,
-            source_message_id,
-        ))
-    });
-    let memory_port: Option<Arc<dyn MemoryPort>> =
-        memory.clone().map(|memory| memory as Arc<dyn MemoryPort>);
-    let memory_writer: Option<Arc<dyn MemoryWriter>> =
-        memory.map(|memory| memory as Arc<dyn MemoryWriter>);
-
-    let mut bridge = ToolBridge::new(
-        state.repos.tools.clone(),
-        Arc::new(GatewayInvoker::from_state(state)),
-        caller.clone(),
-        policy::risk_policy(&state.config.llm),
-        policy::tool_limits(&state.config.llm),
-    );
-    if let Some(writer) = memory_writer {
-        bridge = bridge.with_memory(writer);
-    }
-    let bridge: Arc<dyn ToolPort> = Arc::new(bridge);
-
-    Ok(RunJob {
-        run_id: record.id,
-        user_id: record.user_id,
-        conversation_id: record.conversation_id,
+    Ok(RunAssembler::from_state(state, model).assemble(RunInput {
+        record,
+        conversation,
         user_text,
-        title_pending: conversation.title == DEFAULT_CONVERSATION_TITLE,
-        model,
-        repo: state.repos.conversations.clone(),
-        run_repo: Some(state.repos.runs.clone()),
+        source_message_id,
+        caller,
+        sink: Arc::new(LogSink { run_id }),
         worker_id: owner.to_string(),
         lease_seconds,
-        sink: Arc::new(LogSink { run_id: record.id }),
-        bridge: Some(bridge),
-        memory: memory_port,
-        context_token_budget: state.config.llm.context_token_budget,
-        caller,
-        limits: record.apply_limits(chat::run_limits(&state.config.llm)),
-        timeout: Duration::from_secs(state.config.llm.timeout_seconds.max(1)),
-        system_prompt: state.config.llm.system_prompt.clone(),
-        temperature: state.config.llm.temperature,
-        max_tokens: state.config.llm.max_tokens,
-        trace_id: record.trace_id.clone(),
-        observability: state.config.llm.observability.clone(),
-    })
+    }))
 }
 
 /// 恢复调用者上下文：用户被删除或角色失效时运行不可继续。

@@ -131,6 +131,27 @@ impl ConversationRepository for PgStore {
         Ok(row.into())
     }
 
+    async fn delete(&self, user_id: i64, id: i64) -> anyhow::Result<bool> {
+        // 归属校验与删除合并为单条语句；消息、附件与 run 由外键级联清理。
+        // 会话级记忆没有外键，需在同一事务内显式清理，避免删除后残留。
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query("DELETE FROM llm_conversation WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 1 {
+            sqlx::query(
+                "DELETE FROM llm_memory WHERE scope_kind = 'conversation' AND scope_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn append_message_with_attachments(
         &self,
         conversation_id: i64,
@@ -341,6 +362,20 @@ mod pg_tests {
 
         assert_eq!(store.list_by_user(owner).await.unwrap().len(), 1);
         assert!(store.list_by_user(other).await.unwrap().is_empty());
+
+        // 删除严格限定归属：他人删除无效，本人删除后消息随之级联清理
+        assert!(!store.delete(other, created.id).await.unwrap());
+        assert!(store.find(owner, created.id).await.unwrap().is_some());
+        assert!(store.delete(owner, created.id).await.unwrap());
+        assert!(store.find(owner, created.id).await.unwrap().is_none());
+        assert!(
+            store
+                .recent_messages(created.id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.list_by_user(owner).await.unwrap().is_empty());
     }
 
     #[tokio::test]

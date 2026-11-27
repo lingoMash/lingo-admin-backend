@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 
 /// 菜单节点领域模型（目录 / 菜单 / 按钮）
-// tool_id / status 随菜单与工具管理模块落地后使用
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Menu {
     /// 主键

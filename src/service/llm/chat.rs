@@ -3,10 +3,8 @@
 //! 系统提示只在此处合成：静态角色来自配置，工具安全声明与重试纠偏按运行期状态追加。
 
 use crate::config::LlmConfig;
-use crate::domain::llm::{
-    ChatMessage, ChatRequest, ConversationRepository, RunLimits, ToolDef, ToolRound, compact,
-};
-use crate::service::llm_conversation::ConversationService;
+use crate::domain::llm::{ChatMessage, ConversationRepository, RunLimits, compact};
+use crate::service::llm::conversation::ConversationService;
 
 /// 每次调用模型携带的最近消息条数。
 pub const CONTEXT_MESSAGE_LIMIT: i64 = 20;
@@ -17,11 +15,10 @@ pub const CONTEXT_MESSAGE_LIMIT: i64 = 20;
 pub async fn assemble_messages(
     repo: &dyn ConversationRepository,
     conversation_id: i64,
-    limit: i64,
     token_budget: i64,
 ) -> anyhow::Result<Vec<ChatMessage>> {
     let mut messages = ConversationService::new(repo)
-        .recent_context(conversation_id, limit)
+        .recent_context(conversation_id, CONTEXT_MESSAGE_LIMIT)
         .await?;
     let compaction = compact(&mut messages, token_budget);
     if compaction.is_compacted() {
@@ -33,26 +30,6 @@ pub async fn assemble_messages(
         );
     }
     Ok(messages)
-}
-
-/// 构造一次模型调用请求；模型名留空表示使用配置中的默认模型。
-pub fn build_request(
-    system: Option<String>,
-    messages: Vec<ChatMessage>,
-    tools: Vec<ToolDef>,
-    rounds: Vec<ToolRound>,
-    temperature: Option<f64>,
-    max_tokens: Option<u32>,
-) -> ChatRequest {
-    ChatRequest {
-        model: None,
-        system,
-        messages,
-        tools,
-        rounds,
-        temperature,
-        max_tokens,
-    }
 }
 
 /// 由 `[llm]` 配置生成单 run 上限；未配置的循环项沿用领域默认值。
@@ -89,23 +66,5 @@ mod tests {
         );
         assert_eq!(limits.max_empty_outputs, defaults.max_empty_outputs);
         assert_eq!(limits.max_retry_prompt, defaults.max_retry_prompt);
-    }
-
-    #[test]
-    fn request_uses_optional_fields_as_given() {
-        let request = build_request(
-            Some("角色".into()),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Some(0.3),
-            Some(64),
-        );
-        assert!(request.model.is_none());
-        assert_eq!(request.system.as_deref(), Some("角色"));
-        assert_eq!(request.temperature, Some(0.3));
-        assert_eq!(request.max_tokens, Some(64));
-        assert!(request.tools.is_empty());
-        assert!(request.rounds.is_empty());
     }
 }

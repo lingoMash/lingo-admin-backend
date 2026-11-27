@@ -56,10 +56,14 @@ pub mod chat {
     pub const CONVERSATION_LIST: &str = "chat.conversation.list";
     /// 客户端上行：打开指定会话并拉取历史。
     pub const CONVERSATION_OPEN: &str = "chat.conversation.open";
+    /// 客户端上行：删除指定会话。
+    pub const CONVERSATION_DELETE: &str = "chat.conversation.delete";
     /// 服务端下行：会话列表。
     pub const CONVERSATIONS: &str = "chat.conversations";
     /// 服务端下行：会话历史消息。
     pub const HISTORY: &str = "chat.history";
+    /// 服务端下行：会话已删除。
+    pub const DELETED: &str = "chat.conversation.deleted";
     /// 服务端下行：本次回复已绑定会话（新会话在此下发 id）。
     pub const STARTED: &str = "chat.started";
     /// 服务端下行：会话标题已由模型总结更新。
@@ -247,6 +251,23 @@ pub struct ConversationOpenPayload {
     /// 要打开的会话 id
     #[serde(deserialize_with = "crate::utils::id_json::deserialize_id")]
     pub conversation_id: i64,
+}
+
+/// 删除会话的上行负载。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationDeletePayload {
+    /// 要删除的会话 id
+    #[serde(deserialize_with = "crate::utils::id_json::deserialize_id")]
+    pub conversation_id: i64,
+}
+
+/// 会话删除完成的下行负载。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationDeletedPayload {
+    /// 已删除的会话 id，字符串化下发
+    pub conversation_id: String,
 }
 
 /// 会话摘要：列表、开始与历史共用。

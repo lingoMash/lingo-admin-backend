@@ -6,6 +6,18 @@ use crate::domain::ToolSpec;
 ///
 /// 注册只描述能力，不产生任何授权；工具实现与入口在统一网关中挂接。
 pub fn catalog() -> Vec<ToolSpec> {
+    let mut tools = Vec::new();
+    tools.extend(management_tools());
+    tools.extend(org_tools());
+    tools.extend(governance_tools());
+    tools.extend(query_tools());
+    tools.extend(asset_tools());
+    tools.extend(platform_tools());
+    tools
+}
+
+/// 管理类写工具：用户、菜单、部门、岗位、字典、角色与工具的增删改。
+fn management_tools() -> Vec<ToolSpec> {
     vec![
         tool(
             "user.create",
@@ -120,6 +132,12 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["id", "password"]
             }),
         ),
+    ]
+}
+
+/// 组织管理工具：部门与岗位的增删改。
+fn org_tools() -> Vec<ToolSpec> {
+    vec![
         tool(
             "dept.create",
             "新增部门节点",
@@ -200,6 +218,12 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["id"]
             }),
         ),
+    ]
+}
+
+/// 治理工具：字典、角色与工具的增删改。
+fn governance_tools() -> Vec<ToolSpec> {
+    vec![
         tool(
             "dict.type.create",
             "新增字典类型",
@@ -391,6 +415,12 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["name"]
             }),
         ),
+    ]
+}
+
+/// 读取能力：列表与详情工具。
+fn query_tools() -> Vec<ToolSpec> {
+    vec![
         // 读取能力：list 取集合，get 取单条；跨模块 / 大模型取数依赖这些工具。
         read_tool(
             "user.list",
@@ -532,6 +562,12 @@ pub fn catalog() -> Vec<ToolSpec> {
                 }
             }),
         ),
+    ]
+}
+
+/// 文件与存储类工具。
+fn asset_tools() -> Vec<ToolSpec> {
+    vec![
         // 文件上传：二进制经 multipart 接口传输，网关仅登记能力与授权
         tool(
             "file.upload",
@@ -666,6 +702,12 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "required": ["maxUploadMb"]
             }),
         ),
+    ]
+}
+
+/// 配置、消息与模型类工具。
+fn platform_tools() -> Vec<ToolSpec> {
+    vec![
         read_tool(
             "config.list",
             "分页查询配置参数（按参数键 / 名称筛选）",
@@ -784,7 +826,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
         description: description.to_string(),
         input_schema,
         output_schema: None,
-        exposure: "api".to_string(),
+        exposure: "both".to_string(),
         route: None,
         version: "0.1.0".to_string(),
         super_only: false,

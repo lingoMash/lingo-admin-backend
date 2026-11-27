@@ -66,6 +66,14 @@ jwt_secret = ""
 access_ttl_minutes = 30
 refresh_ttl_days = 7
 
+# 前后端加密通信：SM2 协商 SM4 密钥 + SM4-CBC 加密 JSON 报文
+# 启用后前端按 X-Encrypted 头约定加密请求体，服务端复用该 SM4 密钥加密响应体；
+# 私钥只经环境变量 SM2_PRIVATE_KEY 注入，公钥写入前端 pc/.env 的 VITE_CRYPTO_PUBLIC_KEY
+# 密钥对生成：cargo run --bin sm2-keygen
+[crypto]
+enabled = false
+private_key = ""
+
 # 登录滑块验证：off（关闭）| risk（失败后触发）| always（始终验证）
 [captcha]
 trigger = "risk"
@@ -111,7 +119,7 @@ model = "Qwen/Qwen3.8-27B"
 # API Key 所在环境变量名；值只放 backend/.env，不写配置文件
 api_key_env = "LLM_API_KEY"
 # 系统提示；留空不带系统提示
-system_prompt = ""
+system_prompt = "你叫小凌,是一名系统助手"
 # 采样温度（留空使用模型默认）
 # temperature = 0.7
 # 最大输出 token（留空使用模型默认）

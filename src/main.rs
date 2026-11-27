@@ -4,6 +4,7 @@ mod bootstrap;
 mod bus;
 mod cache;
 mod config;
+mod crypto;
 mod domain;
 mod error;
 mod infra;
@@ -85,6 +86,11 @@ async fn main() -> anyhow::Result<()> {
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));
     let ws_hub = Arc::new(service::ws::Hub::new(config.ws.max_connections_per_user));
     let llm = build_llm(&config)?;
+    // 加密通信：只持有 SM2 私钥，未启用时为 None
+    let sm_crypto = crypto::Crypto::from_config(&config.crypto)?.map(Arc::new);
+    if sm_crypto.is_some() {
+        tracing::info!("SM2+SM4 加密通信已启用");
+    }
 
     let listen_addr = config.listen_addr();
     let state = AppState::new(
@@ -97,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         captcha_backgrounds,
         ws_hub,
         llm,
+        sm_crypto,
     );
     // 队列 worker：启动期接管遗留 run，此后周期恢复、退避重试与并发闸门
     service::llm::worker::spawn_worker(state.clone());

@@ -6,14 +6,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
-use crate::domain::Role;
 use crate::error::AppError;
 use crate::service::role::{
     MenuGrantNode, RoleConfigDraft, RoleConfigOptions, RoleDraft, RoleEditDraft, RoleGrantsView,
-    RoleService, RoleView,
+    RoleService,
 };
+use crate::service::view;
 use crate::state::AppState;
-use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
+use crate::utils::{id_json, response::ApiResponse};
 
 /// 新增角色入参：基本信息、授权与数据范围一次提交。
 #[derive(Debug, Deserialize)]
@@ -128,7 +128,7 @@ pub async fn list(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
     let views = role_service(&state).list(&caller).await?;
-    let list: Vec<Value> = views.into_iter().map(role_view_json).collect();
+    let list: Vec<Value> = views.iter().map(view::role_view_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
 
@@ -143,7 +143,7 @@ pub async fn create(
     let role = role_service(&state)
         .create(&caller, &draft, &config)
         .await?;
-    Ok(Json(ApiResponse::ok(role_json(role))))
+    Ok(Json(ApiResponse::ok(view::role_json(&role))))
 }
 
 /// 编辑角色：PUT /api/v1/system/roles/{id}
@@ -158,7 +158,7 @@ pub async fn update(
     let role = role_service(&state)
         .update(&caller, id, &draft, &config)
         .await?;
-    Ok(Json(ApiResponse::ok(role_json(role))))
+    Ok(Json(ApiResponse::ok(view::role_json(&role))))
 }
 
 /// 新建角色候选配置：GET /api/v1/system/roles/config-options
@@ -218,7 +218,7 @@ pub async fn save_data_scope(
     let role = role_service(&state)
         .save_data_scope(&caller, id, &req.data_scope, &req.dept_ids)
         .await?;
-    Ok(Json(ApiResponse::ok(role_json(role))))
+    Ok(Json(ApiResponse::ok(view::role_json(&role))))
 }
 
 fn role_service(state: &AppState) -> RoleService<'_> {
@@ -230,37 +230,14 @@ fn role_service(state: &AppState) -> RoleService<'_> {
     )
 }
 
-fn role_json(role: Role) -> Value {
-    json!({
-        "id": id_json::id_text(role.id),
-        "code": role.code,
-        "name": role.name,
-        "dataScope": role.data_scope,
-        "status": role.status,
-        "remark": role.remark,
-        "createdAt": unix_millis(role.created_at),
-        "updatedAt": unix_millis(role.updated_at),
-    })
-}
-
-fn role_view_json(view: RoleView) -> Value {
-    let mut value = role_json(view.role);
-    if let Value::Object(map) = &mut value {
-        map.insert("menuCount".into(), json!(view.menu_count));
-        map.insert("toolCount".into(), json!(view.tool_count));
-        map.insert("editable".into(), json!(view.editable));
-    }
-    value
-}
-
 fn grants_json(view: RoleGrantsView) -> Value {
     json!({
-        "role": role_json(view.role),
+        "role": crate::service::view::role_json(&view.role),
         "editable": view.editable,
         "menus": view.menus.into_iter().map(menu_node_json).collect::<Vec<Value>>(),
         "menuIds": view.menu_ids.into_iter().map(id_json::id_text).collect::<Vec<String>>(),
         "toolIds": view.tool_ids.into_iter().map(id_json::id_text).collect::<Vec<String>>(),
-        "deptTree": view.dept_tree.into_iter().map(super::dept::dept_node_json).collect::<Vec<Value>>(),
+        "deptTree": view.dept_tree.iter().map(crate::service::view::dept_node_json).collect::<Vec<Value>>(),
         "deptIds": view.dept_ids.into_iter().map(id_json::id_text).collect::<Vec<String>>(),
     })
 }
@@ -268,7 +245,7 @@ fn grants_json(view: RoleGrantsView) -> Value {
 fn config_options_json(options: RoleConfigOptions) -> Value {
     json!({
         "menus": options.menus.into_iter().map(menu_node_json).collect::<Vec<Value>>(),
-        "deptTree": options.dept_tree.into_iter().map(super::dept::dept_node_json).collect::<Vec<Value>>(),
+        "deptTree": options.dept_tree.iter().map(crate::service::view::dept_node_json).collect::<Vec<Value>>(),
     })
 }
 

@@ -20,14 +20,10 @@ use crate::error::AppError;
 use crate::state::AppState;
 
 /// 访问令牌携带的身份信息（由中间件注入请求扩展）
-// user_name 供后续审计日志使用
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CurrentUser {
     /// 用户主键
     pub id: i64,
-    /// 用户账号名
-    pub user_name: String,
     /// 令牌版本：WebSocket 连接建立后按此值复核账号状态
     pub ver: i64,
     /// 令牌唯一标识（撤销时写入撤销表）
@@ -206,7 +202,6 @@ pub async fn guard(
 
     let current = CurrentUser {
         id: claims.uid,
-        user_name: auth.user_name,
         ver: auth.token_version,
         jti: claims.jti,
         exp: claims.exp,

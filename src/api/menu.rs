@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
-use crate::domain::Menu;
 use crate::error::AppError;
 use crate::service::menu::{MenuDraft, MenuService};
+use crate::service::view;
 use crate::state::AppState;
 use crate::utils::{id_json, response::ApiResponse};
 
@@ -69,7 +69,7 @@ pub async fn list(
     let menus = MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
         .list(&caller)
         .await?;
-    let list: Vec<Value> = menus.into_iter().map(menu_json).collect();
+    let list: Vec<Value> = menus.iter().map(view::menu_nav_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
 
@@ -83,7 +83,7 @@ pub async fn create(
     let created = MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
         .create(&caller, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(menu_json(created))))
+    Ok(Json(ApiResponse::ok(view::menu_nav_json(&created))))
 }
 
 /// 编辑菜单节点：PUT /api/v1/system/menus/{id}
@@ -97,7 +97,7 @@ pub async fn update(
     let updated = MenuService::new(state.repos.menus.as_ref(), state.repos.tools.as_ref())
         .update(&caller, id, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(menu_json(updated))))
+    Ok(Json(ApiResponse::ok(view::menu_nav_json(&updated))))
 }
 
 /// 删除菜单节点：DELETE /api/v1/system/menus/{id}
@@ -111,24 +111,4 @@ pub async fn delete(
         .delete(&caller, id)
         .await?;
     Ok(Json(ApiResponse::ok(json!(null))))
-}
-
-fn menu_json(menu: Menu) -> Value {
-    json!({
-        "id": id_json::id_text(menu.id),
-        "pid": id_json::opt_id_text(menu.pid),
-        "type": menu.kind,
-        "name": menu.name,
-        "title": menu.title,
-        "path": menu.path,
-        "componentPath": menu.component_path,
-        "icon": menu.icon,
-        "sort": menu.sort,
-        "toolId": id_json::opt_id_text(menu.tool_id),
-        "meta": menu.meta,
-        "status": menu.status,
-        "menuType": if menu.kind == "dir" { "dir" } else { "page" },
-        "order": menu.sort,
-        "requiresAuth": true,
-    })
 }

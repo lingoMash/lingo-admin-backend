@@ -7,7 +7,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::json;
@@ -16,9 +15,10 @@ use tokio::task::JoinHandle;
 
 use super::Hub;
 use super::protocol::{
-    AttachmentRefPayload, ConversationListPayload, ConversationSummaryPayload,
-    ConversationTitlePayload, DeltaPayload, DonePayload, Envelope, HistoryAttachmentPayload,
-    HistoryMessagePayload, HistoryPayload, StartedPayload, UsagePayload, chat, delta_kind,
+    AttachmentRefPayload, ConversationDeletedPayload, ConversationListPayload,
+    ConversationSummaryPayload, ConversationTitlePayload, DeltaPayload, DonePayload, Envelope,
+    HistoryAttachmentPayload, HistoryMessagePayload, HistoryPayload, StartedPayload, UsagePayload,
+    chat, delta_kind,
 };
 use super::session::Outbound;
 use crate::domain::llm::{
@@ -26,12 +26,10 @@ use crate::domain::llm::{
     MessageAttachment, ModelError, ModelErrorKind, NewRun, Role,
 };
 use crate::service::access::{AccessService, CallerContext, ensure_tool};
+use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::chat as llm_chat;
-use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
-use crate::service::llm::policy;
-use crate::service::llm::runner::{RunEvent, RunJob, RunSink, run};
-use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolPort};
-use crate::service::llm_conversation::ConversationService;
+use crate::service::llm::conversation::ConversationService;
+use crate::service::llm::runner::{RunEvent, RunSink, run};
 use crate::service::translate;
 use crate::state::AppState;
 use crate::utils::{id_json, time as utils_time};
@@ -60,6 +58,8 @@ pub struct ChatSession {
 struct ActiveRun {
     request_id: String,
     run_id: i64,
+    /// 本次回复所属会话：删除会话前据此判定是否正在使用
+    conversation_id: i64,
     handle: JoinHandle<()>,
 }
 
@@ -260,6 +260,47 @@ impl ChatSession {
         }
     }
 
+    /// 删除会话：校验归属后级联清理消息、附件与运行记录；正在回复的会话拒绝删除。
+    pub async fn delete(&mut self, request_id: String, conversation_id: i64) {
+        self.reap_finished();
+
+        if let Err((code, message)) = self.authorize().await {
+            self.fail(&request_id, code, message);
+            return;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|run| run.conversation_id == conversation_id)
+        {
+            self.fail(&request_id, "chat_busy", "该会话正在回复中，请先停止回复");
+            return;
+        }
+
+        let service = ConversationService::new(self.state.repos.conversations.as_ref());
+        match service.delete(self.user_id, conversation_id).await {
+            Ok(true) => {
+                let payload = ConversationDeletedPayload {
+                    conversation_id: id_json::id_text(conversation_id),
+                };
+                let envelope =
+                    Envelope::chat(chat::DELETED, json!(payload)).with_request_id(request_id);
+                let _ = self.tx.try_send(Outbound::Envelope(envelope));
+            }
+            Ok(false) => {
+                self.fail(
+                    &request_id,
+                    "chat_conversation_not_found",
+                    "会话不存在或无权访问",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, conversation_id, "会话删除失败");
+                self.fail(&request_id, "chat_unavailable", "会话删除失败");
+            }
+        }
+    }
+
     /// 发起一次回复：立即返回，增量由后台任务回填；同一连接同时只允许一条回复。
     pub async fn send(
         &mut self,
@@ -387,58 +428,19 @@ impl ChatSession {
             request_id: request_id.clone(),
             conversation_id: conversation.id,
         });
-        // 长期记忆：召回注入与显式写入共用同一绑定，来源消息即本轮用户消息
-        let memory = self.state.config.llm.memory.enabled.then(|| {
-            Arc::new(SessionMemory::new(
-                Arc::new(MemoryService::new(
-                    self.state.repos.memories.clone(),
-                    self.state.config.llm.memory.clone(),
-                )),
-                self.user_id,
-                conversation.id,
-                Some(user_message.id),
-            ))
-        });
-        let memory_port: Option<Arc<dyn MemoryPort>> =
-            memory.clone().map(|memory| memory as Arc<dyn MemoryPort>);
-        let memory_writer: Option<Arc<dyn MemoryWriter>> =
-            memory.map(|memory| memory as Arc<dyn MemoryWriter>);
-
-        let mut bridge = ToolBridge::new(
-            self.state.repos.tools.clone(),
-            Arc::new(GatewayInvoker::from_state(&self.state)),
-            caller.clone(),
-            policy::risk_policy(&self.state.config.llm),
-            policy::tool_limits(&self.state.config.llm),
-        );
-        if let Some(writer) = memory_writer {
-            bridge = bridge.with_memory(writer);
-        }
-        let bridge: Arc<dyn ToolPort> = Arc::new(bridge);
-        let job = RunJob {
-            run_id: run_record.id,
-            user_id: self.user_id,
-            conversation_id: conversation.id,
+        // 装配交给 llm 模块：记忆、工具桥与配置映射只在这里定义一次
+        let run_id = run_record.id;
+        let conversation_id = conversation.id;
+        let job = RunAssembler::from_state(&self.state, model).assemble(RunInput {
+            record: run_record,
+            conversation,
             user_text: content,
-            title_pending: conversation.title == DEFAULT_CONVERSATION_TITLE,
-            model,
-            repo: self.state.repos.conversations.clone(),
-            run_repo: Some(self.state.repos.runs.clone()),
+            source_message_id: Some(user_message.id),
+            caller,
+            sink,
             worker_id,
             lease_seconds,
-            sink,
-            bridge: Some(bridge),
-            memory: memory_port,
-            context_token_budget: self.state.config.llm.context_token_budget,
-            caller,
-            limits,
-            timeout: Duration::from_secs(self.state.config.llm.timeout_seconds.max(1)),
-            system_prompt: self.state.config.llm.system_prompt.clone(),
-            temperature: self.state.config.llm.temperature,
-            max_tokens: self.state.config.llm.max_tokens,
-            trace_id: run_record.trace_id.clone(),
-            observability: self.state.config.llm.observability.clone(),
-        };
+        });
         let semaphore = self.state.llm_semaphore.clone();
         let handle = tokio::spawn(async move {
             // 并发闸门与 worker 共用：超过上限时先在许可队列等待，不占用会话读循环
@@ -452,7 +454,8 @@ impl ChatSession {
         });
         self.active = Some(ActiveRun {
             request_id,
-            run_id: run_record.id,
+            run_id,
+            conversation_id,
             handle,
         });
     }

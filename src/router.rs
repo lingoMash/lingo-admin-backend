@@ -204,17 +204,31 @@ pub fn build(state: AppState) -> Router {
         .nest("/api/v1", public.merge(protected))
         .fallback(|| async { AppError::NotFound("接口不存在".into()) })
         .with_state(state.clone())
-        // 出口翻译：在最外层统一补齐展示字段，业务处理器不感知
+        // 出口翻译：在业务之外统一补齐展示字段，业务处理器不感知
         .layer(middleware::from_fn_with_state(
             state.clone(),
             service::translate::translate_response,
         ))
+        // 请求 / 响应日志：位于加解密之内，debug 模式下输出明文
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            logging::http_access,
+        ))
+        // 加解密：先解密请求再进入日志与业务，响应在离开日志后统一加密
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::crypto::guard,
+        ))
+        // 跨域最外层：加密响应与加解密阶段的错误都能带上跨域头
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_headers(Any)
+                // 跨域时前端需读取加密标记与响应 IV
+                .expose_headers(vec![
+                    axum::http::HeaderName::from_static(crate::crypto::HEADER_ENCRYPTED),
+                    axum::http::HeaderName::from_static(crate::crypto::HEADER_IV),
+                ]),
         )
-        // 请求 / 响应日志：最外层，debug 模式下输出，prod 模式直接放行
-        .layer(middleware::from_fn_with_state(state, logging::http_access))
 }

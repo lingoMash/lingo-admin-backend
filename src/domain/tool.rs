@@ -3,8 +3,6 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 /// 工具领域模型（对齐大模型 function calling 描述）
-// schema / route / version 等字段随工具管理模块落地后使用
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Tool {
     /// 工具 id

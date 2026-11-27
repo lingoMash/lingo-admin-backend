@@ -9,8 +9,9 @@ use crate::auth::CurrentUser;
 use crate::domain::{User, UserPageQuery, UserProfileInput};
 use crate::error::AppError;
 use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
+use crate::service::view;
 use crate::state::AppState;
-use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
+use crate::utils::{id_json, response::ApiResponse};
 
 /// 用户分页查询条件。
 #[derive(Debug, Deserialize)]
@@ -121,9 +122,9 @@ pub async fn page(
             let roles: Vec<Value> = item
                 .roles
                 .iter()
-                .map(|role| role_brief_json(role.role_id, &role.role_code, &role.role_name))
+                .map(|role| view::role_brief_json(role.role_id, &role.role_code, &role.role_name))
                 .collect();
-            user_to_json(
+            view::user_json(
                 &item.user,
                 item.dept_name.as_deref(),
                 item.post_name.as_deref(),
@@ -256,7 +257,7 @@ async fn respond_with_user(
         .roles_of_user(user.id)
         .await?
         .iter()
-        .map(|role| role_brief_json(role.id, &role.code, &role.name))
+        .map(|role| view::role_brief_json(role.id, &role.code, &role.name))
         .collect();
     let dept_name = state
         .repos
@@ -268,45 +269,10 @@ async fn respond_with_user(
         Some(post_id) => state.repos.posts.find(post_id).await?.map(|post| post.name),
         None => None,
     };
-    Ok(Json(ApiResponse::ok(user_to_json(
+    Ok(Json(ApiResponse::ok(view::user_json(
         &user,
         dept_name.as_deref(),
         post_name.as_deref(),
         roles,
     ))))
-}
-
-fn role_brief_json(id: i64, code: &str, name: &str) -> Value {
-    json!({
-        "id": id_json::id_text(id),
-        "code": code,
-        "name": name,
-    })
-}
-
-/// 用户对外 JSON 白名单：不含密码哈希等内部字段。
-fn user_to_json(
-    user: &User,
-    dept_name: Option<&str>,
-    post_name: Option<&str>,
-    roles: Vec<Value>,
-) -> Value {
-    json!({
-        "id": id_json::id_text(user.id),
-        "deptId": id_json::id_text(user.dept_id),
-        "deptName": dept_name,
-        "postId": id_json::opt_id_text(user.post_id),
-        "postName": post_name,
-        "userName": user.user_name,
-        "nickname": user.nickname,
-        "avatar": user.avatar,
-        "gender": user.gender,
-        "email": user.email,
-        "tel": user.tel,
-        "status": user.status,
-        "remark": user.remark,
-        "roles": roles,
-        "createdAt": unix_millis(user.create_time),
-        "updatedAt": unix_millis(user.update_time),
-    })
 }

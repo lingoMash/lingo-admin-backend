@@ -40,8 +40,8 @@ pub use model::{
 pub use observability::{QueueMetrics, cost_micros};
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{
-    NextAction, RunCounters, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult,
-    ToolRound, decide_next, should_stop,
+    NextAction, RunCounters, RunLimits, RunSnapshot, RunState, RunStatus, StepKind, StopReason,
+    ToolResult, ToolRound, decide_next, should_stop,
 };
 pub use run_repo::{
     NewRun, RecoveredRun, RunRecord, RunRepository, StepInput, StoredStep, rebuild_from_steps,

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::bus::Bus;
 use crate::cache::Cache;
 use crate::config::AppConfig;
+use crate::crypto::Crypto;
 use crate::domain::llm::{ChatModel, ConversationRepository, MemoryRepository, RunRepository};
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
@@ -72,6 +73,8 @@ pub struct AppState {
     pub ws: Arc<Hub>,
     /// 模型调用入口；未启用或未编译 llm-genai 时为 None
     pub llm: Option<Arc<dyn ChatModel>>,
+    /// 加密通信上下文；未启用时为 None
+    pub crypto: Option<Arc<Crypto>>,
     /// run 并发闸门：在线请求与 worker 共用，超出的 run 排队等待
     pub llm_semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -88,6 +91,7 @@ impl AppState {
         captcha_backgrounds: Arc<CaptchaBackgrounds>,
         ws: Arc<Hub>,
         llm: Option<Arc<dyn ChatModel>>,
+        crypto: Option<Arc<Crypto>>,
     ) -> Self {
         let llm_semaphore = Arc::new(tokio::sync::Semaphore::new(
             config.llm.worker.concurrency.max(1),
@@ -102,6 +106,7 @@ impl AppState {
             captcha_backgrounds,
             ws,
             llm,
+            crypto,
             llm_semaphore,
         }
     }

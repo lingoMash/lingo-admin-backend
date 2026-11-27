@@ -15,18 +15,18 @@ use tracing::Instrument;
 
 use crate::config::LlmObservabilityConfig;
 use crate::domain::llm::{
-    ChatEvent, ChatEventStream, ChatModel, Completion, ConversationRepository, ModelError,
-    ModelErrorKind, NextAction, RecoveredRun, Role, RunCounters, RunLimits, RunRepository,
-    RunSnapshot, RunStatus, StepInput, StepKind, StopReason, TokenUsage, ToolCall, ToolResult,
-    ToolRound, compose_system_prompt, cost_micros, decide_next, rebuild_from_steps,
+    ChatEvent, ChatEventStream, ChatModel, ChatRequest, Completion, ConversationRepository,
+    ModelError, ModelErrorKind, NextAction, RecoveredRun, Role, RunCounters, RunLimits,
+    RunRepository, RunSnapshot, RunState, RunStatus, StepInput, StepKind, StopReason, TokenUsage,
+    ToolCall, ToolResult, compose_system_prompt, cost_micros, rebuild_from_steps,
     understand_intent,
 };
 use crate::infra::observability;
 use crate::service::access::CallerContext;
 use crate::service::llm::chat;
+use crate::service::llm::conversation::summarize_title;
 use crate::service::llm::memory::MemoryPort;
 use crate::service::llm::tool_bridge::ToolPort;
-use crate::service::llm_conversation::summarize_title;
 
 /// 上一轮回复与用户意图不匹配时追加的系统提示。
 const RETRY_DIRECTIVE: &str =
@@ -147,7 +147,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
         conversation_id = job.conversation_id,
         "run 开始"
     );
-    let mut snapshot = RunSnapshot {
+    let mut state = RunState::new(RunSnapshot {
         run_id: job.run_id,
         status: RunStatus::Running,
         step_count: 0,
@@ -160,13 +160,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
         empty_outputs: 0,
         now: Utc::now(),
         intent: understand_intent(&job.user_text),
-    };
-    let mut completion: Option<Completion> = None;
-    let mut tool_results: Vec<ToolResult> = Vec::new();
-    let mut rounds: Vec<ToolRound> = Vec::new();
-    let mut retry_prompt_count = 0u8;
-    let mut retry_directive: Option<&str> = None;
-    let mut last_tool_signature: Option<String> = None;
+    });
 
     // 落库模式：先接管 run（排队 → 执行 / 租约过期接管），再从已完成步骤还原状态
     if let Some(repo) = job.run_repo.as_ref() {
@@ -184,7 +178,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 return Err(emit_error(&job, "运行接管失败"));
             }
         };
-        snapshot = record.snapshot(Utc::now(), understand_intent(&job.user_text));
+        state = RunState::new(record.snapshot(Utc::now(), understand_intent(&job.user_text)));
         let steps = match repo.steps(job.run_id).await {
             Ok(steps) => steps,
             Err(error) => {
@@ -193,13 +187,11 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
             }
         };
         let RecoveredRun {
-            completion: recovered_completion,
-            tool_results: recovered_results,
-            rounds: recovered_rounds,
+            completion,
+            tool_results,
+            rounds,
         } = rebuild_from_steps(&steps);
-        completion = recovered_completion;
-        tool_results = recovered_results;
-        rounds = recovered_rounds;
+        state.restore(completion, tool_results, rounds);
     }
 
     // 长期记忆注入：只在本轮起跑时召回一次，失败不阻断；记忆是数据而非指令
@@ -215,15 +207,12 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
     }
 
     loop {
-        snapshot.now = Utc::now();
+        state.tick(Utc::now());
 
         // 取消与状态以持久事实为准：每步刷新，重启后仍可见外部取消
         if let Some(repo) = job.run_repo.as_ref() {
             match repo.load(job.run_id).await {
-                Ok(Some(record)) => {
-                    snapshot.cancel_requested = record.cancel_requested;
-                    snapshot.status = record.status;
-                }
+                Ok(Some(record)) => state.sync_persisted(record.cancel_requested, record.status),
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(error = %error, run_id = job.run_id, "运行快照刷新失败");
@@ -231,39 +220,16 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
             }
         }
 
-        let action = decide_next(
-            &snapshot,
-            completion.as_ref(),
-            &tool_results,
-            &job.limits,
-            retry_prompt_count,
-        );
-
-        match action {
+        match state.decide(&job.limits) {
             NextAction::Finish(stop) => {
-                return finish(&job, &snapshot, stop, completion.as_ref()).await;
+                return finish(&job, state.snapshot(), stop, state.completion()).await;
             }
-            NextAction::RetryWithPrompt => {
-                retry_prompt_count += 1;
-                retry_directive = Some(RETRY_DIRECTIVE);
-                // 丢弃上一轮回复，下一轮重新调用模型
-                completion = None;
-                rounds.clear();
-            }
+            NextAction::RetryWithPrompt => state.begin_retry(),
             NextAction::ExecuteTools(calls) => {
-                let signature = tool_signature(&calls);
-                snapshot.repeated_tool_calls = if last_tool_signature.as_deref() == Some(&signature)
-                {
-                    snapshot.repeated_tool_calls.saturating_add(1)
-                } else {
-                    1
-                };
-                last_tool_signature = Some(signature);
-
                 let results = match job.bridge.as_ref() {
                     Some(bridge) => {
                         let step_span = observability::step_span(
-                            snapshot.step_count.saturating_add(1),
+                            state.snapshot().step_count.saturating_add(1),
                             StepKind::ToolExecute.as_str(),
                         );
                         bridge
@@ -287,24 +253,19 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         call: result.call.clone(),
                         output: result.output.clone(),
                     });
-                    tool_results.push(result.clone());
                     // 先执行后落 step：完成态才可续跑，崩溃时该调用会重试（L4 负责幂等收敛）
                     match persist_step(&job, StepInput::tool_execute(result)).await {
-                        Some(counters) => apply_counters(&mut snapshot, counters),
-                        None => {
-                            snapshot.tool_call_count = snapshot.tool_call_count.saturating_add(1);
-                            snapshot.step_count = snapshot.step_count.saturating_add(1);
-                        }
+                        Some(counters) => state.apply_counters(counters),
+                        None => state.count_local_tool_step(),
                     }
                 }
-                rounds.push(ToolRound { results });
+                state.record_tool_batch(&calls, results);
                 renew_lease(&job).await;
             }
             NextAction::CallModel => {
                 let messages = match chat::assemble_messages(
                     job.repo.as_ref(),
                     job.conversation_id,
-                    chat::CONTEXT_MESSAGE_LIMIT,
                     job.context_token_budget,
                 )
                 .await
@@ -317,14 +278,19 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                             conversation_id = job.conversation_id,
                             "上下文读取失败"
                         );
-                        fail_run(&job, "上下文读取失败").await;
-                        return Err(emit_error(&job, "上下文读取失败"));
+                        return Err(fail(
+                            &job,
+                            ModelError::new(ModelErrorKind::Other, "上下文读取失败"),
+                            None,
+                        )
+                        .await);
                     }
                 };
 
-                let base = match retry_directive {
-                    Some(directive) => format!("{}\n\n{directive}", system_prompt.trim()),
-                    None => system_prompt.clone(),
+                let base = if state.retry_requested() {
+                    format!("{}\n\n{RETRY_DIRECTIVE}", system_prompt.trim())
+                } else {
+                    system_prompt.clone()
                 };
                 let exposed = match job.bridge.as_ref() {
                     Some(bridge) => match bridge.exposed().await {
@@ -342,18 +308,19 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 };
                 let has_tools = !exposed.is_empty();
                 let system = compose_system_prompt(&base, has_tools);
-                let request = chat::build_request(
-                    (!system.is_empty()).then_some(system),
+                let request = ChatRequest {
+                    model: None,
+                    system: (!system.is_empty()).then_some(system),
                     messages,
-                    exposed,
-                    rounds.clone(),
-                    job.temperature,
-                    job.max_tokens,
-                );
+                    tools: exposed,
+                    rounds: state.rounds().to_vec(),
+                    temperature: job.temperature,
+                    max_tokens: job.max_tokens,
+                };
 
                 let started = Instant::now();
                 let step_span = observability::step_span(
-                    snapshot.step_count.saturating_add(1),
+                    state.snapshot().step_count.saturating_add(1),
                     StepKind::ModelCall.as_str(),
                 );
                 let model_span =
@@ -366,16 +333,8 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         let latency = elapsed_ms(started);
-                        let _ = persist_step(
-                            &job,
-                            StepInput::model_failure(&error, job.model.model(), latency),
-                        )
-                        .await;
-                        fail_run(&job, &error.message).await;
-                        job.sink.emit(RunEvent::Error {
-                            error: error.clone(),
-                        });
-                        return Err(error);
+                        let step = StepInput::model_failure(&error, job.model.model(), latency);
+                        return Err(fail(&job, error, Some(step)).await);
                     }
                 };
 
@@ -412,31 +371,19 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 );
 
                 let first_token_ms = next.first_token_ms;
-                let next = next.completion;
+                let completion = next.completion;
                 match persist_step(
                     &job,
-                    StepInput::model_call(&next, job.model.model(), latency)
+                    StepInput::model_call(&completion, job.model.model(), latency)
                         .with_cost(cost, first_token_ms),
                 )
                 .await
                 {
-                    Some(counters) => apply_counters(&mut snapshot, counters),
-                    None => {
-                        snapshot.step_count = snapshot.step_count.saturating_add(1);
-                        snapshot.input_tokens =
-                            snapshot.input_tokens.saturating_add(next.usage.input);
-                        snapshot.output_tokens =
-                            snapshot.output_tokens.saturating_add(next.usage.output);
-                    }
+                    Some(counters) => state.apply_counters(counters),
+                    None => state.count_local_model_step(&completion.usage),
                 }
                 renew_lease(&job).await;
-                // 只有「既无正文也无工具调用」才算空输出；连续计数，成功一次即清零
-                if next.content.trim().is_empty() && next.tool_calls.is_empty() {
-                    snapshot.empty_outputs = snapshot.empty_outputs.saturating_add(1);
-                } else {
-                    snapshot.empty_outputs = 0;
-                }
-                completion = Some(next);
+                state.record_model_output(completion);
             }
         }
     }
@@ -454,7 +401,7 @@ pub struct StreamOutcome {
 /// 单次模型调用：一次总超时覆盖建连与整段流式读取。
 async fn call_model(
     job: &RunJob,
-    request: crate::domain::llm::ChatRequest,
+    request: ChatRequest,
     started: Instant,
 ) -> Result<StreamOutcome, ModelError> {
     let stream = job.model.stream(request).await?;
@@ -485,9 +432,7 @@ pub async fn stream_with_tracking(
                 if text.is_empty() {
                     continue;
                 }
-                if first_token_ms.is_none() {
-                    first_token_ms = Some(elapsed_ms(started));
-                }
+                mark_first_token(&mut first_token_ms, started);
                 completion.content.push_str(&text);
                 emitted = true;
                 sink.emit(RunEvent::Content { text });
@@ -496,9 +441,7 @@ pub async fn stream_with_tracking(
                 if text.is_empty() {
                     continue;
                 }
-                if first_token_ms.is_none() {
-                    first_token_ms = Some(elapsed_ms(started));
-                }
+                mark_first_token(&mut first_token_ms, started);
                 completion
                     .reasoning
                     .get_or_insert_with(String::new)
@@ -506,9 +449,7 @@ pub async fn stream_with_tracking(
                 sink.emit(RunEvent::Reasoning { text });
             }
             ChatEvent::ToolCall(call) => {
-                if first_token_ms.is_none() {
-                    first_token_ms = Some(elapsed_ms(started));
-                }
+                mark_first_token(&mut first_token_ms, started);
                 sink.emit(RunEvent::ToolCall { call: call.clone() });
                 completion.tool_calls.push(call);
             }
@@ -524,9 +465,7 @@ pub async fn stream_with_tracking(
                 // 提供方只在结束态给出完整内容时补发一次增量
                 if !emitted && let Some(text) = content.filter(|text| !text.is_empty()) {
                     completion.content = text.clone();
-                    if first_token_ms.is_none() {
-                        first_token_ms = Some(elapsed_ms(started));
-                    }
+                    mark_first_token(&mut first_token_ms, started);
                     sink.emit(RunEvent::Content { text });
                 }
                 if completion
@@ -581,8 +520,12 @@ async fn finish(
                 conversation_id = job.conversation_id,
                 "助手消息写入失败"
             );
-            fail_run(job, "回复保存失败").await;
-            return Err(emit_error(job, "回复保存失败"));
+            return Err(fail(
+                job,
+                ModelError::new(ModelErrorKind::Other, "回复保存失败"),
+                None,
+            )
+            .await);
         }
         persisted = true;
     }
@@ -642,7 +585,21 @@ async fn summarize_and_emit_title(job: &RunJob, assistant_text: &str) {
     }
 }
 
-/// 构造并投递错误事件，返回同内容的领域错误供调用方上抛。
+/// 统一失败收尾：可选落库失败步骤 → 把 run 置 failed → 投递 Error → 返回可上抛的错误。
+///
+/// 所有「本次执行失败」的路径都经此处；落库与置 failed 都是尽力而为，不阻断错误上抛。
+async fn fail(job: &RunJob, error: ModelError, step: Option<StepInput>) -> ModelError {
+    if let Some(step) = step {
+        let _ = persist_step(job, step).await;
+    }
+    fail_run(job, &error.message).await;
+    job.sink.emit(RunEvent::Error {
+        error: error.clone(),
+    });
+    error
+}
+
+/// 未持有该 run 时只投递错误事件：不能替别的执行者把运行置 failed。
 fn emit_error(job: &RunJob, message: &'static str) -> ModelError {
     let error = ModelError::new(ModelErrorKind::Other, message);
     job.sink.emit(RunEvent::Error {
@@ -661,14 +618,6 @@ async fn persist_step(job: &RunJob, step: StepInput) -> Option<RunCounters> {
             None
         }
     }
-}
-
-/// 用 run 行的权威计数覆盖快照。
-fn apply_counters(snapshot: &mut RunSnapshot, counters: RunCounters) {
-    snapshot.step_count = counters.step_count;
-    snapshot.tool_call_count = counters.tool_call_count;
-    snapshot.input_tokens = counters.input_tokens;
-    snapshot.output_tokens = counters.output_tokens;
 }
 
 /// 每步完成后续租；失败只记录，租约过期会被新实例接管。
@@ -705,13 +654,13 @@ fn elapsed_ms(started: Instant) -> i64 {
     i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
-/// 工具调用批次签名：同工具同参数视为重复。
-fn tool_signature(calls: &[ToolCall]) -> String {
-    calls
-        .iter()
-        .map(|call| format!("{}:{}", call.name, call.arguments))
-        .collect::<Vec<_>>()
-        .join("|")
+/// 记录首个增量到达的耗时；已有值时不覆盖。
+///
+/// 正文、推理、工具调用与 End 补发都经此处，避免首包判定分散在四个分支。
+fn mark_first_token(first_token_ms: &mut Option<i64>, started: Instant) {
+    if first_token_ms.is_none() {
+        *first_token_ms = Some(elapsed_ms(started));
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +736,10 @@ mod tests {
             anyhow::bail!("测试桩不创建会话")
         }
 
+        async fn delete(&self, _user_id: i64, _id: i64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
         async fn append_message_with_attachments(
             &self,
             _conversation_id: i64,
@@ -825,6 +778,132 @@ mod tests {
             _default_title: &str,
         ) -> anyhow::Result<bool> {
             Ok(false)
+        }
+    }
+
+    /// 运行仓储桩：起跑即成功，记录失败收尾的文案。
+    #[derive(Default)]
+    struct RecordingRunRepo {
+        failed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl RunRepository for RecordingRunRepo {
+        async fn create(
+            &self,
+            _input: crate::domain::llm::NewRun,
+        ) -> anyhow::Result<crate::domain::llm::RunRecord> {
+            anyhow::bail!("测试桩不创建排队运行")
+        }
+
+        async fn create_running(
+            &self,
+            _input: crate::domain::llm::NewRun,
+            _owner: &str,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<crate::domain::llm::RunRecord> {
+            anyhow::bail!("测试桩不创建在线运行")
+        }
+
+        async fn load(
+            &self,
+            _run_id: i64,
+        ) -> anyhow::Result<Option<crate::domain::llm::RunRecord>> {
+            Ok(None)
+        }
+
+        async fn claim(
+            &self,
+            _owner: &str,
+            _limit: i64,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<Vec<crate::domain::llm::RunRecord>> {
+            Ok(Vec::new())
+        }
+
+        async fn claim_retries(
+            &self,
+            _owner: &str,
+            _limit: i64,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<Vec<crate::domain::llm::RunRecord>> {
+            Ok(Vec::new())
+        }
+
+        async fn reschedule_expired(
+            &self,
+            _backoff_base_secs: u64,
+            _backoff_max_secs: u64,
+        ) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn dead_letter_exhausted(&self) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn start(
+            &self,
+            run_id: i64,
+            _owner: &str,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<Option<crate::domain::llm::RunRecord>> {
+            Ok(Some(crate::domain::llm::RunRecord {
+                id: run_id,
+                conversation_id: 7,
+                user_id: 1,
+                dept_id: Some(1),
+                status: RunStatus::Running,
+                step_count: 0,
+                tool_call_count: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: 0,
+                trace_id: Some("trace".to_string()),
+                max_steps: 24,
+                max_tool_calls: 48,
+                deadline_at: None,
+                cancel_requested: false,
+                attempt: 1,
+            }))
+        }
+
+        async fn renew_lease(
+            &self,
+            _run_id: i64,
+            _owner: &str,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn request_cancel(&self, _run_id: i64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn finish(&self, _run_id: i64, _stop: StopReason) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn fail(&self, _run_id: i64, message: &str) -> anyhow::Result<bool> {
+            self.failed.lock().unwrap().push(message.to_string());
+            Ok(true)
+        }
+
+        async fn append_step(
+            &self,
+            _run_id: i64,
+            _step: &StepInput,
+        ) -> anyhow::Result<RunCounters> {
+            Ok(RunCounters::default())
+        }
+
+        async fn steps(&self, _run_id: i64) -> anyhow::Result<Vec<crate::domain::llm::StoredStep>> {
+            Ok(Vec::new())
+        }
+
+        async fn queue_metrics(&self) -> anyhow::Result<crate::domain::llm::QueueMetrics> {
+            Ok(crate::domain::llm::QueueMetrics::default())
         }
     }
 
@@ -980,6 +1059,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_token_is_recorded_once() {
+        let started = Instant::now();
+        let mut first_token_ms = None;
+        mark_first_token(&mut first_token_ms, started);
+        assert!(first_token_ms.is_some(), "首个增量应记录首包耗时");
+
+        let recorded = first_token_ms;
+        mark_first_token(&mut first_token_ms, started);
+        assert_eq!(first_token_ms, recorded, "后续增量不得覆盖首包耗时");
+    }
+
     #[tokio::test]
     async fn executes_tool_branch_then_asks_model_again() {
         // 第一次返回工具调用，第二次给出最终回复
@@ -1123,6 +1214,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_failure_marks_run_failed_through_shared_path() {
+        let model = Arc::new(StubModel::new(vec![Err(ModelError::new(
+            ModelErrorKind::Auth,
+            "API Key 不可用",
+        ))]));
+        let sink = Arc::new(RecordingSink::default());
+        let run_repo = Arc::new(RecordingRunRepo::default());
+        let mut job = job(
+            model,
+            Arc::new(StubRepo::default()),
+            sink.clone(),
+            RunLimits::default(),
+        );
+        job.run_repo = Some(run_repo.clone());
+
+        let error = run(job).await.unwrap_err();
+
+        assert_eq!(error.kind, ModelErrorKind::Auth);
+        // 失败收尾的公共路径：置 failed 与投递 Error 都必须发生
+        assert_eq!(
+            run_repo.failed.lock().unwrap().as_slice(),
+            ["API Key 不可用"]
+        );
+        assert_eq!(sink.events.lock().unwrap().as_slice(), ["error"]);
+    }
+
+    #[tokio::test]
     async fn irrelevant_reply_retries_once_then_finishes() {
         // 意图为「删除用户」，但模型两次都答非所问
         let model = Arc::new(StubModel::new(vec![
@@ -1181,28 +1299,6 @@ mod tests {
         fn model(&self) -> &str {
             "stub"
         }
-    }
-
-    #[test]
-    fn tool_signature_is_stable_for_same_arguments() {
-        let call = ToolCall {
-            id: "a".to_string(),
-            name: "user.list".to_string(),
-            arguments: json!({ "page": 1 }),
-        };
-        assert_eq!(
-            tool_signature(std::slice::from_ref(&call)),
-            tool_signature(std::slice::from_ref(&call))
-        );
-        let other = ToolCall {
-            id: "b".to_string(),
-            name: "user.list".to_string(),
-            arguments: json!({ "page": 2 }),
-        };
-        assert_ne!(
-            tool_signature(std::slice::from_ref(&call)),
-            tool_signature(std::slice::from_ref(&other))
-        );
     }
 
     #[test]

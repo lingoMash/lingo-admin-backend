@@ -131,7 +131,9 @@ async fn apply_snapshot(pool: &PgPool, script: &str) -> anyhow::Result<()> {
 
     flush_sql(&mut tx, &mut sql).await?;
     // 快照开头会把 search_path 置空，提交前恢复，避免影响连接池后续查询
-    sqlx::raw_sql("SET search_path TO public").execute(&mut *tx).await?;
+    sqlx::raw_sql("SET search_path TO public")
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }

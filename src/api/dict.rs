@@ -8,11 +8,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
-use crate::domain::{DictItem, DictType};
 use crate::error::AppError;
 use crate::service::dict::{DictItemDraft, DictService, DictTypeDraft};
+use crate::service::view;
 use crate::state::AppState;
-use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
+use crate::utils::{id_json, response::ApiResponse};
 
 /// 字典项消费查询：按字典编码返回启用项
 #[derive(Debug, Deserialize)]
@@ -95,7 +95,7 @@ pub async fn list_types(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
     let types = dict_service(&state).list_types(&caller).await?;
-    let list: Vec<Value> = types.into_iter().map(dict_type_json).collect();
+    let list: Vec<Value> = types.iter().map(view::dict_type_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
 
@@ -109,7 +109,7 @@ pub async fn create_type(
     let created = dict_service(&state)
         .create_type(&caller, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(dict_type_json(created))))
+    Ok(Json(ApiResponse::ok(view::dict_type_json(&created))))
 }
 
 /// 编辑字典类型：PUT /api/v1/system/dict-types/{id}
@@ -123,7 +123,7 @@ pub async fn update_type(
     let updated = dict_service(&state)
         .update_type(&caller, id, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(dict_type_json(updated))))
+    Ok(Json(ApiResponse::ok(view::dict_type_json(&updated))))
 }
 
 /// 删除字典类型（级联删除字典项）：DELETE /api/v1/system/dict-types/{id}
@@ -145,7 +145,7 @@ pub async fn bundle(State(state): State<AppState>) -> Result<Json<ApiResponse<Va
         bundle
             .entry(entry.type_code)
             .or_default()
-            .push(dict_item_json(entry.item));
+            .push(view::dict_item_json(&entry.item));
     }
     Ok(Json(ApiResponse::ok(json!(bundle))))
 }
@@ -158,7 +158,7 @@ pub async fn list_by_code(
     let items = dict_service(&state)
         .list_by_code(query.code.as_deref())
         .await?;
-    let list: Vec<Value> = items.into_iter().map(dict_item_json).collect();
+    let list: Vec<Value> = items.iter().map(view::dict_item_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
 
@@ -173,7 +173,7 @@ pub async fn list_items(
         .type_id
         .ok_or_else(|| AppError::BadRequest("字典类型 id 不能为空".into()))?;
     let items = dict_service(&state).list_items(&caller, type_id).await?;
-    let list: Vec<Value> = items.into_iter().map(dict_item_json).collect();
+    let list: Vec<Value> = items.iter().map(view::dict_item_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))
 }
 
@@ -187,7 +187,7 @@ pub async fn create_item(
     let created = dict_service(&state)
         .create_item(&caller, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(dict_item_json(created))))
+    Ok(Json(ApiResponse::ok(view::dict_item_json(&created))))
 }
 
 /// 编辑字典项：PUT /api/v1/system/dict-items/{id}
@@ -201,7 +201,7 @@ pub async fn update_item(
     let updated = dict_service(&state)
         .update_item(&caller, id, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(dict_item_json(updated))))
+    Ok(Json(ApiResponse::ok(view::dict_item_json(&updated))))
 }
 
 /// 删除字典项：DELETE /api/v1/system/dict-items/{id}
@@ -213,31 +213,4 @@ pub async fn delete_item(
     let caller = super::resolve_caller(&state, current.id).await?;
     dict_service(&state).delete_item(&caller, id).await?;
     Ok(Json(ApiResponse::ok(json!(null))))
-}
-
-fn dict_type_json(entry: DictType) -> Value {
-    json!({
-        "id": id_json::id_text(entry.id),
-        "code": entry.code,
-        "name": entry.name,
-        "status": entry.status,
-        "remark": entry.remark,
-        "itemCount": entry.item_count,
-        "createdAt": unix_millis(entry.created_at),
-        "updatedAt": unix_millis(entry.updated_at),
-    })
-}
-
-fn dict_item_json(entry: DictItem) -> Value {
-    json!({
-        "id": id_json::id_text(entry.id),
-        "typeId": id_json::id_text(entry.type_id),
-        "label": entry.label,
-        "value": entry.value,
-        "sort": entry.sort,
-        "status": entry.status,
-        "remark": entry.remark,
-        "createdAt": unix_millis(entry.created_at),
-        "updatedAt": unix_millis(entry.updated_at),
-    })
 }

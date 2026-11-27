@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 
 use super::intent::{IntentHint, Relevance, is_relevant_completion};
-use super::model::{Completion, ToolCall};
+use super::model::{Completion, TokenUsage, ToolCall};
 
 /// 一次 run 的生命周期状态，与 `llm_run.status` 落库值一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -334,6 +334,151 @@ pub fn decide_next(
     }
 }
 
+/// 一次 run 的循环状态：决策输入、工具轮次与计数只在此处变更。
+///
+/// 编排层只负责 I/O（读库、调模型、执行工具、落库），状态推进与重置规则集中在这里，
+/// 避免上一轮输出、工具结果与重试计数散落在调用方，重置时各清一半。
+#[derive(Debug)]
+pub struct RunState {
+    snapshot: RunSnapshot,
+    completion: Option<Completion>,
+    tool_results: Vec<ToolResult>,
+    rounds: Vec<ToolRound>,
+    retry_prompt_count: u8,
+    last_tool_signature: Option<String>,
+}
+
+impl RunState {
+    /// 以初始快照建立状态。
+    pub fn new(snapshot: RunSnapshot) -> Self {
+        Self {
+            snapshot,
+            completion: None,
+            tool_results: Vec::new(),
+            rounds: Vec::new(),
+            retry_prompt_count: 0,
+            last_tool_signature: None,
+        }
+    }
+
+    /// 从已完成步骤还原：续跑时复用上一轮输出与工具轮次。
+    pub fn restore(
+        &mut self,
+        completion: Option<Completion>,
+        tool_results: Vec<ToolResult>,
+        rounds: Vec<ToolRound>,
+    ) {
+        self.completion = completion;
+        self.tool_results = tool_results;
+        self.rounds = rounds;
+    }
+
+    /// 当前运行快照：计数的权威值来自 run 行。
+    pub fn snapshot(&self) -> &RunSnapshot {
+        &self.snapshot
+    }
+
+    /// 上一轮模型输出。
+    pub fn completion(&self) -> Option<&Completion> {
+        self.completion.as_ref()
+    }
+
+    /// 已完成工具轮次，供下一轮回填给模型。
+    pub fn rounds(&self) -> &[ToolRound] {
+        &self.rounds
+    }
+
+    /// 刷新当轮观测时间。
+    pub fn tick(&mut self, now: DateTime<Utc>) {
+        self.snapshot.now = now;
+    }
+
+    /// 以持久事实刷新取消与状态；其余计数保持当轮观测值。
+    pub fn sync_persisted(&mut self, cancel_requested: bool, status: RunStatus) {
+        self.snapshot.cancel_requested = cancel_requested;
+        self.snapshot.status = status;
+    }
+
+    /// 决策：硬上限优先，其次按上一轮输出与工具结果四选一。
+    pub fn decide(&self, limits: &RunLimits) -> NextAction {
+        decide_next(
+            &self.snapshot,
+            self.completion.as_ref(),
+            &self.tool_results,
+            limits,
+            self.retry_prompt_count,
+        )
+    }
+
+    /// 进入纠偏重试：清空上一轮回复、工具结果与轮次，避免半轮结果进入下一轮。
+    pub fn begin_retry(&mut self) {
+        self.retry_prompt_count = self.retry_prompt_count.saturating_add(1);
+        self.completion = None;
+        self.tool_results.clear();
+        self.rounds.clear();
+    }
+
+    /// 是否已触发纠偏重试：决定系统提示是否追加纠偏指令。
+    pub fn retry_requested(&self) -> bool {
+        self.retry_prompt_count > 0
+    }
+
+    /// 记录一次模型输出：更新连续空输出计数并保存本轮结果。
+    pub fn record_model_output(&mut self, completion: Completion) {
+        // 只有「既无正文也无工具调用」才算空输出；连续计数，成功一次即清零
+        if completion.content.trim().is_empty() && completion.tool_calls.is_empty() {
+            self.snapshot.empty_outputs = self.snapshot.empty_outputs.saturating_add(1);
+        } else {
+            self.snapshot.empty_outputs = 0;
+        }
+        self.completion = Some(completion);
+    }
+
+    /// 记录一批工具执行：更新重复调用计数，并把结果与轮次并入状态。
+    pub fn record_tool_batch(&mut self, calls: &[ToolCall], results: Vec<ToolResult>) {
+        let signature = tool_signature(calls);
+        self.snapshot.repeated_tool_calls =
+            if self.last_tool_signature.as_deref() == Some(signature.as_str()) {
+                self.snapshot.repeated_tool_calls.saturating_add(1)
+            } else {
+                1
+            };
+        self.last_tool_signature = Some(signature);
+        self.tool_results.extend(results.iter().cloned());
+        self.rounds.push(ToolRound { results });
+    }
+
+    /// 用 run 行的权威计数覆盖快照。
+    pub fn apply_counters(&mut self, counters: RunCounters) {
+        self.snapshot.step_count = counters.step_count;
+        self.snapshot.tool_call_count = counters.tool_call_count;
+        self.snapshot.input_tokens = counters.input_tokens;
+        self.snapshot.output_tokens = counters.output_tokens;
+    }
+
+    /// 无运行仓储或步骤落库失败时：按本地计数推进一次工具步骤。
+    pub fn count_local_tool_step(&mut self) {
+        self.snapshot.tool_call_count = self.snapshot.tool_call_count.saturating_add(1);
+        self.snapshot.step_count = self.snapshot.step_count.saturating_add(1);
+    }
+
+    /// 无运行仓储或步骤落库失败时：按本地计数推进一次模型步骤。
+    pub fn count_local_model_step(&mut self, usage: &TokenUsage) {
+        self.snapshot.step_count = self.snapshot.step_count.saturating_add(1);
+        self.snapshot.input_tokens = self.snapshot.input_tokens.saturating_add(usage.input);
+        self.snapshot.output_tokens = self.snapshot.output_tokens.saturating_add(usage.output);
+    }
+}
+
+/// 工具调用批次签名：同工具同参数视为重复。
+fn tool_signature(calls: &[ToolCall]) -> String {
+    calls
+        .iter()
+        .map(|call| format!("{}:{}", call.name, call.arguments))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +658,76 @@ mod tests {
             decide_next(&snapshot(), None, &[], &RunLimits::default(), 0),
             NextAction::CallModel
         );
+    }
+
+    #[test]
+    fn begin_retry_clears_previous_outputs_and_rounds() {
+        let mut state = RunState::new(snapshot());
+        let call = tool_call("a", "user.list");
+        state.restore(
+            Some(Completion {
+                tool_calls: vec![call.clone()],
+                ..Completion::default()
+            }),
+            vec![ToolResult {
+                call: call.clone(),
+                output: "[]".to_string(),
+            }],
+            vec![ToolRound {
+                results: vec![ToolResult {
+                    call,
+                    output: "[]".to_string(),
+                }],
+            }],
+        );
+
+        assert!(!state.retry_requested());
+        state.begin_retry();
+
+        assert!(state.retry_requested(), "重试计数应推进");
+        assert!(state.completion().is_none(), "上一轮回复应丢弃");
+        assert!(state.rounds().is_empty(), "工具轮次应清空");
+        assert_eq!(state.decide(&RunLimits::default()), NextAction::CallModel);
+    }
+
+    #[test]
+    fn repeated_tool_batches_increment_and_reset_on_change() {
+        let mut state = RunState::new(snapshot());
+        let first = vec![tool_call("a", "user.list")];
+        let second = vec![tool_call("b", "role.list")];
+
+        state.record_tool_batch(&first, results(&first));
+        assert_eq!(state.snapshot().repeated_tool_calls, 1);
+        state.record_tool_batch(&first, results(&first));
+        assert_eq!(state.snapshot().repeated_tool_calls, 2);
+        // 换一批调用后重复计数回到起点
+        state.record_tool_batch(&second, results(&second));
+        assert_eq!(state.snapshot().repeated_tool_calls, 1);
+        assert_eq!(state.rounds().len(), 3);
+    }
+
+    #[test]
+    fn empty_outputs_count_consecutively_and_reset_on_success() {
+        let mut state = RunState::new(snapshot());
+        state.record_model_output(Completion::default());
+        state.record_model_output(Completion::default());
+        assert_eq!(state.snapshot().empty_outputs, 2);
+        state.record_model_output(completion("已有结果"));
+        assert_eq!(state.snapshot().empty_outputs, 0);
+        assert_eq!(
+            state.completion().map(|item| item.content.as_str()),
+            Some("已有结果")
+        );
+    }
+
+    fn results(calls: &[ToolCall]) -> Vec<ToolResult> {
+        calls
+            .iter()
+            .map(|call| ToolResult {
+                call: call.clone(),
+                output: "[]".to_string(),
+            })
+            .collect()
     }
 
     #[test]

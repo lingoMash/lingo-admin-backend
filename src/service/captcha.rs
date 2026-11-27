@@ -1,16 +1,15 @@
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba, RgbaImage};
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cache::Cache;
 use crate::config::{CaptchaConfig, CaptchaTrigger};
 use crate::error::AppError;
+
+mod render;
 
 /// 挑战答案：只存服务端缓存，不返回前端。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +102,9 @@ impl CaptchaBackgrounds {
         let mut images = Vec::with_capacity(files.len());
         for path in files {
             match image::open(&path) {
-                Ok(source) => images.push(fit_background(source, config.width, config.height)),
+                Ok(source) => {
+                    images.push(render::fit_background(source, config.width, config.height))
+                }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "加载验证码背景图失败，跳过");
                 }
@@ -122,44 +123,6 @@ impl CaptchaBackgrounds {
     pub fn images(&self) -> &[RgbaImage] {
         &self.images
     }
-}
-
-fn fit_background(source: DynamicImage, width: u32, height: u32) -> RgbaImage {
-    let source = source.to_rgba8();
-    let (source_width, source_height) = source.dimensions();
-    if source_width == 0 || source_height == 0 || width == 0 || height == 0 {
-        return RgbaImage::from_pixel(width.max(1), height.max(1), Rgba([24, 32, 44, 255]));
-    }
-
-    let target_aspect = width as f32 / height as f32;
-    let source_aspect = source_width as f32 / source_height as f32;
-    let (crop_width, crop_height) = if source_aspect > target_aspect {
-        (
-            (source_height as f32 * target_aspect).round().max(1.0) as u32,
-            source_height,
-        )
-    } else {
-        (
-            source_width,
-            (source_width as f32 / target_aspect).round().max(1.0) as u32,
-        )
-    };
-    let crop_width = crop_width.clamp(1, source_width);
-    let crop_height = crop_height.clamp(1, source_height);
-    let crop_x = (source_width - crop_width) / 2;
-    let crop_y = (source_height - crop_height) / 2;
-
-    let cropped =
-        image::imageops::crop_imm(&source, crop_x, crop_y, crop_width, crop_height).to_image();
-    let resized = image::imageops::resize(
-        &cropped,
-        width,
-        height,
-        image::imageops::FilterType::Lanczos3,
-    );
-    let mut background = RgbaImage::from_pixel(width, height, Rgba([24, 32, 44, 255]));
-    image::imageops::overlay(&mut background, &resized, 0, 0);
-    background
 }
 
 /// 登录滑块验证服务：挑战、票据、风险计数与图片生成。
@@ -394,16 +357,16 @@ fn generate_challenge(
     let piece_y = (height - piece_size) / 2;
 
     let mut background = if backgrounds.is_empty() {
-        build_background(width, height)
+        render::build_background(width, height)
     } else {
         let index = rand::random_range(0..backgrounds.len());
         let mut image = backgrounds[index].clone();
         // 图片背景只叠加轻量噪点，保留原图观感，同时避免同一张图完全固定。
-        add_noise(&mut image, (width * height / 800).max(40));
+        render::add_noise(&mut image, (width * height / 800).max(40));
         image
     };
-    let puzzle = cut_piece(&background, answer_x, piece_y, piece_size)?;
-    darken_hole(&mut background, answer_x, piece_y, piece_size);
+    let puzzle = render::cut_piece(&background, answer_x, piece_y, piece_size)?;
+    render::darken_hole(&mut background, answer_x, piece_y, piece_size);
 
     Ok(GeneratedChallenge {
         state: ChallengeState {
@@ -413,183 +376,9 @@ fn generate_challenge(
             height,
             piece_size,
         },
-        background: encode_png(&background)?,
-        puzzle: encode_png(&puzzle)?,
+        background: render::encode_png(&background)?,
+        puzzle: render::encode_png(&puzzle)?,
     })
-}
-
-fn build_background(width: u32, height: u32) -> RgbaImage {
-    let mut image = ImageBuffer::new(width, height);
-    let top = random_color(70, 220);
-    let bottom = random_color(40, 190);
-    let horizon = rand::random_range(height / 3..=(height * 2 / 3)).max(1);
-
-    for y in 0..height {
-        let t = y as f32 / height.saturating_sub(1).max(1) as f32;
-        let base = lerp_color(top, bottom, t);
-        for x in 0..width {
-            let wave = ((x as f32 / 22.0).sin() * 8.0) as i32;
-            let glow = if y < horizon { 12 } else { -8 };
-            image.put_pixel(x, y, shift_color(base, wave + glow));
-        }
-    }
-
-    // 半透明色块：破坏纯渐变，增加模板匹配难度。
-    for _ in 0..4 {
-        let block_w = rand::random_range((width / 8).max(8)..=(width / 3).max(8));
-        let block_h = rand::random_range((height / 8).max(8)..=(height / 3).max(8));
-        let block_x = rand::random_range(0..=(width - block_w));
-        let block_y = rand::random_range(0..=(height - block_h));
-        let color = random_color(60, 230);
-        let alpha = rand::random_range(20..=60u8);
-        for y in block_y..(block_y + block_h) {
-            for x in block_x..(block_x + block_w) {
-                blend_pixel(&mut image, x, y, color, alpha);
-            }
-        }
-    }
-
-    // 噪点：数量适中，兼顾干扰效果与 PNG 体积。
-    add_noise(&mut image, (width * height / 400).max(60));
-
-    image
-}
-
-fn add_noise(image: &mut RgbaImage, dots: u32) {
-    let width = image.width();
-    let height = image.height();
-    for _ in 0..dots {
-        let x = rand::random_range(0..width);
-        let y = rand::random_range(0..height);
-        let color = random_color(0, 255);
-        let alpha = rand::random_range(30..=90u8);
-        blend_pixel(image, x, y, color, alpha);
-    }
-}
-
-fn cut_piece(background: &RgbaImage, x0: u32, y0: u32, size: u32) -> Result<RgbaImage, AppError> {
-    let radius = (size / 6).max(6);
-    let mut piece = RgbaImage::new(size, size);
-
-    for y in 0..size {
-        for x in 0..size {
-            if !inside_rounded(x as i64, y as i64, size as i64, radius as i64) {
-                continue;
-            }
-
-            let border = !inside_rounded(x as i64 - 1, y as i64, size as i64, radius as i64)
-                || !inside_rounded(x as i64 + 1, y as i64, size as i64, radius as i64)
-                || !inside_rounded(x as i64, y as i64 - 1, size as i64, radius as i64)
-                || !inside_rounded(x as i64, y as i64 + 1, size as i64, radius as i64);
-            let pixel = if border {
-                Rgba([245, 245, 245, 255])
-            } else {
-                *background.get_pixel(x0 + x, y0 + y)
-            };
-            piece.put_pixel(x, y, pixel);
-        }
-    }
-
-    Ok(piece)
-}
-
-fn darken_hole(image: &mut RgbaImage, x0: u32, y0: u32, size: u32) {
-    let radius = (size / 6).max(6);
-
-    for y in 0..size {
-        for x in 0..size {
-            if !inside_rounded(x as i64, y as i64, size as i64, radius as i64) {
-                continue;
-            }
-
-            let border = !inside_rounded(x as i64 - 1, y as i64, size as i64, radius as i64)
-                || !inside_rounded(x as i64 + 1, y as i64, size as i64, radius as i64)
-                || !inside_rounded(x as i64, y as i64 - 1, size as i64, radius as i64)
-                || !inside_rounded(x as i64, y as i64 + 1, size as i64, radius as i64);
-            let pixel = image.get_pixel_mut(x0 + x, y0 + y);
-            if border {
-                *pixel = Rgba([250, 250, 250, 255]);
-            } else {
-                for channel in 0..3 {
-                    pixel[channel] = (pixel[channel] as u32 * 55 / 100) as u8;
-                }
-                pixel[3] = 255;
-            }
-        }
-    }
-}
-
-fn encode_png(image: &RgbaImage) -> Result<String, AppError> {
-    let mut bytes = Vec::new();
-    {
-        let mut cursor = Cursor::new(&mut bytes);
-        DynamicImage::ImageRgba8(image.clone())
-            .write_to(&mut cursor, ImageFormat::Png)
-            .map_err(|error| AppError::Internal(anyhow::anyhow!("生成验证码图片失败: {error}")))?;
-    }
-    Ok(format!("data:image/png;base64,{}", BASE64.encode(&bytes)))
-}
-
-fn inside_rounded(x: i64, y: i64, size: i64, radius: i64) -> bool {
-    if x < 0 || y < 0 || x >= size || y >= size {
-        return false;
-    }
-
-    let radius = radius.clamp(0, size / 2);
-    let dx = if x < radius {
-        radius - x
-    } else if x >= size - radius {
-        x - (size - radius) + 1
-    } else {
-        0
-    };
-    let dy = if y < radius {
-        radius - y
-    } else if y >= size - radius {
-        y - (size - radius) + 1
-    } else {
-        0
-    };
-    dx * dx + dy * dy <= radius * radius
-}
-
-fn random_color(min: u8, max: u8) -> Rgba<u8> {
-    Rgba([
-        rand::random_range(min..=max),
-        rand::random_range(min..=max),
-        rand::random_range(min..=max),
-        255,
-    ])
-}
-
-fn lerp_color(from: Rgba<u8>, to: Rgba<u8>, t: f32) -> Rgba<u8> {
-    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).clamp(0.0, 255.0) as u8;
-    Rgba([
-        mix(from[0], to[0]),
-        mix(from[1], to[1]),
-        mix(from[2], to[2]),
-        255,
-    ])
-}
-
-fn shift_color(color: Rgba<u8>, delta: i32) -> Rgba<u8> {
-    let shift = |value: u8| (value as i32 + delta).clamp(0, 255) as u8;
-    Rgba([shift(color[0]), shift(color[1]), shift(color[2]), 255])
-}
-
-fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, color: Rgba<u8>, alpha: u8) {
-    if x >= image.width() || y >= image.height() {
-        return;
-    }
-
-    let pixel = image.get_pixel_mut(x, y);
-    let alpha = alpha as u32;
-    let inverse = 255 - alpha;
-    for channel in 0..3 {
-        pixel[channel] =
-            ((pixel[channel] as u32 * inverse + color[channel] as u32 * alpha) / 255) as u8;
-    }
-    pixel[3] = 255;
 }
 
 /// 挑战 ID 与票据均为 32 位十六进制；格式不符直接按无效处理。
@@ -637,6 +426,9 @@ fn ip_fail_key(ip: &str) -> String {
 mod tests {
     use super::*;
     use crate::cache::MemoryCache;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use image::Rgba;
 
     fn test_config(trigger: CaptchaTrigger) -> CaptchaConfig {
         CaptchaConfig {

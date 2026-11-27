@@ -32,6 +32,9 @@ pub trait ConversationRepository: Send + Sync {
     /// 新建会话，标题取初始值。
     async fn create(&self, user_id: i64, title: &str) -> anyhow::Result<Conversation>;
 
+    /// 删除调用者名下的会话；消息、附件、运行记录与会话级记忆一并清理。
+    async fn delete(&self, user_id: i64, id: i64) -> anyhow::Result<bool>;
+
     /// 追加消息并推进会话的最后消息时间；seq 在会话行上原子自增。
     ///
     /// 默认实现转发到带附件的写入方法，保持无附件调用方的签名不变。

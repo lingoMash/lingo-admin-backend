@@ -237,6 +237,16 @@ impl<'a> StorageService<'a> {
         draft: &StorageDraft,
         existing: Option<&Storage>,
     ) -> Result<StorageInput, AppError> {
+        let common = self.validate_common(draft)?;
+        if common.driver == "local" {
+            Ok(self.normalize_local(draft, &common))
+        } else {
+            self.normalize_s3(draft, existing, &common)
+        }
+    }
+
+    /// 公共字段校验：名称、状态、驱动、备注与密钥。
+    fn validate_common(&self, draft: &StorageDraft) -> Result<NormalizedCommon, AppError> {
         let name = draft.name.trim();
         if name.is_empty() {
             return Err(AppError::BadRequest("存储连接名称不能为空".into()));
@@ -272,28 +282,46 @@ impl<'a> StorageService<'a> {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
-        if driver == "local" {
-            let root_path = draft
-                .root_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(&self.policy.local_root)
-                .to_string();
-            return Ok(StorageInput {
-                name: name.to_string(),
-                driver,
-                root_path: Some(root_path),
-                endpoint: None,
-                region: None,
-                bucket: None,
-                access_key: None,
-                secret_key: None,
-                status: draft.status,
-                remark: remark.map(str::to_string),
-            });
-        }
+        Ok(NormalizedCommon {
+            name: name.to_string(),
+            driver,
+            status: draft.status,
+            remark: remark.map(str::to_string),
+            secret_key,
+        })
+    }
 
+    /// 本地连接：根目录缺省取策略配置。
+    fn normalize_local(&self, draft: &StorageDraft, common: &NormalizedCommon) -> StorageInput {
+        let root_path = draft
+            .root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.policy.local_root)
+            .to_string();
+
+        StorageInput {
+            name: common.name.clone(),
+            driver: common.driver.clone(),
+            root_path: Some(root_path),
+            endpoint: None,
+            region: None,
+            bucket: None,
+            access_key: None,
+            secret_key: None,
+            status: common.status,
+            remark: common.remark.clone(),
+        }
+    }
+
+    /// S3 兼容连接：校验端点、桶、凭据与区域。
+    fn normalize_s3(
+        &self,
+        draft: &StorageDraft,
+        existing: Option<&Storage>,
+        common: &NormalizedCommon,
+    ) -> Result<StorageInput, AppError> {
         let endpoint = required(draft.endpoint.as_deref(), "对象存储端点")?;
         if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
             return Err(AppError::BadRequest(
@@ -302,7 +330,7 @@ impl<'a> StorageService<'a> {
         }
         let bucket = required(draft.bucket.as_deref(), "存储桶名称")?;
         let access_key = required(draft.access_key.as_deref(), "AccessKey")?;
-        if secret_key.is_none() && existing.is_none() {
+        if common.secret_key.is_none() && existing.is_none() {
             return Err(AppError::BadRequest("SecretKey 不能为空".into()));
         }
         let region = draft
@@ -314,18 +342,27 @@ impl<'a> StorageService<'a> {
             .to_string();
 
         Ok(StorageInput {
-            name: name.to_string(),
-            driver,
+            name: common.name.clone(),
+            driver: common.driver.clone(),
             root_path: None,
             endpoint: Some(endpoint),
             region: Some(region),
             bucket: Some(bucket),
             access_key: Some(access_key),
-            secret_key,
-            status: draft.status,
-            remark: remark.map(str::to_string),
+            secret_key: common.secret_key.clone(),
+            status: common.status,
+            remark: common.remark.clone(),
         })
     }
+}
+
+/// 存储连接的公共校验结果。
+struct NormalizedCommon {
+    name: String,
+    driver: String,
+    status: i16,
+    remark: Option<String>,
+    secret_key: Option<String>,
 }
 
 fn required(value: Option<&str>, label: &str) -> Result<String, AppError> {

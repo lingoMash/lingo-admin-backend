@@ -17,8 +17,8 @@ use tokio::time::{self, MissedTickBehavior};
 
 use super::chat::ChatSession;
 use super::protocol::{
-    self, ChatMessagePayload, ConversationOpenPayload, Envelope, PingPayload, PongPayload,
-    ReadyPayload, chat, system,
+    self, ChatMessagePayload, ConversationDeletePayload, ConversationOpenPayload, Envelope,
+    PingPayload, PongPayload, ReadyPayload, chat, system,
 };
 use super::security::RateLimiter;
 use crate::error::AppError;
@@ -169,45 +169,80 @@ async fn read_loop(
                         return (1000, "read error");
                     }
                 };
-                match message {
-                    Message::Text(text) => {
-                        if !limiter.allow() {
-                            let _ = tx.send(Outbound::Envelope(Envelope::system_error(
-                                "rate_limited",
-                                "消息发送过于频繁",
-                            ))).await;
-                            return (CLOSE_RATE_LIMITED, "rate limited");
-                        }
-                        match dispatch(text.as_str(), tx, chat_session).await {
-                            Ok(()) => protocol_errors = 0,
-                            Err(error) => {
-                                protocol_errors += 1;
-                                let _ = tx.send(Outbound::Envelope(
-                                    Envelope::system_error(error.code, error.message),
-                                )).await;
-                                if protocol_errors >= MAX_PROTOCOL_ERRORS {
-                                    return (CLOSE_PROTOCOL_ERROR, "too many protocol errors");
-                                }
-                            }
-                        }
-                    }
-                    Message::Binary(_) => {
-                        // 协议只承载 JSON 文本；二进制一律拒绝并计入错误次数
-                        protocol_errors += 1;
-                        let _ = tx.send(Outbound::Envelope(Envelope::system_error(
-                            "unsupported_message",
-                            "仅支持 JSON 文本消息",
-                        ))).await;
-                        if protocol_errors >= MAX_PROTOCOL_ERRORS {
-                            return (CLOSE_PROTOCOL_ERROR, "too many protocol errors");
-                        }
-                    }
-                    Message::Close(_) => return (1000, "client closed"),
-                    // Ping 由 axum 自动回 Pong；任何帧都视为存活信号
-                    Message::Ping(_) | Message::Pong(_) => {}
+                if let Some(close) = handle_frame(
+                    message,
+                    tx,
+                    chat_session,
+                    &mut limiter,
+                    &mut protocol_errors,
+                )
+                .await
+                {
+                    return close;
                 }
             }
         }
+    }
+}
+
+/// 处理单个入站帧；返回关闭码表示应结束当前连接。
+async fn handle_frame(
+    message: Message,
+    tx: &mpsc::Sender<Outbound>,
+    chat_session: &mut ChatSession,
+    limiter: &mut RateLimiter,
+    protocol_errors: &mut u32,
+) -> Option<(u16, &'static str)> {
+    match message {
+        Message::Text(text) => {
+            if !limiter.allow() {
+                let _ = tx
+                    .send(Outbound::Envelope(Envelope::system_error(
+                        "rate_limited",
+                        "消息发送过于频繁",
+                    )))
+                    .await;
+                return Some((CLOSE_RATE_LIMITED, "rate limited"));
+            }
+            match dispatch(text.as_str(), tx, chat_session).await {
+                Ok(()) => {
+                    *protocol_errors = 0;
+                    None
+                }
+                Err(error) => {
+                    *protocol_errors += 1;
+                    let _ = tx
+                        .send(Outbound::Envelope(Envelope::system_error(
+                            error.code,
+                            error.message,
+                        )))
+                        .await;
+                    if *protocol_errors >= MAX_PROTOCOL_ERRORS {
+                        Some((CLOSE_PROTOCOL_ERROR, "too many protocol errors"))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        Message::Binary(_) => {
+            // 协议只承载 JSON 文本；二进制一律拒绝并计入错误次数
+            *protocol_errors += 1;
+            let _ = tx
+                .send(Outbound::Envelope(Envelope::system_error(
+                    "unsupported_message",
+                    "仅支持 JSON 文本消息",
+                )))
+                .await;
+            if *protocol_errors >= MAX_PROTOCOL_ERRORS {
+                Some((CLOSE_PROTOCOL_ERROR, "too many protocol errors"))
+            } else {
+                None
+            }
+        }
+        Message::Close(_) => Some((1000, "client closed")),
+        // Ping 由 axum 自动回 Pong；任何帧都视为存活信号
+        Message::Ping(_) | Message::Pong(_) => None,
     }
 }
 
@@ -348,6 +383,15 @@ async fn handle_chat(
                     message: "会话标识格式不合法",
                 })?;
             chat_session.open(id, payload.conversation_id).await;
+            Ok(())
+        }
+        chat::CONVERSATION_DELETE => {
+            let payload: ConversationDeletePayload =
+                serde_json::from_value(data).map_err(|_| ProtocolError {
+                    code: "invalid_message",
+                    message: "会话标识格式不合法",
+                })?;
+            chat_session.delete(id, payload.conversation_id).await;
             Ok(())
         }
         _ => Err(ProtocolError {

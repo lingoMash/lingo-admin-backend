@@ -1,0 +1,198 @@
+//! 跨出口响应视图序列化。
+//!
+//! HTTP 处理器与统一工具网关面向同一实体时，复用本模块的字段映射，
+//! 避免同一 DTO 在两处各写一份 JSON 而出现漂移。
+
+use serde_json::{Value, json};
+
+use crate::domain::{Dept, DictItem, DictType, Menu, Post, Role, User};
+use crate::service::dept::DeptNode;
+use crate::service::role::RoleView;
+use crate::service::user::{UserListItem, UserPageView};
+use crate::utils::{id_json, time::unix_millis};
+
+/// 角色简要 JSON（用户所属角色）。
+pub fn role_brief_json(id: i64, code: &str, name: &str) -> Value {
+    json!({
+        "id": id_json::id_text(id),
+        "code": code,
+        "name": name,
+    })
+}
+
+/// 用户对外 JSON 白名单：不含密码哈希等内部字段。
+pub fn user_json(
+    user: &User,
+    dept_name: Option<&str>,
+    post_name: Option<&str>,
+    roles: Vec<Value>,
+) -> Value {
+    json!({
+        "id": id_json::id_text(user.id),
+        "deptId": id_json::id_text(user.dept_id),
+        "deptName": dept_name,
+        "postId": id_json::opt_id_text(user.post_id),
+        "postName": post_name,
+        "userName": user.user_name,
+        "nickname": user.nickname,
+        "avatar": user.avatar,
+        "gender": user.gender,
+        "email": user.email,
+        "tel": user.tel,
+        "status": user.status,
+        "remark": user.remark,
+        "roles": roles,
+        "createdAt": unix_millis(user.create_time),
+        "updatedAt": unix_millis(user.update_time),
+    })
+}
+
+/// 用户列表项 JSON：在用户基础字段上补齐部门名称、岗位名称与角色。
+pub fn user_item_json(item: &UserListItem) -> Value {
+    let roles = item
+        .roles
+        .iter()
+        .map(|role| role_brief_json(role.role_id, &role.role_code, &role.role_name))
+        .collect();
+    user_json(
+        &item.user,
+        item.dept_name.as_deref(),
+        item.post_name.as_deref(),
+        roles,
+    )
+}
+
+/// 用户分页 JSON。
+pub fn user_page_json(view: UserPageView) -> Value {
+    json!({
+        "total": view.total,
+        "list": view.list.iter().map(user_item_json).collect::<Vec<Value>>(),
+    })
+}
+
+/// 角色基础 JSON。
+pub fn role_json(role: &Role) -> Value {
+    json!({
+        "id": id_json::id_text(role.id),
+        "code": role.code,
+        "name": role.name,
+        "dataScope": role.data_scope,
+        "status": role.status,
+        "remark": role.remark,
+        "createdAt": unix_millis(role.created_at),
+        "updatedAt": unix_millis(role.updated_at),
+    })
+}
+
+/// 角色列表项 JSON：基础字段 + 授权数量 + 可编辑标记。
+pub fn role_view_json(view: &RoleView) -> Value {
+    let mut value = role_json(&view.role);
+    if let Value::Object(map) = &mut value {
+        map.insert("menuCount".to_string(), json!(view.menu_count));
+        map.insert("toolCount".to_string(), json!(view.tool_count));
+        map.insert("editable".to_string(), json!(view.editable));
+    }
+    value
+}
+
+/// 部门基础 JSON。
+pub fn dept_json(dept: &Dept) -> Value {
+    json!({
+        "id": id_json::id_text(dept.id),
+        "pid": id_json::opt_id_text(dept.pid),
+        "name": dept.name,
+        "deptType": dept.dept_type,
+        "sort": dept.sort,
+        "leader": dept.leader,
+        "status": dept.status,
+        "userCount": dept.user_count,
+        "createdAt": unix_millis(dept.created_at),
+        "updatedAt": unix_millis(dept.updated_at),
+    })
+}
+
+/// 部门树节点 JSON：基础字段 + 递归子节点。
+pub fn dept_node_json(node: &DeptNode) -> Value {
+    let mut value = dept_json(&node.dept);
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "children".to_string(),
+            Value::Array(node.children.iter().map(dept_node_json).collect()),
+        );
+    }
+    value
+}
+
+/// 岗位 JSON。
+pub fn post_json(post: &Post) -> Value {
+    json!({
+        "id": id_json::id_text(post.id),
+        "name": post.name,
+        "description": post.description,
+        "sort": post.sort,
+        "status": post.status,
+        "createdAt": unix_millis(post.created_at),
+        "updatedAt": unix_millis(post.updated_at),
+    })
+}
+
+/// 菜单节点 JSON（工具网关读取用：仅基础字段）。
+pub fn menu_json(menu: &Menu) -> Value {
+    json!({
+        "id": id_json::id_text(menu.id),
+        "pid": id_json::opt_id_text(menu.pid),
+        "type": menu.kind,
+        "name": menu.name,
+        "title": menu.title,
+        "path": menu.path,
+        "componentPath": menu.component_path,
+        "icon": menu.icon,
+        "sort": menu.sort,
+        "toolId": id_json::opt_id_text(menu.tool_id),
+        "meta": menu.meta,
+        "status": menu.status,
+    })
+}
+
+/// 菜单管理端 JSON：基础字段 + 前端导航所需的派生字段。
+pub fn menu_nav_json(menu: &Menu) -> Value {
+    let mut value = menu_json(menu);
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "menuType".to_string(),
+            json!(if menu.kind == "dir" { "dir" } else { "page" }),
+        );
+        map.insert("order".to_string(), json!(menu.sort));
+        map.insert("requiresAuth".to_string(), json!(true));
+    }
+    value
+}
+
+/// 字典类型 JSON。
+pub fn dict_type_json(entry: &DictType) -> Value {
+    json!({
+        "id": id_json::id_text(entry.id),
+        "code": entry.code,
+        "name": entry.name,
+        "status": entry.status,
+        "remark": entry.remark,
+        "itemCount": entry.item_count,
+        "createdAt": unix_millis(entry.created_at),
+        "updatedAt": unix_millis(entry.updated_at),
+    })
+}
+
+/// 字典项 JSON。
+pub fn dict_item_json(item: &DictItem) -> Value {
+    json!({
+        "id": id_json::id_text(item.id),
+        "typeId": id_json::id_text(item.type_id),
+        "label": item.label,
+        "value": item.value,
+        "sort": item.sort,
+        "status": item.status,
+        "remark": item.remark,
+        "createdAt": unix_millis(item.created_at),
+        "updatedAt": unix_millis(item.updated_at),
+    })
+}

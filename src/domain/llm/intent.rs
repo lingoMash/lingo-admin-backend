@@ -127,7 +127,7 @@ pub fn understand_intent(text: &str) -> IntentHint {
 
     IntentHint {
         kind,
-        keywords: extract_keywords(text),
+        keywords: domain_terms(text),
         has_action_word: kind != IntentKind::Unknown,
     }
 }
@@ -171,7 +171,9 @@ pub fn compose_system_prompt(base: &str, has_tools: bool) -> String {
 }
 
 /// 抽取领域关键词：固定词表命中项 + 英文标识，去重后保持发现顺序。
-fn extract_keywords(text: &str) -> Vec<String> {
+///
+/// 与 `memory::extract_keywords` 的检索分词不同：这里只识别意图判定所需的领域名词。
+fn domain_terms(text: &str) -> Vec<String> {
     let normalized = text.to_lowercase();
     let mut keywords: Vec<String> = Vec::new();
     for keyword in DOMAIN_KEYWORDS {

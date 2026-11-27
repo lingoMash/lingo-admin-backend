@@ -2,6 +2,8 @@
 name = "lingo-admin-backend"
 version = "0.1.0"
 edition = "2024"
+# 存在 src/bin/sm2-keygen.rs 时需要显式指定默认二进制，保证 cargo run 与启动脚本可用
+default-run = "lingo-admin-backend"
 
 [dependencies]
 anyhow = "1"
@@ -10,10 +12,12 @@ async-nats = { version = "0.53", optional = true }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.23"
+cbc = { version = "0.2", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 futures-util = "0.3"
 genai = { version = "0.7.5", optional = true }
+hex = "0.4.3"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 jsonschema = { version = "0.63.1", default-features = false }
@@ -25,6 +29,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sm2 = "0.14"
+sm4 = "0.6"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json", "uuid", "migrate", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "sync", "time"] }
 toml = "0.8"
@@ -33,6 +39,14 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# 开发构建：只保留行号表，Windows MSVC 默认的完整 PDB 体积可达数 GB
+[profile.dev]
+debug = "line-tables-only"
+
+# 开发构建：第三方依赖不生成调试信息，是 target 体积的最大头
+[profile.dev.package."*"]
+debug = false
 
 [features]
 default = []

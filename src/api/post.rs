@@ -6,11 +6,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
-use crate::domain::Post;
 use crate::error::AppError;
 use crate::service::post::{PostDraft, PostService};
+use crate::service::view;
 use crate::state::AppState;
-use crate::utils::{id_json, response::ApiResponse, time::unix_millis};
+use crate::utils::response::ApiResponse;
 
 /// 岗位新增 / 编辑入参。
 #[derive(Debug, Deserialize)]
@@ -48,7 +48,7 @@ pub async fn list(
     let posts = PostService::new(state.repos.posts.as_ref(), state.repos.tools.as_ref())
         .list(&caller)
         .await?;
-    let data: Vec<Value> = posts.into_iter().map(post_json).collect();
+    let data: Vec<Value> = posts.iter().map(view::post_json).collect();
     Ok(Json(ApiResponse::ok(json!(data))))
 }
 
@@ -62,7 +62,7 @@ pub async fn create(
     let post = PostService::new(state.repos.posts.as_ref(), state.repos.tools.as_ref())
         .create(&caller, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(post_json(post))))
+    Ok(Json(ApiResponse::ok(view::post_json(&post))))
 }
 
 /// 编辑岗位：PUT /api/v1/system/posts/{id}
@@ -76,7 +76,7 @@ pub async fn update(
     let post = PostService::new(state.repos.posts.as_ref(), state.repos.tools.as_ref())
         .update(&caller, id, &req.into_draft())
         .await?;
-    Ok(Json(ApiResponse::ok(post_json(post))))
+    Ok(Json(ApiResponse::ok(view::post_json(&post))))
 }
 
 /// 删除岗位：DELETE /api/v1/system/posts/{id}
@@ -90,16 +90,4 @@ pub async fn delete(
         .delete(&caller, id)
         .await?;
     Ok(Json(ApiResponse::ok(json!(null))))
-}
-
-fn post_json(post: Post) -> Value {
-    json!({
-        "id": id_json::id_text(post.id),
-        "name": post.name,
-        "description": post.description,
-        "sort": post.sort,
-        "status": post.status,
-        "createdAt": unix_millis(post.created_at),
-        "updatedAt": unix_millis(post.updated_at),
-    })
 }

@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use crate::domain::scope::ScopeCondition;
 
 /// 用户领域模型（不含任何数据库驱动类型）
-// 部分字段随用户管理模块落地后使用
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct User {
     /// 用户 id
@@ -33,11 +31,13 @@ pub struct User {
     pub status: i16,
     /// 备注
     pub remark: Option<String>,
-    /// 创建人 id
+    /// 创建人 id（持久化审计字段，当前业务不读取）
+    #[allow(dead_code)]
     pub create_by: Option<i64>,
     /// 创建时间
     pub create_time: DateTime<Utc>,
-    /// 更新人 id
+    /// 更新人 id（持久化审计字段，当前业务不读取）
+    #[allow(dead_code)]
     pub update_by: Option<i64>,
     /// 更新时间
     pub update_time: DateTime<Utc>,

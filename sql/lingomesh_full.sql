@@ -3259,7 +3259,7 @@ COPY public.sys_menu (id, pid, type, name, title, path, component_path, icon, so
 80029	80002	button	operLogQuery	查询操作日志	\N	\N	\N	1	383250061066375169	{}	1	2026-11-24 02:42:46.25217+00	2026-11-24 02:42:46.25217+00
 80013	234599166771855385	button	roleDetail	查看角色	\N	\N	\N	7	383250061041209345	{}	1	2026-11-24 02:42:46.25217+00	2026-11-24 02:42:46.25217+00
 80012	234599166771855385	button	roleList	查询角色	\N	\N	\N	6	383250061041209344	{}	1	2026-11-24 02:42:46.25217+00	2026-11-24 02:42:46.25217+00
-234599166771855361	\N	dir	dashboard	仪表盘	/dashboard	\N	icon-park-outline:analysis	1	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
+383454450771169300	\N	menu	home	首页	/home	/home/index.vue	icon-park-outline:home	0	\N	{"pinTab": true}	1	2026-11-26 04:00:00+00	2026-11-26 04:00:00+00
 80015	234599166771855386	button	deptDetail	查看部门	\N	\N	\N	5	383250061045403649	{}	1	2026-11-24 02:42:46.25217+00	2026-11-24 02:42:46.25217+00
 80014	234599166771855386	button	deptList	查询部门	\N	\N	\N	4	383250061045403648	{}	1	2026-11-24 02:42:46.25217+00	2026-11-24 02:42:46.25217+00
 80011	234599166771855369	button	accountDetail	用户详情	\N	\N	\N	5	383250061037015040	{}	1	2026-11-24 02:42:46.25217+00	2026-11-24 02:42:46.25217+00
@@ -3278,19 +3278,14 @@ COPY public.sys_menu (id, pid, type, name, title, path, component_path, icon, so
 81013	81001	button	configCreate	新增参数	\N	\N	\N	3	383250061066375184	{}	1	2026-11-24 03:30:10.572048+00	2026-11-24 03:30:10.572048+00
 81014	81001	button	configUpdate	编辑参数	\N	\N	\N	4	383250061066375185	{}	1	2026-11-24 03:30:10.572048+00	2026-11-24 03:30:10.572048+00
 81015	81001	button	configDelete	删除参数	\N	\N	\N	5	383250061066375186	{}	1	2026-11-24 03:30:10.572048+00	2026-11-24 03:30:10.572048+00
-234599166771855362	\N	dir	permission	权限	/permission	\N	icon-park-outline:people-safe	3	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
 234599166771855363	\N	dir	setting	系统设置	/setting	\N	icon-park-outline:setting	2	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
 234599166771855364	\N	menu	about	关于	/about	/demo/about/index.vue	icon-park-outline:info	4	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
-234599166771855365	234599166771855361	menu	workbench	工作台	/dashboard/workbench	/dashboard/workbench/index.vue	icon-park-outline:alarm	1	\N	{"pinTab": true}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
-383454450771169281	234599166771855365	button	chatAssistant	聊天助手	\N	\N	\N	1	383816697469079552	{}	1	2026-11-25 15:41:41.228526+00	2026-11-25 15:41:41.228526+00
+383454450771169281	383454450771169300	button	chatAssistant	聊天助手	\N	\N	\N	1	383816697469079552	{}	1	2026-11-25 15:41:41.228526+00	2026-11-25 15:41:41.228526+00
 234599166771855385	234599166771855363	menu	roleSetting	角色管理	/setting/role	/setting/role/index.vue	icon-park-outline:permissions	4	\N	{}	1	2026-11-23 08:18:56.029546+00	2026-11-23 08:18:56.029546+00
 234599166771855386	234599166771855363	menu	deptSetting	部门管理	/setting/dept	/setting/dept/index.vue	icon-park-outline:tree-list	5	\N	{}	1	2026-11-23 08:18:56.029546+00	2026-11-23 08:18:56.029546+00
 234599166771855387	234599166771855385	button	roleCreate	新增角色	\N	\N	\N	1	234599166771724305	{}	1	2026-11-23 08:18:56.029546+00	2026-11-23 08:18:56.029546+00
 234599166771855388	234599166771855385	button	roleUpdate	编辑角色	\N	\N	\N	2	234599166771724306	{}	1	2026-11-23 08:18:56.029546+00	2026-11-23 08:18:56.029546+00
 234599166771855389	234599166771855385	button	roleDelete	删除角色	\N	\N	\N	3	234599166771724307	{}	1	2026-11-23 08:18:56.029546+00	2026-11-23 08:18:56.029546+00
-234599166771855366	234599166771855361	menu	monitor	监控页	/dashboard/monitor	/dashboard/monitor/index.vue	icon-park-outline:anchor	2	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
-234599166771855367	234599166771855362	menu	permissionDemo	权限示例	/permission/permission	/demo/permission/permission/index.vue	icon-park-outline:right-user	1	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
-234599166771855368	234599166771855362	menu	justSuper	super可见	/permission/just-super	/demo/permission/just-super/index.vue	icon-park-outline:wrong-user	2	\N	{"roles": ["super"]}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
 234599166771855369	234599166771855363	menu	accountSetting	用户设置	/setting/account	/setting/account/index.vue	icon-park-outline:every-user	1	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
 234599166771855370	234599166771855363	menu	dictionarySetting	字典设置	/setting/dictionary	/setting/dictionary/index.vue	icon-park-outline:book-one	2	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
 234599166771855371	234599166771855363	menu	menuSetting	菜单设置	/setting/menu	/setting/menu/index.vue	icon-park-outline:application-menu	3	\N	{}	1	2026-11-23 04:20:44.755414+00	2026-11-23 04:20:44.755414+00
@@ -3320,7 +3315,7 @@ COPY public.sys_menu (id, pid, type, name, title, path, component_path, icon, so
 383454450771169280	\N	dir	monitoringManagement	监控管理	/monit/management	\N	icon-park-outline:rabbit-zodiac	2	\N	{}	1	2026-11-24 03:11:05.305032+00	2026-11-24 03:11:05.305032+00
 82001	234599166771855363	menu	messageSetting	消息推送	/setting/message	/setting/message/index.vue	icon-park-outline:send	11	\N	{}	1	2026-11-24 10:42:51.17267+00	2026-11-24 10:42:51.17267+00
 82011	82001	button	messagePush	发送消息	\N	\N	\N	1	383512613696442369	{}	1	2026-11-24 10:42:51.17267+00	2026-11-24 10:42:51.17267+00
-383454450771169282	234599166771855365	button	userSelfInfo	本人信息	\N	\N	\N	2	383816697469079553	{}	1	2026-11-26 03:56:03.027869+00	2026-11-26 03:56:03.027869+00
+383454450771169282	383454450771169300	button	userSelfInfo	本人信息	\N	\N	\N	2	383816697469079553	{}	1	2026-11-26 03:56:03.027869+00	2026-11-26 03:56:03.027869+00
 \.
 
 
@@ -3610,10 +3605,8 @@ COPY public.sys_role_menu (role_id, menu_id) FROM stdin;
 234599166771593218	80001
 234599166771593218	80002
 234599166771593218	82001
-234599166771593218	234599166771855361
+234599166771593218	383454450771169300
 234599166771593218	234599166771855363
-234599166771593218	234599166771855365
-234599166771593218	234599166771855366
 234599166771593218	234599166771855369
 234599166771593218	234599166771855370
 234599166771593218	234599166771855386
@@ -3691,8 +3684,8 @@ COPY public.sys_storage_setting (id, max_upload_mb, update_by, updated_at) FROM 
 COPY public.sys_tool (id, name, description, input_schema, output_schema, exposure, route, source, version, status, created_at, updated_at, super_only) FROM stdin;
 383250061066375176	storage.create	新增存储连接	{"type": "object", "required": ["name", "driver"], "properties": {"name": {"type": "string"}, "bucket": {"type": "string"}, "driver": {"enum": ["local", "s3"], "type": "string"}, "region": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "endpoint": {"type": "string"}, "rootPath": {"type": "string"}, "accessKey": {"type": "string"}, "secretKey": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-11-26 03:56:03.054517+00	f
 383250061066375177	storage.update	编辑存储连接（secretKey 留空表示保持原值）	{"type": "object", "required": ["id", "name", "driver"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "bucket": {"type": "string"}, "driver": {"enum": ["local", "s3"], "type": "string"}, "region": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "endpoint": {"type": "string"}, "rootPath": {"type": "string"}, "accessKey": {"type": "string"}, "secretKey": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-11-26 03:56:03.054517+00	f
-383512613696442369	message.push	向在线用户推送系统通知（全部在线或指定多个用户，经实时通道 system.notice 下发）	{"type": "object", "required": ["scope", "title", "content"], "properties": {"type": {"enum": [0, 1, 2], "type": "integer"}, "level": {"enum": ["info", "success", "warning", "error"], "type": "string"}, "scope": {"enum": ["all", "users"], "type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}, "userIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}}	\N	api	\N	macro	0.1.0	registered	2026-11-24 10:42:51.17267+00	2026-11-26 03:56:03.054517+00	f
-383816697469079552	llm.chat	与大模型对话（经实时通道 chat.message 发起，按 requestId 流式回填 chat.delta / chat.done；conversationId 缺省时新建会话并通过 chat.started 下发 id）	{"type": "object", "required": ["content"], "properties": {"content": {"type": "string"}, "conversationId": {"type": "string"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-25 03:10:31.642743+00	2026-11-26 03:56:03.054517+00	f
+383512613696442369	message.push	向在线用户推送系统通知（全部在线或指定多个用户，经实时通道 system.notice 下发）	{"type": "object", "required": ["scope", "title", "content"], "properties": {"type": {"enum": [0, 1, 2], "type": "integer"}, "level": {"enum": ["info", "success", "warning", "error"], "type": "string"}, "scope": {"enum": ["all", "users"], "type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}, "userIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 10:42:51.17267+00	2026-11-26 03:56:03.054517+00	f
+383816697469079552	llm.chat	与大模型对话（经实时通道 chat.message 发起，按 requestId 流式回填 chat.delta / chat.done；conversationId 缺省时新建会话并通过 chat.started 下发 id）	{"type": "object", "required": ["content"], "properties": {"content": {"type": "string"}, "conversationId": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-25 03:10:31.642743+00	2026-11-26 03:56:03.054517+00	f
 234599166771724291	user.delete	删除用户账号	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-11-26 03:56:03.054517+00	f
 383816697469079553	user.me	查询调用者本人的账号信息（部门、岗位、角色）	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-26 03:56:03.027869+00	2026-11-26 03:56:03.054517+00	f
 383250061066375175	storage.get	按 id 查询存储连接详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-11-26 03:56:03.054517+00	f
@@ -3753,7 +3746,7 @@ COPY public.sys_tool (id, name, description, input_schema, output_schema, exposu
 383250061066375179	storage.set_default	设为默认存储连接	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-11-26 03:56:03.054517+00	f
 383250061066375180	storage.test	测试存储连接连通性	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-11-26 03:56:03.054517+00	f
 383250061066375181	storage.settings.update	修改全局上传设置（单文件上限，单位 MB，全部存储连接共用）	{"type": "object", "required": ["maxUploadMb"], "properties": {"maxUploadMb": {"type": "integer", "maximum": 1024, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 15:24:24.535491+00	2026-11-26 03:56:03.054517+00	f
-383512613696442368	ws.push	向在线用户推送实时消息（手动联调：system.notice / system.error / chat.delta / chat.done / chat.error）	{"type": "object", "required": ["scope", "type", "subtype", "data"], "properties": {"data": {"type": "object"}, "type": {"enum": ["system", "chat"], "type": "string"}, "scope": {"enum": ["all", "user"], "type": "string"}, "userId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "subtype": {"enum": ["system.notice", "system.error", "chat.delta", "chat.done", "chat.error"], "type": "string"}}}	\N	api	\N	macro	0.1.0	disabled	2026-11-24 07:02:12.422165+00	2026-11-26 03:56:03.054517+00	t
+383512613696442368	ws.push	向在线用户推送实时消息（手动联调：system.notice / system.error / chat.delta / chat.done / chat.error）	{"type": "object", "required": ["scope", "type", "subtype", "data"], "properties": {"data": {"type": "object"}, "type": {"enum": ["system", "chat"], "type": "string"}, "scope": {"enum": ["all", "user"], "type": "string"}, "userId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "subtype": {"enum": ["system.notice", "system.error", "chat.delta", "chat.done", "chat.error"], "type": "string"}}}	\N	both	\N	macro	0.1.0	disabled	2026-11-24 07:02:12.422165+00	2026-11-26 03:56:03.054517+00	t
 \.
 
 

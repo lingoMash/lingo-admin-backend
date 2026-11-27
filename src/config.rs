@@ -28,6 +28,9 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     /// 登录滑块验证配置
     pub captcha: CaptchaConfig,
+    /// 加密通信配置：整段缺省时视为未启用，兼容既有配置文件
+    #[serde(default)]
+    pub crypto: CryptoConfig,
     /// 雪花 id 节点配置
     pub snowflake: SnowflakeConfig,
     /// 文件存储配置
@@ -155,6 +158,46 @@ pub struct AuthConfig {
     pub access_ttl_minutes: i64,
     /// 刷新令牌有效期（天）
     pub refresh_ttl_days: i64,
+}
+
+/// 前后端加密通信配置：SM2 非对称密钥仅保存私钥，公钥由前端构建时内置。
+///
+/// 私钥只接受环境变量 `SM2_PRIVATE_KEY` 注入，配置文件仅留空占位。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CryptoConfig {
+    /// 是否启用加密通信；关闭时忽略加密请求头并按明文透传
+    pub enabled: bool,
+    /// SM2 私钥（64 位 hex）
+    pub private_key: String,
+}
+
+impl Default for CryptoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            private_key: String::new(),
+        }
+    }
+}
+
+impl CryptoConfig {
+    /// 启动期校验：启用时私钥必须是合法的 32 字节 hex。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let key = self.private_key.trim();
+        if key.is_empty() {
+            anyhow::bail!("加密通信已启用但未配置 SM2 私钥：请设置环境变量 SM2_PRIVATE_KEY");
+        }
+        let bytes = hex::decode(key)
+            .map_err(|_| anyhow::anyhow!("SM2 私钥必须是 hex 字符串：SM2_PRIVATE_KEY"))?;
+        if bytes.len() != 32 {
+            anyhow::bail!("SM2 私钥长度必须为 32 字节：SM2_PRIVATE_KEY");
+        }
+        Ok(())
+    }
 }
 
 /// WebSocket 实时通信配置。
@@ -690,6 +733,11 @@ impl AppConfig {
         {
             self.auth.jwt_secret = secret;
         }
+        if let Ok(key) = std::env::var("SM2_PRIVATE_KEY")
+            && !key.is_empty()
+        {
+            self.crypto.private_key = key;
+        }
         if let Ok(url) = std::env::var("NATS_URL")
             && !url.is_empty()
         {
@@ -727,6 +775,7 @@ impl AppConfig {
         }
         self.ws.validate()?;
         self.captcha.validate()?;
+        self.crypto.validate()?;
         self.llm.validate()?;
         Ok(())
     }

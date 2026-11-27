@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
@@ -124,17 +123,6 @@ pub trait ToolPort: Send + Sync {
     async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult>;
 }
 
-#[async_trait]
-impl ToolPort for ToolBridge {
-    async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
-        ToolBridge::exposed(self).await
-    }
-
-    async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult> {
-        ToolBridge::execute(self, calls).await
-    }
-}
-
 /// 单 run 的工具桥：绑定调用者、风险策略与执行边界。
 pub struct ToolBridge {
     tools: Arc<dyn ToolRepository>,
@@ -174,16 +162,6 @@ impl ToolBridge {
         self
     }
 
-    /// 模型可见的工具定义：授权集合 ∩ 暴露面 ∩ 风险策略，再追加内置工具。
-    pub async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
-        let tools = if self.caller.is_super {
-            self.tools.list_registered().await?
-        } else {
-            self.tools.list_for_user(self.caller.user_id).await?
-        };
-        Ok(self.exposed_of(&tools))
-    }
-
     /// 在给定工具集合上应用暴露面与风险策略，并追加内置记忆工具。
     pub fn exposed_of(&self, tools: &[Tool]) -> Vec<ToolDef> {
         let mut defs = exposed_tools(tools, self.caller.is_super, &self.risk);
@@ -191,43 +169,6 @@ impl ToolBridge {
             defs.push(save_tool_def());
         }
         defs
-    }
-
-    /// 执行一批工具调用，返回与输入同序的结果。
-    pub async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult> {
-        if calls.is_empty() {
-            return Vec::new();
-        }
-        let allowed: HashSet<String> = match self.exposed().await {
-            Ok(tools) => tools.into_iter().map(|tool| tool.name).collect(),
-            Err(error) => {
-                tracing::warn!(error = %error, "工具暴露集合读取失败");
-                return calls
-                    .iter()
-                    .cloned()
-                    .map(|call| ToolResult {
-                        call,
-                        output: "工具不可用：暴露集合读取失败".to_string(),
-                    })
-                    .collect();
-            }
-        };
-
-        let concurrency = self.limits.concurrency.max(1);
-        let allowed = Arc::new(allowed);
-        let mut results: Vec<(usize, ToolResult)> = stream::iter(calls.iter().cloned().enumerate())
-            .map(|(index, call)| {
-                let allowed = allowed.clone();
-                async move {
-                    let result = self.execute_one(&allowed, call).await;
-                    (index, result)
-                }
-            })
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
-        results.sort_by_key(|(index, _)| *index);
-        results.into_iter().map(|(_, result)| result).collect()
     }
 
     /// 单次调用：归一化 → 暴露判定 → 写串行 → 超时 → 截断。
@@ -330,7 +271,11 @@ impl ToolBridge {
             return None;
         }
         let lock = {
-            let mut locks = self.write_locks.lock().expect("写锁表被污染");
+            // 锁中毒说明上次持锁线程 panic；写锁表只是名字到互斥量的映射，取回内层数据即可继续
+            let mut locks = self
+                .write_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             locks
                 .entry(name.to_string())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -338,11 +283,55 @@ impl ToolBridge {
         };
         Some(lock.lock_owned().await)
     }
+}
 
-    /// 工具执行超时，供调用方与测试读取。
-    #[allow(dead_code)]
-    pub fn timeout(&self) -> Duration {
-        self.limits.timeout
+#[async_trait]
+impl ToolPort for ToolBridge {
+    /// 模型可见的工具定义：授权集合 ∩ 暴露面 ∩ 风险策略，再追加内置工具。
+    async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
+        let tools = if self.caller.is_super {
+            self.tools.list_registered().await?
+        } else {
+            self.tools.list_for_user(self.caller.user_id).await?
+        };
+        Ok(self.exposed_of(&tools))
+    }
+
+    /// 执行一批工具调用，返回与输入同序的结果。
+    async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult> {
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let allowed: HashSet<String> = match self.exposed().await {
+            Ok(tools) => tools.into_iter().map(|tool| tool.name).collect(),
+            Err(error) => {
+                tracing::warn!(error = %error, "工具暴露集合读取失败");
+                return calls
+                    .iter()
+                    .cloned()
+                    .map(|call| ToolResult {
+                        call,
+                        output: "工具不可用：暴露集合读取失败".to_string(),
+                    })
+                    .collect();
+            }
+        };
+
+        let concurrency = self.limits.concurrency.max(1);
+        let allowed = Arc::new(allowed);
+        let mut results: Vec<(usize, ToolResult)> = stream::iter(calls.iter().cloned().enumerate())
+            .map(|(index, call)| {
+                let allowed = allowed.clone();
+                async move {
+                    let result = self.execute_one(&allowed, call).await;
+                    (index, result)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+        results.sort_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
     }
 }
 
@@ -421,6 +410,7 @@ fn failure(call: ToolCall, message: impl Into<String>) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use serde_json::json;

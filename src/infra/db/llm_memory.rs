@@ -171,8 +171,10 @@ mod pg_tests {
         let store = PgStore::new(pool, ids.clone());
         // 用独立 scope，避免与其它用例共享库中的数据互相干扰
         let scope_id = ids.next_id().unwrap();
+        // source_message_id 受唯一约束；复用固定值会在持久测试库上重复冲突
+        let source_message_id = ids.next_id().unwrap();
         let mut matching = new_memory(scope_id, "用户偏好简体中文界面", 4);
-        matching.source_message_id = Some(12345);
+        matching.source_message_id = Some(source_message_id);
         store.insert(matching).await.unwrap();
         store
             .insert(new_memory(scope_id, "用户所在部门是研发部", 3))
@@ -184,7 +186,7 @@ mod pg_tests {
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].source_message_id, Some(12345));
+        assert_eq!(found[0].source_message_id, Some(source_message_id));
         assert_eq!(found[0].content, "用户偏好简体中文界面");
 
         // 关键词为空时返回最近记录

@@ -1,0 +1,542 @@
+//! run 装配：把在线入口与恢复入口的差异收敛为一次构造。
+//!
+//! 边界：
+//! - 只做纯构造，不读库、不鉴权、不发事件；入口各自负责授权与持久化前置；
+//! - 记忆与工具桥的接线只在此处定义，避免两个入口各写一份；
+//! - 单 run 上限一律取 run 记录快照，避免运行中改配置导致判定口径漂移。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::LlmConfig;
+use crate::domain::ToolRepository;
+use crate::domain::llm::{
+    ChatModel, Conversation, ConversationRepository, DEFAULT_CONVERSATION_TITLE, MemoryRepository,
+    RunRecord, RunRepository,
+};
+use crate::service::access::CallerContext;
+use crate::service::llm::chat;
+use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
+use crate::service::llm::policy;
+use crate::service::llm::runner::{RunJob, RunSink};
+use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolInvoker, ToolPort};
+use crate::state::AppState;
+
+/// 装配一次 run 所需的稳定依赖：不随单个 run 变化。
+pub struct RunDeps {
+    /// 模型调用入口
+    pub model: Arc<dyn ChatModel>,
+    /// 会话仓储：上下文读取与助手消息落库
+    pub conversations: Arc<dyn ConversationRepository>,
+    /// 运行仓储：起跑、步骤、续租与终态
+    pub runs: Arc<dyn RunRepository>,
+    /// 工具仓储：暴露面读取
+    pub tools: Arc<dyn ToolRepository>,
+    /// 工具执行入口
+    pub invoker: Arc<dyn ToolInvoker>,
+    /// 长期记忆仓储
+    pub memories: Arc<dyn MemoryRepository>,
+    /// LLM 配置
+    pub config: Arc<LlmConfig>,
+}
+
+impl RunDeps {
+    /// 从装配根取用同一批仓储与基础设施。
+    pub fn from_state(state: &AppState, model: Arc<dyn ChatModel>) -> Self {
+        Self {
+            model,
+            conversations: state.repos.conversations.clone(),
+            runs: state.repos.runs.clone(),
+            tools: state.repos.tools.clone(),
+            invoker: Arc::new(GatewayInvoker::from_state(state)),
+            memories: state.repos.memories.clone(),
+            config: Arc::new(state.config.llm.clone()),
+        }
+    }
+}
+
+/// 单次 run 的差异输入：身份、触发消息与事件出口。
+pub struct RunInput {
+    /// 已创建或已领取的运行记录
+    pub record: RunRecord,
+    /// 所属会话
+    pub conversation: Conversation,
+    /// 触发本轮的用户文本
+    pub user_text: String,
+    /// 来源用户消息 id；记忆写入据此回溯
+    pub source_message_id: Option<i64>,
+    /// 调用者上下文
+    pub caller: CallerContext,
+    /// 事件出口：在线连接或恢复日志
+    pub sink: Arc<dyn RunSink>,
+    /// 租约持有者标识
+    pub worker_id: String,
+    /// 租约时长（秒）
+    pub lease_seconds: i64,
+}
+
+/// run 装配器：把稳定依赖与单次输入合成为 [`RunJob`]。
+pub struct RunAssembler {
+    deps: RunDeps,
+}
+
+impl RunAssembler {
+    /// 绑定稳定依赖。
+    pub fn new(deps: RunDeps) -> Self {
+        Self { deps }
+    }
+
+    /// 从装配根构造：入口只需提供模型入口。
+    pub fn from_state(state: &AppState, model: Arc<dyn ChatModel>) -> Self {
+        Self::new(RunDeps::from_state(state, model))
+    }
+
+    /// 合成一次 run 的全部输入；不读库、不鉴权，因此不会失败。
+    pub fn assemble(&self, input: RunInput) -> RunJob {
+        let RunInput {
+            record,
+            conversation,
+            user_text,
+            source_message_id,
+            caller,
+            sink,
+            worker_id,
+            lease_seconds,
+        } = input;
+        let config = self.deps.config.as_ref();
+
+        // 记忆未启用时不注入、不暴露 `memory.save`：模型看不到该工具
+        let memory = config.memory.enabled.then(|| {
+            Arc::new(SessionMemory::new(
+                Arc::new(MemoryService::new(
+                    self.deps.memories.clone(),
+                    config.memory.clone(),
+                )),
+                record.user_id,
+                conversation.id,
+                source_message_id,
+            ))
+        });
+        let memory_port: Option<Arc<dyn MemoryPort>> =
+            memory.clone().map(|memory| memory as Arc<dyn MemoryPort>);
+
+        let mut bridge = ToolBridge::new(
+            self.deps.tools.clone(),
+            self.deps.invoker.clone(),
+            caller.clone(),
+            policy::risk_policy(config),
+            policy::tool_limits(config),
+        );
+        if let Some(writer) = memory.map(|memory| memory as Arc<dyn MemoryWriter>) {
+            bridge = bridge.with_memory(writer);
+        }
+
+        RunJob {
+            run_id: record.id,
+            user_id: record.user_id,
+            conversation_id: record.conversation_id,
+            user_text,
+            title_pending: conversation.title == DEFAULT_CONVERSATION_TITLE,
+            model: self.deps.model.clone(),
+            repo: self.deps.conversations.clone(),
+            run_repo: Some(self.deps.runs.clone()),
+            worker_id,
+            lease_seconds,
+            sink,
+            bridge: Some(Arc::new(bridge) as Arc<dyn ToolPort>),
+            memory: memory_port,
+            context_token_budget: config.context_token_budget,
+            caller,
+            limits: record.apply_limits(chat::run_limits(config)),
+            timeout: Duration::from_secs(config.timeout_seconds.max(1)),
+            system_prompt: config.system_prompt.clone(),
+            temperature: config.temperature,
+            max_tokens: config.max_tokens,
+            trace_id: record.trace_id.clone(),
+            observability: config.observability.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use chrono::Utc;
+
+    use super::*;
+    use crate::config::LlmMemoryConfig;
+    use crate::domain::llm::{
+        AttachmentInput, ChatEventStream, ChatRequest, ConversationMessage, ModelError, Role,
+        RunCounters, RunStatus, StopReason,
+    };
+    use crate::domain::{Tool, ToolModulePage, ToolPageQuery};
+
+    /// 装配阶段不会调用模型。
+    struct NullModel;
+
+    #[async_trait]
+    impl ChatModel for NullModel {
+        async fn stream(&self, _request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+            unreachable!("装配测试不应调用模型")
+        }
+
+        fn provider(&self) -> &str {
+            "stub"
+        }
+
+        fn model(&self) -> &str {
+            "stub"
+        }
+    }
+
+    /// 会话仓储桩：装配阶段不会读写。
+    struct NullConversations;
+
+    #[async_trait]
+    impl ConversationRepository for NullConversations {
+        async fn list_by_user(&self, _user_id: i64) -> anyhow::Result<Vec<Conversation>> {
+            Ok(Vec::new())
+        }
+
+        async fn find(&self, _user_id: i64, _id: i64) -> anyhow::Result<Option<Conversation>> {
+            Ok(None)
+        }
+
+        async fn create(&self, _user_id: i64, _title: &str) -> anyhow::Result<Conversation> {
+            anyhow::bail!("装配测试不应创建会话")
+        }
+
+        async fn delete(&self, _user_id: i64, _id: i64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn append_message_with_attachments(
+            &self,
+            _conversation_id: i64,
+            _role: Role,
+            _content: &str,
+            _attachments: &[AttachmentInput],
+        ) -> anyhow::Result<ConversationMessage> {
+            anyhow::bail!("装配测试不应写入消息")
+        }
+
+        async fn recent_messages(
+            &self,
+            _conversation_id: i64,
+            _limit: i64,
+        ) -> anyhow::Result<Vec<ConversationMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn update_title_if_default(
+            &self,
+            _conversation_id: i64,
+            _title: &str,
+            _default_title: &str,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// 运行仓储桩：装配阶段不会读写。
+    struct NullRuns;
+
+    #[async_trait]
+    impl RunRepository for NullRuns {
+        async fn create(&self, _input: crate::domain::llm::NewRun) -> anyhow::Result<RunRecord> {
+            anyhow::bail!("装配测试不应创建运行")
+        }
+
+        async fn create_running(
+            &self,
+            _input: crate::domain::llm::NewRun,
+            _owner: &str,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<RunRecord> {
+            anyhow::bail!("装配测试不应创建运行")
+        }
+
+        async fn load(&self, _run_id: i64) -> anyhow::Result<Option<RunRecord>> {
+            Ok(None)
+        }
+
+        async fn claim(
+            &self,
+            _owner: &str,
+            _limit: i64,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<Vec<RunRecord>> {
+            Ok(Vec::new())
+        }
+
+        async fn claim_retries(
+            &self,
+            _owner: &str,
+            _limit: i64,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<Vec<RunRecord>> {
+            Ok(Vec::new())
+        }
+
+        async fn reschedule_expired(
+            &self,
+            _backoff_base_secs: u64,
+            _backoff_max_secs: u64,
+        ) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn dead_letter_exhausted(&self) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn start(
+            &self,
+            _run_id: i64,
+            _owner: &str,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<Option<RunRecord>> {
+            Ok(None)
+        }
+
+        async fn renew_lease(
+            &self,
+            _run_id: i64,
+            _owner: &str,
+            _lease_seconds: i64,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn request_cancel(&self, _run_id: i64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn finish(&self, _run_id: i64, _stop: StopReason) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn fail(&self, _run_id: i64, _message: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn append_step(
+            &self,
+            _run_id: i64,
+            _step: &crate::domain::llm::StepInput,
+        ) -> anyhow::Result<RunCounters> {
+            Ok(RunCounters::default())
+        }
+
+        async fn steps(&self, _run_id: i64) -> anyhow::Result<Vec<crate::domain::llm::StoredStep>> {
+            Ok(Vec::new())
+        }
+
+        async fn queue_metrics(&self) -> anyhow::Result<crate::domain::llm::QueueMetrics> {
+            Ok(crate::domain::llm::QueueMetrics::default())
+        }
+    }
+
+    /// 工具仓储桩：暴露集合为空，便于断言内置工具是否追加。
+    struct NullTools;
+
+    #[async_trait]
+    impl ToolRepository for NullTools {
+        async fn list_registered(&self) -> anyhow::Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+
+        async fn page_grouped(&self, _query: &ToolPageQuery) -> anyhow::Result<ToolModulePage> {
+            Ok(ToolModulePage::default())
+        }
+
+        async fn find_tool(&self, _id: i64) -> anyhow::Result<Option<Tool>> {
+            Ok(None)
+        }
+
+        async fn find_by_name(&self, _name: &str) -> anyhow::Result<Option<Tool>> {
+            Ok(None)
+        }
+
+        async fn list_for_user(&self, _user_id: i64) -> anyhow::Result<Vec<Tool>> {
+            Ok(Vec::new())
+        }
+
+        async fn update_status(&self, _id: i64, _status: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn delete(&self, _id: i64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// 记忆仓储桩：装配阶段只被持有，不被读写。
+    struct NullMemories;
+
+    #[async_trait]
+    impl crate::domain::llm::MemoryRepository for NullMemories {
+        async fn insert(
+            &self,
+            _input: crate::domain::llm::NewMemory,
+        ) -> anyhow::Result<crate::domain::llm::MemoryRecord> {
+            anyhow::bail!("装配测试不应写入记忆")
+        }
+
+        async fn search(
+            &self,
+            _scope_kind: crate::domain::llm::MemoryScopeKind,
+            _scope_id: i64,
+            _keywords: &[String],
+            _limit: i64,
+        ) -> anyhow::Result<Vec<crate::domain::llm::MemoryRecord>> {
+            Ok(Vec::new())
+        }
+
+        async fn expire_overdue(&self, _now: chrono::DateTime<Utc>) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn prune_scope(
+            &self,
+            _scope_kind: crate::domain::llm::MemoryScopeKind,
+            _scope_id: i64,
+            _keep: i64,
+        ) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// 工具执行桩：装配阶段不会被调用。
+    struct NullInvoker;
+
+    #[async_trait]
+    impl ToolInvoker for NullInvoker {
+        async fn invoke(
+            &self,
+            _caller: &CallerContext,
+            _name: &str,
+            _params: &serde_json::Value,
+        ) -> Result<serde_json::Value, crate::error::AppError> {
+            Err(crate::error::AppError::Internal(anyhow::anyhow!(
+                "装配测试不应调用工具"
+            )))
+        }
+    }
+
+    /// 事件出口桩：装配阶段不投递。
+    struct NullSink;
+
+    impl RunSink for NullSink {
+        fn emit(&self, _event: crate::service::llm::runner::RunEvent) {}
+    }
+
+    fn caller() -> CallerContext {
+        CallerContext {
+            user_id: 7,
+            dept_id: Some(1),
+            is_super: false,
+            scope: crate::domain::scope::ScopeCondition::SelfOnly { user_id: 7 },
+            dept_subtree: Some(vec![1]),
+            scope_rank: 1,
+        }
+    }
+
+    fn record() -> RunRecord {
+        RunRecord {
+            id: 11,
+            conversation_id: 7,
+            user_id: 7,
+            dept_id: Some(1),
+            status: RunStatus::Running,
+            step_count: 0,
+            tool_call_count: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micros: 0,
+            trace_id: Some("trace".to_string()),
+            max_steps: 3,
+            max_tool_calls: 5,
+            deadline_at: None,
+            cancel_requested: false,
+            attempt: 0,
+        }
+    }
+
+    fn conversation(title: &str) -> Conversation {
+        Conversation {
+            id: 7,
+            title: title.to_string(),
+            last_message_at: Utc::now(),
+        }
+    }
+
+    fn assembler(memory_enabled: bool) -> RunAssembler {
+        RunAssembler::new(RunDeps {
+            model: Arc::new(NullModel),
+            conversations: Arc::new(NullConversations),
+            runs: Arc::new(NullRuns),
+            tools: Arc::new(NullTools),
+            invoker: Arc::new(NullInvoker),
+            memories: Arc::new(NullMemories),
+            config: Arc::new(LlmConfig {
+                memory: LlmMemoryConfig {
+                    enabled: memory_enabled,
+                    ..LlmMemoryConfig::default()
+                },
+                ..LlmConfig::default()
+            }),
+        })
+    }
+
+    fn input(conversation: Conversation) -> RunInput {
+        RunInput {
+            record: record(),
+            conversation,
+            user_text: "查一下用户".to_string(),
+            source_message_id: Some(3),
+            caller: caller(),
+            sink: Arc::new(NullSink),
+            worker_id: "test".to_string(),
+            lease_seconds: 60,
+        }
+    }
+
+    #[tokio::test]
+    async fn derives_identity_limits_and_title_from_input() {
+        let job = assembler(false).assemble(input(conversation("自定义标题")));
+
+        assert_eq!(job.run_id, 11);
+        assert_eq!(job.conversation_id, 7);
+        assert!(!job.title_pending, "标题已生成时不触发总结");
+        assert_eq!(job.limits.max_steps, 3, "上限取 run 记录快照");
+        assert_eq!(job.limits.max_tool_calls, 5);
+        assert_eq!(job.trace_id.as_deref(), Some("trace"));
+        assert!(job.memory.is_none(), "记忆关闭时不注入");
+        assert!(job.run_repo.is_some(), "生产路径始终带运行仓储");
+    }
+
+    #[tokio::test]
+    async fn default_title_marks_title_pending() {
+        let job = assembler(false).assemble(input(conversation(DEFAULT_CONVERSATION_TITLE)));
+        assert!(job.title_pending);
+    }
+
+    #[tokio::test]
+    async fn memory_toggle_controls_port_and_tool() {
+        let disabled = assembler(false).assemble(input(conversation("会话")));
+        let exposed = disabled.bridge.as_ref().unwrap().exposed().await.unwrap();
+        assert!(
+            !exposed.iter().any(|def| def.name == "memory.save"),
+            "记忆关闭时不暴露内置工具"
+        );
+
+        let enabled = assembler(true).assemble(input(conversation("会话")));
+        assert!(enabled.memory.is_some(), "记忆开启时注入端口");
+        let exposed = enabled.bridge.as_ref().unwrap().exposed().await.unwrap();
+        assert!(
+            exposed.iter().any(|def| def.name == "memory.save"),
+            "记忆开启时应暴露内置工具"
+        );
+    }
+}
