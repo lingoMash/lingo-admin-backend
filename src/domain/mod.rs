@@ -3,6 +3,7 @@ pub mod config;
 pub mod dept;
 pub mod dict;
 pub mod file;
+pub mod finance;
 pub mod llm;
 pub mod menu;
 pub mod post;
@@ -23,6 +24,10 @@ pub use dict::{DictEntry, DictItem, DictRepository, DictType};
 pub use file::{
     FileCreateInput, FilePage, FilePageQuery, FileRecord, FileRef, FileReferenceGuard,
     FileRepository,
+};
+pub use finance::{
+    DeptFinanceReport, FINANCE_CATEGORIES, FinAccount, FinBudget, FinVoucher, FinVoucherPage,
+    FinVoucherQuery, FinanceRepository,
 };
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};

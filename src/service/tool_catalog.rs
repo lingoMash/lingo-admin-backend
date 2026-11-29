@@ -16,6 +16,7 @@ pub fn catalog() -> Vec<ToolSpec> {
     tools.extend(prompt_tools());
     tools.extend(online_tools());
     tools.extend(util_tools());
+    tools.extend(finance_tools());
     tools
 }
 
@@ -1044,6 +1045,75 @@ fn util_tools() -> Vec<ToolSpec> {
         ),
         json!({"type": "object", "description": "结果字段随 op 变化"}),
     )]
+}
+
+/// 财务模块读取工具：科目、凭证、预算与部门汇总。
+///
+/// 金额统一以元输出；凭证与预算的查询自动叠加调用者数据范围，工具实现内不感知范围。
+fn finance_tools() -> Vec<ToolSpec> {
+    vec![
+        read_tool(
+            "finance.account.list",
+            "查询财务科目清单（收入 / 费用两类）",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
+            "finance.voucher.list",
+            "分页查询财务凭证（按调用者数据范围收窄；金额单位为元）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省不过滤"},
+                    "deptId": id_schema(),
+                    "category": {"type": "string", "enum": ["revenue", "expense"]}
+                }
+            }),
+        ),
+        read_tool(
+            "finance.voucher.get",
+            "按 id 查询财务凭证详情（范围外按不存在返回）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        read_tool(
+            "finance.budget.list",
+            "查询部门预算（按调用者数据范围收窄；金额单位为元）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"},
+                    "deptId": id_schema()
+                }
+            }),
+        ),
+        with_output(
+            read_tool(
+                "finance.report.dept_summary",
+                "部门财务汇总（生成财务报告的首选工具）：按部门汇总指定期间的收入、费用、利润与预算执行，金额单位为元，自动按调用者数据范围收窄。每个部门行只统计该部门自身，不含下级；需要本部门及下级时不要传 deptId。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"},
+                        "deptId": id_schema()
+                    }
+                }),
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "period": {"type": "string"},
+                    "unit": {"type": "string"},
+                    "departments": {"type": "array", "items": {"type": "object"}},
+                    "total": {"type": "object"}
+                }
+            }),
+        ),
+    ]
 }
 
 /// 为工具补充出参 schema：供工具管理端展示，不参与运行时校验。

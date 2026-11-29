@@ -67,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
         file_refs: store.clone(),
         storages: store.clone(),
         configs: store.clone(),
+        finance: store.clone(),
         conversations: store.clone(),
         runs: store.clone(),
         memories: store.clone(),

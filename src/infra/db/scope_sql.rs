@@ -168,6 +168,76 @@ pub fn push_file_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScop
     }
 }
 
+/// 把财务凭证表的范围条件写入查询构建器（别名固定为 `v`）。
+///
+/// 归属字段：`fin_voucher.dept_id` 表达部门归属，`fin_voucher.created_by` 表达本人归属。
+pub fn push_finance_voucher_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope) {
+    match scope {
+        ResolvedScope::All => {
+            qb.push("TRUE");
+        }
+        ResolvedScope::Depts(ids) => {
+            if ids.is_empty() {
+                qb.push("FALSE");
+            } else {
+                qb.push("v.dept_id = ANY(").push_bind(ids.clone()).push(")");
+            }
+        }
+        ResolvedScope::SelfOnly(user_id) => {
+            qb.push("v.created_by = ").push_bind(*user_id);
+        }
+        ResolvedScope::Union(parts) => {
+            qb.push("(");
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                push_finance_voucher_scope(qb, part);
+            }
+            qb.push(")");
+        }
+        ResolvedScope::Empty => {
+            qb.push("FALSE");
+        }
+    }
+}
+
+/// 把财务预算表的范围条件写入查询构建器（别名固定为 `b`）。
+///
+/// 预算只有部门归属；本人范围退化为「本人所属部门的预算」，子查询由数据访问层完成。
+pub fn push_finance_budget_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope) {
+    match scope {
+        ResolvedScope::All => {
+            qb.push("TRUE");
+        }
+        ResolvedScope::Depts(ids) => {
+            if ids.is_empty() {
+                qb.push("FALSE");
+            } else {
+                qb.push("b.dept_id = ANY(").push_bind(ids.clone()).push(")");
+            }
+        }
+        ResolvedScope::SelfOnly(user_id) => {
+            qb.push("b.dept_id = (SELECT dept_id FROM sys_user WHERE id = ")
+                .push_bind(*user_id)
+                .push(")");
+        }
+        ResolvedScope::Union(parts) => {
+            qb.push("(");
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                push_finance_budget_scope(qb, part);
+            }
+            qb.push(")");
+        }
+        ResolvedScope::Empty => {
+            qb.push("FALSE");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +330,35 @@ mod tests {
         let mut empty = QueryBuilder::new("SELECT 1 FROM sys_oper_log l WHERE ");
         push_log_scope(&mut empty, &ResolvedScope::Empty);
         assert_eq!(empty.sql(), "SELECT 1 FROM sys_oper_log l WHERE FALSE");
+    }
+
+    #[test]
+    fn finance_voucher_scope_uses_owner_columns() {
+        let mut qb = QueryBuilder::new("SELECT 1 FROM fin_voucher v WHERE ");
+        push_finance_voucher_scope(
+            &mut qb,
+            &ResolvedScope::Union(vec![
+                ResolvedScope::Depts(vec![10]),
+                ResolvedScope::SelfOnly(42),
+            ]),
+        );
+        assert_eq!(
+            qb.sql(),
+            "SELECT 1 FROM fin_voucher v WHERE (v.dept_id = ANY($1) OR v.created_by = $2)"
+        );
+
+        let mut empty = QueryBuilder::new("SELECT 1 FROM fin_voucher v WHERE ");
+        push_finance_voucher_scope(&mut empty, &ResolvedScope::Empty);
+        assert_eq!(empty.sql(), "SELECT 1 FROM fin_voucher v WHERE FALSE");
+    }
+
+    #[test]
+    fn finance_budget_scope_resolves_self_to_own_dept() {
+        let mut qb = QueryBuilder::new("SELECT 1 FROM fin_budget b WHERE ");
+        push_finance_budget_scope(&mut qb, &ResolvedScope::SelfOnly(42));
+        assert_eq!(
+            qb.sql(),
+            "SELECT 1 FROM fin_budget b WHERE b.dept_id = (SELECT dept_id FROM sys_user WHERE id = $1)"
+        );
     }
 }

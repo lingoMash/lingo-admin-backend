@@ -6,8 +6,8 @@ use serde_json::{Map, Value, json};
 use crate::cache::Cache;
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    LogRepository, MenuRepository, OperLogEntry, PostRepository, RoleRepository, StorageRepository,
-    ToolRepository, UserRepository,
+    FinanceRepository, LogRepository, MenuRepository, OperLogEntry, PostRepository, RoleRepository,
+    StorageRepository, ToolRepository, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
@@ -64,6 +64,8 @@ pub struct ToolGateway<'a> {
     pub storages: &'a dyn StorageRepository,
     /// 配置参数仓储：全局参数读取与维护
     pub configs: &'a dyn ConfigRepository,
+    /// 财务仓储：科目、凭证、预算与部门汇总
+    pub finance: &'a dyn FinanceRepository,
     /// 缓存入口：参数读取走缓存，写后失效
     pub cache: &'a Cache,
     /// 存储策略：上传上限与预签名有效期
@@ -467,6 +469,7 @@ mod pg_tests {
             file_refs: &store,
             storages: &store,
             configs: &store,
+            finance: &store,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -662,6 +665,7 @@ mod pg_tests {
             file_refs: &store,
             storages: &store,
             configs: &store,
+            finance: &store,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -768,6 +772,7 @@ mod pg_tests {
             file_refs: &store,
             storages: &store,
             configs: &store,
+            finance: &store,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,

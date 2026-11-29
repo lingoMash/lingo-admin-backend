@@ -19,8 +19,8 @@ use crate::domain::llm::{
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    LogRepository, MenuRepository, PostRepository, RoleRepository, StorageRepository, Tool,
-    ToolRepository, UserRepository,
+    FinanceRepository, LogRepository, MenuRepository, PostRepository, RoleRepository,
+    StorageRepository, Tool, ToolRepository, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::CallerContext;
@@ -29,7 +29,7 @@ use crate::service::file::StoragePolicy;
 use crate::service::llm::memory::{MEMORY_SAVE_TOOL, MemoryInput, MemoryWriter, save_tool_def};
 use crate::service::llm::policy::ToolLimits;
 use crate::service::tool_gateway::ToolGateway;
-use crate::state::AppState;
+use crate::state::{AppState, Repositories};
 
 /// 一次工具调用的执行入口：生产实现走网关，测试可替换为内存桩。
 #[async_trait]
@@ -57,6 +57,7 @@ pub struct GatewayInvoker {
     file_refs: Arc<dyn FileReferenceGuard>,
     storages: Arc<dyn StorageRepository>,
     configs: Arc<dyn ConfigRepository>,
+    finance: Arc<dyn FinanceRepository>,
     cache: Arc<Cache>,
     storage_policy: Arc<StoragePolicy>,
     audit: Arc<AuditService>,
@@ -65,22 +66,38 @@ pub struct GatewayInvoker {
 impl GatewayInvoker {
     /// 从装配根取用同一批仓储与基础设施。
     pub fn from_state(state: &AppState) -> Self {
+        Self::from_repositories(
+            &state.repos,
+            state.cache.clone(),
+            state.storage_policy.clone(),
+            state.audit.clone(),
+        )
+    }
+
+    /// 由仓库集合与基础设施构造：供装配根与离线评测共用，保证同一套鉴权与范围逻辑。
+    pub fn from_repositories(
+        repos: &Repositories,
+        cache: Arc<Cache>,
+        storage_policy: Arc<StoragePolicy>,
+        audit: Arc<AuditService>,
+    ) -> Self {
         Self {
-            tools: state.repos.tools.clone(),
-            users: state.repos.users.clone(),
-            roles: state.repos.roles.clone(),
-            menus: state.repos.menus.clone(),
-            depts: state.repos.depts.clone(),
-            posts: state.repos.posts.clone(),
-            dicts: state.repos.dicts.clone(),
-            logs: state.repos.logs.clone(),
-            files: state.repos.files.clone(),
-            file_refs: state.repos.file_refs.clone(),
-            storages: state.repos.storages.clone(),
-            configs: state.repos.configs.clone(),
-            cache: state.cache.clone(),
-            storage_policy: state.storage_policy.clone(),
-            audit: state.audit.clone(),
+            tools: repos.tools.clone(),
+            users: repos.users.clone(),
+            roles: repos.roles.clone(),
+            menus: repos.menus.clone(),
+            depts: repos.depts.clone(),
+            posts: repos.posts.clone(),
+            dicts: repos.dicts.clone(),
+            logs: repos.logs.clone(),
+            files: repos.files.clone(),
+            file_refs: repos.file_refs.clone(),
+            storages: repos.storages.clone(),
+            configs: repos.configs.clone(),
+            finance: repos.finance.clone(),
+            cache,
+            storage_policy,
+            audit,
         }
     }
 }
@@ -106,6 +123,7 @@ impl ToolInvoker for GatewayInvoker {
             file_refs: self.file_refs.as_ref(),
             storages: self.storages.as_ref(),
             configs: self.configs.as_ref(),
+            finance: self.finance.as_ref(),
             cache: self.cache.as_ref(),
             storage_policy: self.storage_policy.as_ref(),
             audit: self.audit.as_ref(),

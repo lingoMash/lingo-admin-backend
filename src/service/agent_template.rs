@@ -145,9 +145,20 @@ fn compose_system(post: &Post, template: Option<&AgentTemplate>) -> String {
          - 写操作前说明影响并等待用户确认。\n\n\
          ## 工具使用\n\
          - 先调用 tool.search 检索可用工具，再用 tool.describe 获取参数结构。\n\
-         - 未披露的工具不要猜测参数。\n\n\
-         ## 输出要求\n",
+         - 未披露的工具不要猜测参数。\n",
     );
+    // 财务类岗位：报告优先走汇总工具，避免逐条拉取凭证导致上下文超限
+    if template.is_some_and(|template| {
+        template
+            .suggested_tools
+            .iter()
+            .any(|tool| tool == "finance.report.dept_summary")
+    }) {
+        system.push_str(
+            "- 公司或部门财务报告先调用 finance.report.dept_summary 获取汇总，再按需补充凭证明细。\n",
+        );
+    }
+    system.push_str("\n## 输出要求\n");
     let style = template
         .map(|template| template.style.trim())
         .filter(|style| !style.is_empty())
@@ -218,6 +229,180 @@ mod tests {
     fn loads_curated_templates() {
         assert!(!templates().is_empty(), "编译期模板必须可用");
         assert!(templates().iter().all(|template| !template.code.is_empty()));
+    }
+
+    #[test]
+    fn curated_templates_are_complete_and_unique() {
+        let all = templates();
+        assert!(
+            all.len() >= 20,
+            "精选模板应覆盖本后台相关岗位，当前仅 {} 个",
+            all.len()
+        );
+        let mut codes = std::collections::BTreeSet::new();
+        for template in all {
+            assert!(codes.insert(template.code.as_str()), "模板编码重复");
+            assert!(
+                !template.name.trim().is_empty(),
+                "{} 缺少名称",
+                template.code
+            );
+            assert!(
+                !template.summary.trim().is_empty(),
+                "{} 缺少简介",
+                template.code
+            );
+            assert!(
+                !template.keywords.is_empty(),
+                "{} 缺少关键词",
+                template.code
+            );
+            assert!(
+                !template.responsibilities.is_empty(),
+                "{} 缺少核心职责",
+                template.code
+            );
+            assert!(!template.rules.is_empty(), "{} 缺少关键规则", template.code);
+            assert!(
+                !template.style.trim().is_empty(),
+                "{} 缺少输出风格",
+                template.code
+            );
+            assert!(
+                !template.suggested_tools.is_empty(),
+                "{} 缺少建议工具",
+                template.code
+            );
+        }
+    }
+
+    /// 场景与岗位说明：岗位说明必须能稳定命中预期模板，并生成预算内的草稿。
+    #[test]
+    fn scenario_posts_match_expected_templates() {
+        #[derive(Deserialize)]
+        struct ScenarioFile {
+            scenarios: Vec<ScenarioMeta>,
+        }
+
+        #[derive(Deserialize)]
+        struct ScenarioMeta {
+            post_name: String,
+            post_description: String,
+            expected_template: String,
+        }
+
+        const SCENARIOS: &str = include_str!("../../eval/post_scenarios.json");
+        let file: ScenarioFile = serde_json::from_str(SCENARIOS).expect("场景文件必须可解析");
+        assert!(
+            file.scenarios.len() >= 8,
+            "场景数量不足：{}",
+            file.scenarios.len()
+        );
+
+        for scenario in &file.scenarios {
+            let matched = candidates(&scenario.post_name, &scenario.post_description, 3);
+            let top = matched.first().unwrap_or_else(|| {
+                panic!(
+                    "场景 {} 未匹配到任何模板：{}",
+                    scenario.post_name, scenario.post_description
+                )
+            });
+            assert_eq!(
+                top.template.code,
+                scenario.expected_template,
+                "场景 {} 应命中 {}，实际命中 {}（候选：{:?}）",
+                scenario.post_name,
+                scenario.expected_template,
+                top.template.code,
+                matched
+                    .iter()
+                    .map(|candidate| candidate.template.code.as_str())
+                    .collect::<Vec<_>>()
+            );
+
+            let post = Post {
+                id: 1,
+                name: scenario.post_name.clone(),
+                description: scenario.post_description.clone(),
+                sort: 0,
+                status: 1,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            let draft = compose_draft(&post, Some(top));
+            assert!(
+                draft.system_content.contains(&scenario.post_name),
+                "场景 {} 的草稿缺少岗位名称",
+                scenario.post_name
+            );
+            let tokens = crate::domain::llm::estimate_text_tokens(&draft.system_content);
+            assert!(
+                tokens <= 3400,
+                "场景 {} 的 system 约 {tokens} token，超出注意力预算",
+                scenario.post_name
+            );
+        }
+    }
+
+    #[test]
+    fn finance_scenarios_match_expected_templates() {
+        #[derive(Deserialize)]
+        struct FinanceFile {
+            scenarios: Vec<FinanceScenario>,
+        }
+
+        #[derive(Deserialize)]
+        struct FinanceScenario {
+            id: String,
+            post_name: String,
+            post_description: String,
+            expected_template: String,
+        }
+
+        const FINANCE: &str = include_str!("../../eval/finance_scenarios.json");
+        let file: FinanceFile = serde_json::from_str(FINANCE).expect("财务场景文件必须可解析");
+        assert!(
+            file.scenarios.len() >= 9,
+            "财务岗位场景不足：{}",
+            file.scenarios.len()
+        );
+        for scenario in &file.scenarios {
+            let matched = candidates(&scenario.post_name, &scenario.post_description, 3);
+            let top = matched.first().unwrap_or_else(|| {
+                panic!(
+                    "财务场景 {} 未匹配到任何模板：{}",
+                    scenario.post_name, scenario.post_description
+                )
+            });
+            assert_eq!(
+                top.template.code,
+                scenario.expected_template,
+                "财务场景 {}（{}）应命中 {}，实际命中 {}（候选：{:?}）",
+                scenario.id,
+                scenario.post_name,
+                scenario.expected_template,
+                top.template.code,
+                matched
+                    .iter()
+                    .map(|candidate| candidate.template.code.as_str())
+                    .collect::<Vec<_>>()
+            );
+            let post = Post {
+                id: 1,
+                name: scenario.post_name.clone(),
+                description: scenario.post_description.clone(),
+                sort: 0,
+                status: 1,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            let draft = compose_draft(&post, Some(top));
+            assert!(
+                draft.system_content.contains("finance.report.dept_summary"),
+                "财务岗位草稿应包含报表工具指引：{}",
+                scenario.post_name
+            );
+        }
     }
 
     #[test]

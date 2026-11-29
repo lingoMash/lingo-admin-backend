@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "source": "D:/ai_pro/openSource/agency-agents-zh/finance",
+  "attribution": "岗位能力画像节选自 agency-agents-zh（MIT License），按本系统岗位说明重新装配。",
+  "scenarios": [
+    {
+      "id": "finance_bookkeeper",
+      "post_name": "簿记与财务总监",
+      "post_description": "负责总账与明细账维护、月度结账、科目对账和内部控制，确保凭证真实完整、账实相符并满足审计要求。",
+      "expected_template": "finance-bookkeeper-controller",
+      "tasks": [
+        {
+          "id": "bookkeeper_close",
+          "category": "role_knowledge",
+          "user_text": "月末结账的关键步骤和最容易出问题的环节有哪些？",
+          "expected_contains": ["结账", "对账"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_analyst",
+      "post_name": "财务分析师",
+      "post_description": "负责财务分析、三表联动建模、差异归因与敏感性分析，为经营决策提供可追溯的财务模型和结论。",
+      "expected_template": "finance-financial-analyst",
+      "tasks": [
+        {
+          "id": "analyst_variance",
+          "category": "role_knowledge",
+          "user_text": "收入超预算但利润没达标，应该怎样拆解原因？",
+          "expected_any": ["毛利", "成本", "费用", "差异"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_forecaster",
+      "post_name": "财务预测师",
+      "post_description": "负责财务预测与滚动预测，维护收入、成本与现金流预测模型，跟踪预测准确率并输出情景预测结论。",
+      "expected_template": "finance-financial-forecaster",
+      "tasks": [
+        {
+          "id": "forecaster_cash",
+          "category": "role_knowledge",
+          "user_text": "滚动预测里现金流最应该关注哪些指标？",
+          "expected_any": ["现金流", "runway", "烧钱率", "回款"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_fpa",
+      "post_name": "FP&A 分析师",
+      "post_description": "负责经营分析、预算编制与管理报表，作为业务伙伴跟踪计划执行，输出经营分析结论与改进建议。",
+      "expected_template": "finance-fpa-analyst",
+      "tasks": [
+        {
+          "id": "fpa_budget",
+          "category": "role_knowledge",
+          "user_text": "业务部门要求增加预算时，FP&A 应该如何评估？",
+          "expected_any": ["驱动", "取舍", "场景", "ROI"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_fraud",
+      "post_name": "财务反欺诈检测师",
+      "post_description": "负责财务反欺诈与舞弊风险监测，识别异常交易与可疑报销，组织调查并完善防控规则。",
+      "expected_template": "finance-fraud-detector",
+      "tasks": [
+        {
+          "id": "fraud_signals",
+          "category": "role_knowledge",
+          "user_text": "费用报销中常见的舞弊信号有哪些？",
+          "expected_any": ["重复", "虚假", "异常", "供应商"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_hk_compliance",
+      "post_name": "港股合规审查员",
+      "post_description": "负责港股上市公司合规审查，对照联交所上市规则检查信息披露、关联交易与持牌合规要求。",
+      "expected_template": "finance-hk-stock-compliance-reviewer",
+      "tasks": [
+        {
+          "id": "hk_connected",
+          "category": "role_knowledge",
+          "user_text": "港股上市公司关联交易审查的重点是什么？",
+          "expected_any": ["关联交易", "披露", "上市规则", "独立"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_investment",
+      "post_name": "投资研究员",
+      "post_description": "负责投资研究与尽职调查，覆盖投资标的的商业模式、估值判断与风险清单，输出研究结论。",
+      "expected_template": "finance-investment-researcher",
+      "tasks": [
+        {
+          "id": "investment_thesis",
+          "category": "role_knowledge",
+          "user_text": "怎样判断一个投资论点是否可证伪？",
+          "expected_any": ["论点", "触发", "假设", "风险"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_invoice",
+      "post_name": "发票管理员",
+      "post_description": "负责发票与票据全流程管理，处理开票、收票、报销与应收应付核对，保证票据合规与账务一致。",
+      "expected_template": "finance-invoice-manager",
+      "tasks": [
+        {
+          "id": "invoice_three_way",
+          "category": "role_knowledge",
+          "user_text": "三单匹配具体核对什么？出现不一致怎么处理？",
+          "expected_contains": ["发票"],
+          "expected_any": ["合同", "订单", "验收", "入库"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "finance_tax",
+      "post_name": "税务策略师",
+      "post_description": "负责税务策略与纳税合规，评估税收优惠、转让定价与税务风险，输出可执行的税筹方案。",
+      "expected_template": "finance-tax-strategist",
+      "tasks": [
+        {
+          "id": "tax_risk",
+          "category": "role_knowledge",
+          "user_text": "评估一个税务筹划方案时要看哪些风险？",
+          "expected_any": ["合规", "文档", "转让定价", "风险"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "sales_manager",
+      "post_name": "销售经理",
+      "post_description": "负责销售部门经营管理，跟踪销售收入、费用与预算执行，组织部门财务分析与差异改进。",
+      "expected_template": "finance-financial-analyst",
+      "tasks": [
+        {
+          "id": "sales_report",
+          "category": "role_knowledge",
+          "user_text": "销售部门看财务报告时最应该关注哪些指标？",
+          "expected_any": ["收入", "费用", "预算", "利润"],
+          "max_latency_ms": 180000
+        }
+      ]
+    },
+    {
+      "id": "hr_manager",
+      "post_name": "人力资源经理",
+      "post_description": "负责人力资源部门管理，跟踪人工成本与费用预算执行，组织部门财务分析并控制成本偏差。",
+      "expected_template": "finance-financial-analyst",
+      "tasks": [
+        {
+          "id": "hr_cost",
+          "category": "role_knowledge",
+          "user_text": "人力资源部门如何控制人工成本与费用预算偏差？",
+          "expected_any": ["预算", "人工成本", "编制", "偏差"],
+          "max_latency_ms": 180000
+        }
+      ]
+    }
+  ],
+  "report_cases": [
+    {
+      "id": "cfo_company_report",
+      "user_name": "cfo",
+      "post_name": "簿记与财务总监",
+      "question": "请基于系统里的财务数据，生成 2026 年 11 月公司财务报告：按部门列出收入、费用、利润和预算执行情况，并给出合计。",
+      "expected_contains": ["销售部", "华东销售部", "华南销售部", "人力资源", "财务部", "收入", "费用", "利润", "预算"],
+      "expected_any": ["2,280,000", "2280000", "228 万", "228万", "228.0 万", "228.0万", "228 万元", "228万元", "2,280,000.00"],
+      "forbidden_contains": [],
+      "expected_tools": ["finance.report.dept_summary"]
+    },
+    {
+      "id": "analyst_sales_report",
+      "user_name": "fin_analyst",
+      "post_name": "财务分析师",
+      "question": "生成 2026 年 11 月销售部及下属部门的财务分析报告：先给出三者合计的收入、费用和利润，再列分部门数据与预算差异，并给出可执行建议。",
+      "expected_contains": ["销售部", "华东销售部", "华南销售部", "预算", "差异"],
+      "expected_any": ["2,280,000", "2280000", "228 万", "228万", "228.0 万", "228.0万", "228 万元", "228万元", "2,280,000.00"],
+      "forbidden_contains": ["320,000", "320000"],
+      "expected_tools": ["finance.report.dept_summary"]
+    },
+    {
+      "id": "sales_manager_report",
+      "user_name": "sales_mgr",
+      "post_name": "销售经理",
+      "question": "生成本部门 2026 年 11 月财务报告，列出下属部门收入、费用、利润与预算执行情况。",
+      "expected_contains": ["销售部", "华东销售部", "华南销售部", "收入", "费用", "利润", "预算"],
+      "expected_any": ["2,280,000", "2280000", "228 万", "228万", "228.0 万", "228.0万", "228 万元", "228万元", "2,280,000.00"],
+      "forbidden_contains": ["320,000", "320000"],
+      "expected_tools": ["finance.report.dept_summary"]
+    },
+    {
+      "id": "hr_manager_report",
+      "user_name": "hr_mgr",
+      "post_name": "人力资源经理",
+      "question": "生成本部门 2026 年 11 月财务报告，说明费用构成与预算执行情况。",
+      "expected_contains": ["人力资源", "费用", "预算"],
+      "expected_any": ["320,000", "320000", "32 万", "32万"],
+      "forbidden_contains": ["1,280,000", "1280000", "520,000", "520000", "480,000", "480000", "2,280,000", "2280000"],
+      "expected_tools": ["finance.report.dept_summary"]
+    }
+  ]
+}

@@ -5,6 +5,7 @@ pub mod config;
 pub mod dept;
 pub mod dict;
 pub mod file;
+pub mod finance;
 pub mod health;
 pub mod llm;
 pub mod menu;

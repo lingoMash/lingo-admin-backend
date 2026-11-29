@@ -3,6 +3,7 @@ pub mod config;
 pub mod dept;
 pub mod dict;
 pub mod file;
+pub mod finance;
 pub mod llm_conversation;
 pub mod llm_memory;
 pub mod llm_run;
@@ -67,13 +68,14 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         .bind(SENTINEL_TABLE)
         .fetch_one(pool)
         .await?;
-    if initialized {
-        return Ok(());
+    if !initialized {
+        ensure_pgvector_available(pool).await?;
+        apply_snapshot(pool, INIT_SCRIPT).await?;
+        tracing::info!("数据库已按初始化脚本完成建库");
     }
 
-    ensure_pgvector_available(pool).await?;
-    apply_snapshot(pool, INIT_SCRIPT).await?;
-    tracing::info!("数据库已按初始化脚本完成建库");
+    // 存量库增量补齐：快照之后建表，空库与既有库走同一路径
+    finance::ensure_schema(pool).await?;
     Ok(())
 }
 

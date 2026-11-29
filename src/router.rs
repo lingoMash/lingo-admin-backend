@@ -167,6 +167,15 @@ pub fn build(state: AppState) -> Router {
                 .put(api::config::update)
                 .delete(api::config::delete),
         )
+        // 财务模块（只读报表：读取叠加调用者数据范围）
+        .route("/system/finance/accounts", get(api::finance::accounts))
+        .route("/system/finance/vouchers", get(api::finance::vouchers))
+        .route("/system/finance/vouchers/{id}", get(api::finance::voucher))
+        .route("/system/finance/budgets", get(api::finance::budgets))
+        .route(
+            "/system/finance/reports/dept-summary",
+            get(api::finance::dept_summary),
+        )
         // 工具管理（清单 / 详情 / 启停 / 删除 / 在线测试）
         .route("/system/tools", get(api::tool::list))
         .route("/system/tools/options", get(api::tool::options))

@@ -6,8 +6,8 @@
 use serde_json::{Value, json};
 
 use crate::domain::{
-    ConfigPageQuery, FilePageQuery, LoginLogQuery, OperLogQuery, ToolPageQuery, ToolQuery,
-    UserPageQuery,
+    ConfigPageQuery, FilePageQuery, FinVoucherQuery, LoginLogQuery, OperLogQuery, ToolPageQuery,
+    ToolQuery, UserPageQuery,
 };
 use crate::error::AppError;
 use crate::service::access::CallerContext;
@@ -18,6 +18,10 @@ use crate::service::dept::DeptService;
 use crate::service::dict::DictService;
 use crate::service::file::{
     FileService, file_json, file_page_json, file_text_created_json, file_text_json,
+};
+use crate::service::finance::{
+    FinanceService, account_json, budget_json, dept_report_bundle_json, voucher_json,
+    voucher_page_json,
 };
 use crate::service::menu::MenuService;
 use crate::service::post::PostService;
@@ -60,6 +64,7 @@ impl ToolGateway<'_> {
             "file" => self.dispatch_file(caller, name, params).await,
             "storage" => self.dispatch_storage(caller, name, params).await,
             "config" => self.dispatch_config(caller, name, params).await,
+            "finance" => self.dispatch_finance(caller, name, params).await,
             "util" => util::compute(params),
             "online" => Err(AppError::BadRequest(
                 "在线用户工具请使用 /system/online 专用接口".into(),
@@ -850,6 +855,60 @@ impl ToolGateway<'_> {
                     .delete(caller, id)
                     .await?;
                 Ok(json!({ "id": id_json::id_text(id) }))
+            }
+            _ => Err(unmapped(name)),
+        }
+    }
+
+    /// 财务域：科目、凭证、预算与部门财务汇总。
+    async fn dispatch_finance(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        params: &Value,
+    ) -> Result<Value, AppError> {
+        let service = FinanceService::new(self.finance, self.tools);
+        match name {
+            "finance.account.list" => {
+                let accounts = service.accounts(caller).await?;
+                Ok(json!({
+                    "list": accounts.iter().map(account_json).collect::<Vec<Value>>(),
+                }))
+            }
+            "finance.voucher.list" => {
+                let query = FinVoucherQuery {
+                    page: opt_i32(params, "page")?.unwrap_or(1).max(1) as i64,
+                    page_size: opt_i32(params, "pageSize")?.unwrap_or(10).clamp(1, 100) as i64,
+                    period: opt_str(params, "period")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    dept_id: opt_id(params, "deptId")?,
+                    category: opt_str(params, "category")?
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                };
+                let page = service.vouchers(caller, &query).await?;
+                Ok(voucher_page_json(&page))
+            }
+            "finance.voucher.get" => {
+                let voucher = service.voucher(caller, required_id(params, "id")?).await?;
+                Ok(voucher_json(&voucher))
+            }
+            "finance.budget.list" => {
+                let period = opt_str(params, "period")?;
+                let budgets = service
+                    .budgets(caller, period.as_deref(), opt_id(params, "deptId")?)
+                    .await?;
+                Ok(json!({
+                    "list": budgets.iter().map(budget_json).collect::<Vec<Value>>(),
+                }))
+            }
+            "finance.report.dept_summary" => {
+                let period = opt_str(params, "period")?;
+                let bundle = service
+                    .dept_report(caller, period.as_deref(), opt_id(params, "deptId")?)
+                    .await?;
+                Ok(dept_report_bundle_json(&bundle))
             }
             _ => Err(unmapped(name)),
         }
