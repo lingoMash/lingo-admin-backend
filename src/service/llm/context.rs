@@ -38,6 +38,8 @@ pub struct ContextInput<'a> {
     pub token_budget: i64,
     /// 静态系统提示
     pub system_prompt: &'a str,
+    /// 工具目录提示：渐进披露时追加到 system 末尾
+    pub tool_hint: Option<&'a str>,
     /// 用户提示：前置拼接到最后一条用户消息
     pub user_prompt: Option<&'a str>,
     /// 提示词版本 id；提示词管理未接线时为空
@@ -92,7 +94,11 @@ impl<'a> ContextBuilder<'a> {
     /// 预算按固定优先级分配：pinned > 当前 user > working > 工具结果
     /// > recent 最低保留 > summary > memory；memory 最后让位，空召回合法。
     pub async fn build(&self, input: ContextInput<'_>) -> anyhow::Result<BuiltContext> {
-        let system = compose_system_prompt(input.system_prompt, !input.tools.is_empty());
+        let system = compose_system_prompt(
+            input.system_prompt,
+            !input.tools.is_empty(),
+            input.tool_hint,
+        );
         let system_tokens = estimate_text_tokens(&system);
         if system_tokens > MAX_PINNED_TOKENS {
             anyhow::bail!("系统提示约 {system_tokens} token，超过 pinned 上限 {MAX_PINNED_TOKENS}");
@@ -596,6 +602,7 @@ mod tests {
             conversation_id: 1,
             token_budget: 0,
             system_prompt: "你是助手",
+            tool_hint: None,
             user_prompt: None,
             prompt_version: None,
             retry,
@@ -755,6 +762,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
@@ -809,6 +817,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
@@ -856,6 +865,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                tool_hint: None,
                 user_prompt: Some("按表格回答"),
                 prompt_version: Some(42),
                 retry: false,
@@ -892,6 +902,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: &system,
+                tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
@@ -929,6 +940,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 200,
                 system_prompt: "你是助手",
+                tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
@@ -975,6 +987,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 300,
                 system_prompt: "你是助手",
+                tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,

@@ -54,6 +54,7 @@ DROP INDEX IF EXISTS public.idx_prompt_history_prompt_version;
 DROP INDEX IF EXISTS public.idx_prompt_eval_prompt_version;
 DROP INDEX IF EXISTS public.idx_prompt_eval_created;
 DROP INDEX IF EXISTS public.uq_sys_prompt_default;
+DROP INDEX IF EXISTS public.uq_sys_prompt_post;
 DROP INDEX IF EXISTS public.idx_oper_log_time;
 DROP INDEX IF EXISTS public.idx_oper_log_dept;
 DROP INDEX IF EXISTS public.idx_menu_tool;
@@ -1926,6 +1927,8 @@ CREATE TABLE public.sys_prompt (
     system_content text DEFAULT ''::text NOT NULL,
     user_content text DEFAULT ''::text NOT NULL,
     custom_variables jsonb DEFAULT '{}'::jsonb NOT NULL,
+    post_id bigint,
+    tool_whitelist jsonb,
     status smallint DEFAULT 1 NOT NULL,
     is_default boolean DEFAULT false NOT NULL,
     version_no integer DEFAULT 1 NOT NULL,
@@ -1969,6 +1972,20 @@ COMMENT ON COLUMN public.sys_prompt.user_content IS '用户提示词正文，每
 --
 
 COMMENT ON COLUMN public.sys_prompt.custom_variables IS '自定义静态变量键值对，引用语法 {{custom.key}}';
+
+
+--
+-- Name: COLUMN sys_prompt.post_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.post_id IS '绑定岗位；为空表示全局提示词';
+
+
+--
+-- Name: COLUMN sys_prompt.tool_whitelist; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.tool_whitelist IS '工具白名单数组；为空表示不限制，空数组表示无工具';
 
 
 --
@@ -4470,6 +4487,13 @@ CREATE INDEX idx_prompt_eval_created ON public.sys_prompt_eval USING btree (crea
 --
 
 CREATE UNIQUE INDEX uq_sys_prompt_default ON public.sys_prompt USING btree (is_default) WHERE (is_default AND (status = 1));
+
+
+--
+-- Name: uq_sys_prompt_post; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_sys_prompt_post ON public.sys_prompt USING btree (post_id) WHERE ((post_id IS NOT NULL) AND (status = 1));
 
 
 --

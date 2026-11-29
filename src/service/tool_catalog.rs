@@ -900,6 +900,8 @@ fn prompt_tools() -> Vec<ToolSpec> {
                     "systemContent": {"type": "string"},
                     "userContent": {"type": "string"},
                     "customVariables": {"type": "object"},
+                    "postId": id_schema(),
+                    "toolWhitelist": {"type": "array", "items": {"type": "string"}},
                     "status": {"type": "integer", "enum": [0, 1]}
                 },
                 "required": ["code", "name"]
@@ -917,6 +919,8 @@ fn prompt_tools() -> Vec<ToolSpec> {
                     "systemContent": {"type": "string"},
                     "userContent": {"type": "string"},
                     "customVariables": {"type": "object"},
+                    "postId": id_schema(),
+                    "toolWhitelist": {"type": "array", "items": {"type": "string"}},
                     "status": {"type": "integer", "enum": [0, 1]},
                     "versionNo": {"type": "integer"}
                 },

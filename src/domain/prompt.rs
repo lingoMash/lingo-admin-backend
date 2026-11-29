@@ -168,6 +168,10 @@ pub struct Prompt {
     pub user_content: String,
     /// 自定义静态变量
     pub custom_variables: BTreeMap<String, String>,
+    /// 绑定岗位；为空表示全局提示词
+    pub post_id: Option<i64>,
+    /// 工具白名单；None 表示不限制，Some([]) 表示无工具
+    pub tool_whitelist: Option<Vec<String>>,
     /// 1 启用 / 0 停用
     pub status: i16,
     /// 是否默认提示词
@@ -199,6 +203,10 @@ pub struct PromptDraft {
     pub user_content: String,
     /// 自定义静态变量
     pub custom_variables: BTreeMap<String, String>,
+    /// 绑定岗位；为空表示全局提示词
+    pub post_id: Option<i64>,
+    /// 工具白名单；None 表示不限制，Some([]) 表示无工具
+    pub tool_whitelist: Option<Vec<String>>,
     /// 1 启用 / 0 停用
     pub status: i16,
 }
@@ -263,6 +271,12 @@ pub struct PromptSnapshot {
     pub user_content: String,
     /// 自定义静态变量
     pub custom_variables: BTreeMap<String, String>,
+    /// 绑定岗位；为空表示全局提示词
+    #[serde(default)]
+    pub post_id: Option<i64>,
+    /// 工具白名单；旧版本快照缺失时按不限制处理
+    #[serde(default)]
+    pub tool_whitelist: Option<Vec<String>>,
     /// 1 启用 / 0 停用
     pub status: i16,
     /// 是否默认
@@ -281,6 +295,8 @@ impl PromptSnapshot {
             system_content: prompt.system_content.clone(),
             user_content: prompt.user_content.clone(),
             custom_variables: prompt.custom_variables.clone(),
+            post_id: prompt.post_id,
+            tool_whitelist: prompt.tool_whitelist.clone(),
             status: prompt.status,
             is_default: prompt.is_default,
             version_no: prompt.version_no,
@@ -395,8 +411,11 @@ pub trait PromptRepository: Send + Sync {
     /// 按编码查询。
     async fn find_by_code(&self, code: &str) -> anyhow::Result<Option<Prompt>>;
 
-    /// 当前启用的默认提示词。
+    /// 当前启用的全局默认提示词（未绑定岗位）。
     async fn find_default(&self) -> anyhow::Result<Option<Prompt>>;
+
+    /// 指定岗位当前启用的提示词。
+    async fn find_for_post(&self, post_id: i64) -> anyhow::Result<Option<Prompt>>;
 
     /// 创建主表并写入 create 版本，返回新记录。
     async fn create(&self, draft: &PromptDraft, operator: Option<i64>) -> anyhow::Result<Prompt>;
@@ -521,6 +540,10 @@ pub struct RenderedPrompt {
     pub system: String,
     /// 渲染后的用户提示；空串表示不注入
     pub user: Option<String>,
+    /// 绑定岗位；为空表示全局默认或配置兜底
+    pub post_id: Option<i64>,
+    /// 工具白名单；None 表示不限制
+    pub tool_whitelist: Option<Vec<String>>,
 }
 
 impl RenderedPrompt {
@@ -809,6 +832,8 @@ mod tests {
             system_content: "你是助手".to_string(),
             user_content: "{{custom.product_name}}".to_string(),
             custom_variables: custom(&[("product_name", "LingoMesh")]),
+            post_id: Some(9),
+            tool_whitelist: Some(vec!["user.*".to_string()]),
             status: 1,
             is_default: true,
             version_no: 3,

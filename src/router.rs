@@ -112,6 +112,7 @@ pub fn build(state: AppState) -> Router {
         )
         .route("/system/prompts/variables", get(api::prompt::variables))
         .route("/system/prompts/preview", post(api::prompt::preview))
+        .route("/system/prompts/generate", post(api::prompt::generate))
         .route(
             "/system/prompts/{id}",
             get(api::prompt::get)

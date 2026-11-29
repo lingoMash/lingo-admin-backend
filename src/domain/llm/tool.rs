@@ -4,6 +4,8 @@
 
 #![allow(dead_code)] // L3.3 起由 tool_bridge 调用；契约先行，避免未接入前的未使用告警
 
+use std::collections::BTreeMap;
+
 use crate::domain::tool::Tool;
 
 /// 模型可见的工具定义：与 function calling 的描述结构同构。
@@ -48,6 +50,57 @@ pub fn classify_risk(name: &str) -> ToolRisk {
         }
         _ => ToolRisk::ReadOnly,
     }
+}
+
+/// 工具所属分组：名称首段。
+pub fn tool_group(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// 工具组展示名；未知组回退组名。
+pub fn tool_group_label(group: &str) -> &str {
+    match group {
+        "user" => "用户",
+        "role" => "角色",
+        "dept" => "部门",
+        "post" => "岗位",
+        "menu" => "菜单",
+        "dict" => "字典",
+        "config" => "配置",
+        "log" => "日志",
+        "file" => "文件",
+        "tool" => "工具",
+        "prompt" => "提示词",
+        "online" => "在线用户",
+        "notice" => "通知",
+        "util" => "工具函数",
+        _ => group,
+    }
+}
+
+/// 渐进披露的目录提示：只列组名与数量，不展开工具定义。
+pub fn build_tool_hint(tools: &[ToolDef]) -> Option<String> {
+    if tools.is_empty() {
+        return Some(
+            "## 工具使用协议\n\
+             本轮没有已授权的业务工具；若任务需要数据，请明确说明无法访问，不要编造。"
+                .to_string(),
+        );
+    }
+    let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+    for tool in tools {
+        *groups.entry(tool_group(&tool.name)).or_default() += 1;
+    }
+    let catalog = groups
+        .iter()
+        .map(|(group, count)| format!("{}（{count}）", tool_group_label(group)))
+        .collect::<Vec<_>>()
+        .join("、");
+    Some(format!(
+        "## 工具使用协议\n\
+         本轮可用工具按组披露：{catalog}。\n\
+         需要具体工具时，先调用 tool.search 检索；再调用 tool.describe 获取参数结构；未披露的工具不要猜测参数。"
+    ))
 }
 
 /// 计算模型可见的工具集合。
@@ -156,6 +209,42 @@ mod tests {
         let names: Vec<&str> = exposed.iter().map(|item| item.name.as_str()).collect();
         // 高危写开启后可进入候选，但 super_only 仍不进入普通角色
         assert_eq!(names, vec!["user.delete"]);
+    }
+
+    #[test]
+    fn builds_grouped_tool_hint_without_schema() {
+        let defs = vec![
+            ToolDef {
+                name: "user.list".to_string(),
+                description: "用户列表".to_string(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ToolDef {
+                name: "user.get".to_string(),
+                description: "用户详情".to_string(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ToolDef {
+                name: "role.list".to_string(),
+                description: "角色列表".to_string(),
+                input_schema: json!({ "type": "object" }),
+            },
+        ];
+        let hint = build_tool_hint(&defs).unwrap();
+        assert!(hint.contains("用户（2）"));
+        assert!(hint.contains("角色（1）"));
+        assert!(hint.contains("tool.search"));
+        assert!(!hint.contains("inputSchema"));
+        assert_eq!(tool_group("user.list"), "user");
+        assert_eq!(tool_group_label("role"), "角色");
+        assert_eq!(tool_group_label("unknown"), "unknown");
+    }
+
+    #[test]
+    fn empty_tool_set_hint_explains_no_tools() {
+        let hint = build_tool_hint(&[]).unwrap();
+        assert!(hint.contains("没有已授权的业务工具"));
+        assert!(!hint.contains("tool.search"));
     }
 
     #[test]

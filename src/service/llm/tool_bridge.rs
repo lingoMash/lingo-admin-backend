@@ -15,7 +15,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::cache::Cache;
 use crate::domain::llm::{
     MemoryKind, MemoryScopeKind, MemorySource, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk,
-    classify_risk, exposed_tools,
+    build_tool_hint, classify_risk, exposed_tools, tool_group,
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
@@ -114,11 +114,22 @@ impl ToolInvoker for GatewayInvoker {
     }
 }
 
+/// 单次模型调用的工具面：可见定义、目录提示与候选集合。
+#[derive(Debug, Clone, Default)]
+pub struct ToolSurface {
+    /// 模型可见的工具定义
+    pub defs: Vec<ToolDef>,
+    /// system 段的工具目录提示；未启用渐进披露时为空
+    pub hint: Option<String>,
+    /// 已授权且允许暴露的候选工具；不随披露变化
+    pub candidates: Vec<ToolDef>,
+}
+
 /// 工具桥的执行端口：runner 只依赖该接口，测试可替换为轻量桩。
 #[async_trait]
 pub trait ToolPort: Send + Sync {
-    /// 模型可见的工具定义。
-    async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>>;
+    /// 本轮模型可见的工具面。
+    async fn surface(&self) -> anyhow::Result<ToolSurface>;
     /// 执行一批工具调用，结果与输入同序。
     async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult>;
 }
@@ -132,9 +143,21 @@ pub struct ToolBridge {
     limits: ToolLimits,
     /// 内置记忆写入端口；未开启记忆时为空，模型看不到 `memory.save`
     memory: Option<Arc<dyn MemoryWriter>>,
+    /// Agent 工具白名单；None 表示不限制
+    whitelist: Option<Vec<String>>,
+    /// 是否启用目录 → 检索 → 详情三级披露
+    progressive: bool,
+    /// 已通过 describe 披露的工具名；只在当前 run 内生效
+    disclosed: Mutex<HashSet<String>>,
     /// 写工具按工具名串行；只在当前 run 内生效
     write_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
+
+/// 工具检索元工具名。
+const TOOL_SEARCH: &str = "tool.search";
+
+/// 工具详情元工具名。
+const TOOL_DESCRIBE: &str = "tool.describe";
 
 impl ToolBridge {
     /// 绑定依赖与调用者。
@@ -152,6 +175,9 @@ impl ToolBridge {
             risk,
             limits,
             memory: None,
+            whitelist: None,
+            progressive: false,
+            disclosed: Mutex::new(HashSet::new()),
             write_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -162,24 +188,89 @@ impl ToolBridge {
         self
     }
 
-    /// 在给定工具集合上应用暴露面与风险策略，并追加内置记忆工具。
-    pub fn exposed_of(&self, tools: &[Tool]) -> Vec<ToolDef> {
-        let mut defs = exposed_tools(tools, self.caller.is_super, &self.risk);
-        if self.memory.is_some() {
-            defs.push(save_tool_def());
-        }
-        defs
+    /// 绑定 Agent 工具白名单；None 表示不限制。
+    pub fn with_whitelist(mut self, whitelist: Option<Vec<String>>) -> Self {
+        self.whitelist = whitelist;
+        self
+    }
+
+    /// 启用目录 → 检索 → 详情三级披露。
+    pub fn with_progressive(mut self, progressive: bool) -> Self {
+        self.progressive = progressive;
+        self
+    }
+
+    /// 授权集合：超级管理员取全量，其余取角色授权，再应用 Agent 白名单。
+    async fn authorized_tools(&self) -> anyhow::Result<Vec<Tool>> {
+        let tools = if self.caller.is_super {
+            self.tools.list_registered().await?
+        } else {
+            self.tools.list_for_user(self.caller.user_id).await?
+        };
+        Ok(filter_whitelist(tools, self.whitelist.as_deref()))
+    }
+
+    /// 候选工具定义：授权 ∩ 暴露面 ∩ 风险；不随披露变化。
+    async fn candidate_defs(&self) -> anyhow::Result<Vec<ToolDef>> {
+        let tools = self.authorized_tools().await?;
+        Ok(exposed_tools(&tools, self.caller.is_super, &self.risk))
+    }
+
+    /// 已披露工具名快照。
+    fn disclosed_names(&self) -> HashSet<String> {
+        self.disclosed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 标记工具已披露，下一步模型即可见。
+    fn mark_disclosed(&self, name: &str) {
+        self.disclosed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(name.to_string());
     }
 
     /// 单次调用：归一化 → 暴露判定 → 写串行 → 超时 → 截断。
-    async fn execute_one(&self, allowed: &HashSet<String>, raw: ToolCall) -> ToolResult {
+    async fn execute_one(
+        &self,
+        allowed: &HashSet<String>,
+        candidates: &HashSet<String>,
+        candidate_defs: &[ToolDef],
+        raw: ToolCall,
+    ) -> ToolResult {
         let name = raw.name.trim().to_string();
         if name.is_empty() {
             return failure(raw, "参数错：工具名缺失");
         }
+        // 元工具只在渐进模式下存在：先检索摘要，再按需披露完整 schema
+        if self.progressive && matches!(name.as_str(), TOOL_SEARCH | TOOL_DESCRIBE) {
+            if !allowed.contains(&name) {
+                return failure(raw, "工具不可用：未向模型暴露");
+            }
+            let arguments = match normalize_arguments(&raw.arguments) {
+                Ok(arguments) => arguments,
+                Err(message) => return failure(raw, message),
+            };
+            let call = ToolCall {
+                name,
+                arguments: arguments.clone(),
+                ..raw
+            };
+            return match call.name.as_str() {
+                TOOL_SEARCH => self.search_tools(call, &arguments, candidate_defs),
+                _ => self.describe_tool(call, &arguments, candidate_defs),
+            };
+        }
         if !allowed.contains(&name) {
             // 越权与高危工具都不进入网关：模型看不到，也不允许执行
-            return failure(raw, "工具不可用：未向模型暴露");
+            let message = if self.progressive && candidates.contains(&name) {
+                "工具未披露：请先调用 tool.describe 获取参数结构，再调用该工具"
+            } else {
+                "工具不可用：未向模型暴露"
+            };
+            return failure(raw, message);
         }
         let arguments = match normalize_arguments(&raw.arguments) {
             Ok(arguments) => arguments,
@@ -215,6 +306,81 @@ impl ToolBridge {
                 let message = format!("{}：{}", error_label(&error), error_message(&error));
                 failure(call, message)
             }
+        }
+    }
+
+    /// 工具检索：只返回名称、一行摘要与分组，不返回 schema。
+    fn search_tools(
+        &self,
+        call: ToolCall,
+        arguments: &Value,
+        candidates: &[ToolDef],
+    ) -> ToolResult {
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if query.is_empty() {
+            return failure(call, "参数错：query 不能为空");
+        }
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|value| value.clamp(1, 20) as usize)
+            .unwrap_or(10);
+        let query = query.to_lowercase();
+        let mut hits: Vec<&ToolDef> = candidates
+            .iter()
+            .filter(|def| {
+                def.name.to_lowercase().contains(&query)
+                    || def.description.to_lowercase().contains(&query)
+            })
+            .collect();
+        hits.truncate(limit);
+        let tools: Vec<Value> = hits
+            .iter()
+            .map(|def| {
+                json!({
+                    "name": def.name,
+                    "description": summarize_text(&def.description, 80),
+                    "group": tool_group(&def.name),
+                })
+            })
+            .collect();
+        ToolResult {
+            call,
+            output: render_value(json!({ "total": tools.len(), "tools": tools })),
+        }
+    }
+
+    /// 工具详情：返回完整描述与 schema，并把工具加入下一步可见集。
+    fn describe_tool(
+        &self,
+        call: ToolCall,
+        arguments: &Value,
+        candidates: &[ToolDef],
+    ) -> ToolResult {
+        let name = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            return failure(call, "参数错：name 不能为空");
+        }
+        let Some(def) = candidates.iter().find(|def| def.name == name) else {
+            return failure(call, format!("工具不可用：{name} 未授权或不存在"));
+        };
+        self.mark_disclosed(name);
+        ToolResult {
+            call,
+            output: render_value(json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.input_schema,
+                "group": tool_group(&def.name),
+            })),
         }
     }
 
@@ -293,14 +459,36 @@ impl ToolBridge {
 
 #[async_trait]
 impl ToolPort for ToolBridge {
-    /// 模型可见的工具定义：授权集合 ∩ 暴露面 ∩ 风险策略，再追加内置工具。
-    async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
-        let tools = if self.caller.is_super {
-            self.tools.list_registered().await?
+    /// 本轮工具面：候选集合固定，可见集合随披露增长。
+    async fn surface(&self) -> anyhow::Result<ToolSurface> {
+        let candidates = self.candidate_defs().await?;
+        let hint = self
+            .progressive
+            .then(|| build_tool_hint(&candidates))
+            .flatten();
+        let mut defs = if self.progressive {
+            let disclosed = self.disclosed_names();
+            let mut defs: Vec<ToolDef> = candidates
+                .iter()
+                .filter(|def| disclosed.contains(&def.name))
+                .cloned()
+                .collect();
+            defs.push(tool_search_def());
+            defs.push(tool_describe_def());
+            defs
         } else {
-            self.tools.list_for_user(self.caller.user_id).await?
+            candidates.clone()
         };
-        Ok(self.exposed_of(&tools))
+        if self.memory.is_some() {
+            defs.push(save_tool_def());
+        }
+        // 工具 schema 参与 system 前缀缓存：固定按名称排序，避免库返回顺序变化
+        defs.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(ToolSurface {
+            defs,
+            hint,
+            candidates,
+        })
     }
 
     /// 执行一批工具调用，返回与输入同序的结果。
@@ -308,8 +496,8 @@ impl ToolPort for ToolBridge {
         if calls.is_empty() {
             return Vec::new();
         }
-        let allowed: HashSet<String> = match self.exposed().await {
-            Ok(tools) => tools.into_iter().map(|tool| tool.name).collect(),
+        let surface = match self.surface().await {
+            Ok(surface) => surface,
             Err(error) => {
                 tracing::warn!(error = %error, "工具暴露集合读取失败");
                 return calls
@@ -322,14 +510,26 @@ impl ToolPort for ToolBridge {
                     .collect();
             }
         };
+        let allowed: HashSet<String> = surface.defs.iter().map(|tool| tool.name.clone()).collect();
+        let candidates: HashSet<String> = surface
+            .candidates
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
 
         let concurrency = self.limits.concurrency.max(1);
         let allowed = Arc::new(allowed);
+        let candidates = Arc::new(candidates);
+        let candidate_defs = Arc::new(surface.candidates);
         let mut results: Vec<(usize, ToolResult)> = stream::iter(calls.iter().cloned().enumerate())
             .map(|(index, call)| {
                 let allowed = allowed.clone();
+                let candidates = candidates.clone();
+                let candidate_defs = candidate_defs.clone();
                 async move {
-                    let result = self.execute_one(&allowed, call).await;
+                    let result = self
+                        .execute_one(&allowed, &candidates, &candidate_defs, call)
+                        .await;
                     (index, result)
                 }
             })
@@ -339,6 +539,69 @@ impl ToolPort for ToolBridge {
         results.sort_by_key(|(index, _)| *index);
         results.into_iter().map(|(_, result)| result).collect()
     }
+}
+
+/// 白名单过滤：精确名称或 `group.*`。
+fn filter_whitelist(tools: Vec<Tool>, whitelist: Option<&[String]>) -> Vec<Tool> {
+    let Some(entries) = whitelist else {
+        return tools;
+    };
+    tools
+        .into_iter()
+        .filter(|tool| {
+            entries
+                .iter()
+                .any(|entry| matches_whitelist(entry, &tool.name))
+        })
+        .collect()
+}
+
+/// 单个白名单条目匹配。
+fn matches_whitelist(entry: &str, name: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == entry,
+    }
+}
+
+/// 工具检索元工具定义。
+fn tool_search_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_SEARCH.to_string(),
+        description: "按关键词检索本轮可用工具，返回工具名、一行摘要与分组；不返回参数结构"
+            .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+/// 工具详情元工具定义。
+fn tool_describe_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_DESCRIBE.to_string(),
+        description: "获取指定工具的完整描述与参数结构；返回后该工具才会进入可见集".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        }),
+    }
+}
+
+/// 摘要：空白压成单行并按字符截断。
+fn summarize_text(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut summary: String = single_line.chars().take(max_chars).collect();
+    if single_line.chars().count() > max_chars {
+        summary.push('…');
+    }
+    summary
 }
 
 /// 参数归一化：`null` / 空串视为无参对象；字符串尝试解析 JSON；必须是对象。
@@ -613,7 +876,7 @@ mod tests {
         let invoker = Arc::new(StubInvoker::default());
         let bridge = bridge(tools.clone(), tools, invoker, false, ToolLimits::default());
 
-        let exposed = bridge.exposed().await.unwrap();
+        let exposed = bridge.surface().await.unwrap().defs;
         let names: Vec<&str> = exposed.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, vec!["user.list"], "高危工具默认不可见");
     }
@@ -767,9 +1030,152 @@ mod tests {
         let invoker = Arc::new(StubInvoker::default());
         let bridge = bridge(Vec::new(), tools, invoker, true, ToolLimits::default());
 
-        let exposed = bridge.exposed().await.unwrap();
+        let exposed = bridge.surface().await.unwrap().defs;
         assert_eq!(exposed.len(), 1);
         assert_eq!(exposed[0].name, "system.reset");
+    }
+
+    fn progressive_bridge(
+        authorized: Vec<Tool>,
+        invoker: Arc<dyn ToolInvoker>,
+        whitelist: Option<Vec<String>>,
+    ) -> ToolBridge {
+        bridge(
+            authorized,
+            Vec::new(),
+            invoker,
+            false,
+            ToolLimits::default(),
+        )
+        .with_whitelist(whitelist)
+        .with_progressive(true)
+    }
+
+    #[tokio::test]
+    async fn progressive_surface_starts_with_catalog_only() {
+        let tools = vec![
+            tool("user.list", "both", false),
+            tool("role.list", "both", false),
+        ];
+        let bridge = progressive_bridge(tools, Arc::new(StubInvoker::default()), None);
+
+        let surface = bridge.surface().await.unwrap();
+        let names: Vec<&str> = surface.defs.iter().map(|def| def.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["tool.describe", "tool.search"],
+            "初始只暴露元工具，不暴露业务 schema"
+        );
+        let hint = surface.hint.unwrap();
+        assert!(hint.contains("用户（1）"));
+        assert!(hint.contains("角色（1）"));
+        assert!(!hint.contains("inputSchema"));
+    }
+
+    #[tokio::test]
+    async fn describe_discloses_tool_for_next_surface() {
+        let invoker = Arc::new(StubInvoker::default());
+        let bridge = progressive_bridge(
+            vec![tool("user.list", "both", false)],
+            invoker.clone(),
+            None,
+        );
+
+        let results = bridge
+            .execute(&[call("tool.describe", json!({ "name": "user.list" }))])
+            .await;
+        assert!(results[0].output.contains("inputSchema"));
+
+        let names: Vec<String> = bridge
+            .surface()
+            .await
+            .unwrap()
+            .defs
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(
+            names.contains(&"user.list".to_string()),
+            "describe 后工具应进入下一步可见集"
+        );
+
+        let results = bridge.execute(&[call("user.list", json!({}))]).await;
+        assert_eq!(results[0].output, "{\"ok\":true}");
+        assert_eq!(invoker.calls(), vec!["user.list".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn undisclosed_tool_is_rejected_with_hint() {
+        let invoker = Arc::new(StubInvoker::default());
+        let bridge = progressive_bridge(
+            vec![tool("user.list", "both", false)],
+            invoker.clone(),
+            None,
+        );
+
+        let results = bridge.execute(&[call("user.list", json!({}))]).await;
+        assert!(results[0].output.contains("工具未披露"));
+        assert!(invoker.calls().is_empty(), "未披露工具不得进入网关");
+    }
+
+    #[tokio::test]
+    async fn whitelist_narrows_authorized_tools() {
+        let tools = vec![
+            tool("user.list", "both", false),
+            tool("role.list", "both", false),
+        ];
+        let bridge = progressive_bridge(
+            tools,
+            Arc::new(StubInvoker::default()),
+            Some(vec!["user.*".to_string()]),
+        );
+
+        let surface = bridge.surface().await.unwrap();
+        let candidates: Vec<&str> = surface
+            .candidates
+            .iter()
+            .map(|def| def.name.as_str())
+            .collect();
+        assert_eq!(candidates, vec!["user.list"]);
+        let hint = surface.hint.unwrap();
+        assert!(hint.contains("用户（1）"));
+        assert!(!hint.contains("角色"));
+    }
+
+    #[tokio::test]
+    async fn search_returns_summary_without_schema() {
+        let bridge = progressive_bridge(
+            vec![tool("user.list", "both", false)],
+            Arc::new(StubInvoker::default()),
+            None,
+        );
+
+        let results = bridge
+            .execute(&[call("tool.search", json!({ "query": "user" }))])
+            .await;
+        assert!(results[0].output.contains("user.list"));
+        assert!(results[0].output.contains("\"group\":\"user\""));
+        assert!(!results[0].output.contains("inputSchema"));
+    }
+
+    #[tokio::test]
+    async fn progressive_keeps_memory_tool_visible() {
+        let bridge = progressive_bridge(
+            vec![tool("user.list", "both", false)],
+            Arc::new(StubInvoker::default()),
+            None,
+        )
+        .with_memory(Arc::new(StubMemory::default()));
+
+        let names: Vec<String> = bridge
+            .surface()
+            .await
+            .unwrap()
+            .defs
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(names.contains(&MEMORY_SAVE_TOOL.to_string()));
     }
 
     /// 记忆写入桩：记录入参并回填固定 id。
@@ -825,9 +1231,10 @@ mod tests {
         .with_memory(memory.clone());
 
         let names: Vec<String> = bridge
-            .exposed()
+            .surface()
             .await
             .unwrap()
+            .defs
             .into_iter()
             .map(|def| def.name)
             .collect();
@@ -923,9 +1330,10 @@ mod tests {
         );
 
         let names: Vec<String> = bridge
-            .exposed()
+            .surface()
             .await
             .unwrap()
+            .defs
             .into_iter()
             .map(|def| def.name)
             .collect();

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::auth::CurrentUser;
 use crate::domain::{PromptDraft, PromptQuery};
 use crate::error::AppError;
-use crate::service::prompt::PromptService;
+use crate::service::prompt::{PromptPatch, PromptService};
 use crate::service::view;
 use crate::state::AppState;
 use crate::utils::response::ApiResponse;
@@ -30,24 +30,92 @@ pub struct PromptRequest {
     user_content: String,
     #[serde(default)]
     custom_variables: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_present_id")]
+    post_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    tool_whitelist: Option<Option<Vec<String>>>,
     #[serde(default = "default_status")]
     status: i16,
     #[serde(default)]
     version_no: Option<i32>,
 }
 
+/// 区分字段缺失与显式 null：缺失保留原值，null 表示清空。
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+/// 岗位 id 入参：兼容数字与数字字符串，同时区分缺失与显式 null。
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum IdValue {
+        Number(i64),
+        Text(String),
+    }
+
+    match Option::<IdValue>::deserialize(deserializer)? {
+        None => Ok(Some(None)),
+        Some(IdValue::Number(value)) => Ok(Some(Some(value))),
+        Some(IdValue::Text(value)) if value.trim().is_empty() => Ok(Some(None)),
+        Some(IdValue::Text(value)) => value
+            .parse::<i64>()
+            .map(|value| Some(Some(value)))
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 impl PromptRequest {
     fn into_draft(self) -> PromptDraft {
-        PromptDraft {
-            code: self.code,
-            name: self.name,
-            description: self.description,
-            system_content: self.system_content,
-            user_content: self.user_content,
-            custom_variables: self.custom_variables,
-            status: self.status,
+        self.into_patch().draft
+    }
+
+    fn into_patch(self) -> PromptPatch {
+        let PromptRequest {
+            code,
+            name,
+            description,
+            system_content,
+            user_content,
+            custom_variables,
+            post_id,
+            tool_whitelist,
+            status,
+            version_no: _,
+        } = self;
+        PromptPatch {
+            draft: PromptDraft {
+                code,
+                name,
+                description,
+                system_content,
+                user_content,
+                custom_variables,
+                post_id: post_id.flatten(),
+                tool_whitelist: tool_whitelist.clone().flatten(),
+                status,
+            },
+            post_id,
+            tool_whitelist,
         }
     }
+}
+
+/// 岗位草稿生成入参。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptGenerateRequest {
+    #[serde(deserialize_with = "crate::utils::id_json::deserialize_id")]
+    post_id: i64,
+    #[serde(default)]
+    template_code: Option<String>,
 }
 
 fn default_status() -> i16 {
@@ -137,7 +205,7 @@ pub async fn update(
         .ok_or_else(|| AppError::BadRequest("缺少提示词版本号".into()))?;
     let caller = super::resolve_caller(&state, current.id).await?;
     let prompt = service(&state)
-        .update(&caller, id, version_no, &req.into_draft())
+        .update(&caller, id, version_no, req.into_patch())
         .await?;
     Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
 }
@@ -254,6 +322,39 @@ pub async fn preview(
     }))))
 }
 
+/// 岗位草稿：POST /api/v1/system/prompts/generate
+pub async fn generate(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Json(req): Json<PromptGenerateRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let outcome = service(&state)
+        .generate(&caller, req.post_id, req.template_code.as_deref())
+        .await?;
+    let candidates: Vec<Value> = outcome
+        .candidates
+        .iter()
+        .map(|candidate| {
+            json!({
+                "code": candidate.template.code,
+                "name": candidate.template.name,
+                "summary": candidate.template.summary,
+                "score": candidate.score,
+            })
+        })
+        .collect();
+    Ok(Json(ApiResponse::ok(json!({
+        "post": {
+            "id": crate::utils::id_json::id_text(outcome.post.id),
+            "name": outcome.post.name,
+            "description": outcome.post.description,
+        },
+        "candidates": candidates,
+        "draft": view::prompt_draft_json(&outcome.draft),
+    }))))
+}
+
 /// 显式评测：POST /api/v1/system/prompts/{id}/eval
 ///
 /// 同步调用真实模型；报告归档后供切换默认时做门禁校验。
@@ -288,4 +389,51 @@ pub async fn evals(
     let reports = service(&state).eval_history(&caller, id).await?;
     let data: Vec<Value> = reports.iter().map(view::prompt_eval_json).collect();
     Ok(Json(ApiResponse::ok(json!(data))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(value: Value) -> PromptPatch {
+        serde_json::from_value::<PromptRequest>(value)
+            .unwrap()
+            .into_patch()
+    }
+
+    #[test]
+    fn patch_distinguishes_absent_null_and_value() {
+        let absent = parse(json!({ "name": "助手" }));
+        assert_eq!(absent.post_id, None, "缺失表示保留原值");
+        assert_eq!(absent.tool_whitelist, None);
+        assert_eq!(absent.draft.post_id, None);
+
+        let cleared = parse(json!({ "name": "助手", "postId": null, "toolWhitelist": null }));
+        assert_eq!(cleared.post_id, Some(None), "显式 null 表示清空");
+        assert_eq!(cleared.tool_whitelist, Some(None));
+        assert_eq!(cleared.draft.post_id, None);
+
+        let set = parse(json!({
+            "name": "助手",
+            "postId": 9,
+            "toolWhitelist": ["user.*"]
+        }));
+        assert_eq!(set.post_id, Some(Some(9)));
+        assert_eq!(set.tool_whitelist, Some(Some(vec!["user.*".to_string()])));
+        assert_eq!(set.draft.post_id, Some(9));
+        assert_eq!(set.draft.tool_whitelist, Some(vec!["user.*".to_string()]));
+
+        let empty = parse(json!({ "name": "助手", "toolWhitelist": [] }));
+        assert_eq!(empty.tool_whitelist, Some(Some(Vec::new())));
+
+        let text_id = parse(json!({ "name": "助手", "postId": "9" }));
+        assert_eq!(text_id.post_id, Some(Some(9)), "雪花 id 兼容字符串");
+    }
+
+    #[test]
+    fn generate_request_accepts_text_id() {
+        let request: PromptGenerateRequest =
+            serde_json::from_value(json!({ "postId": "9" })).unwrap();
+        assert_eq!(request.post_id, 9);
+    }
 }

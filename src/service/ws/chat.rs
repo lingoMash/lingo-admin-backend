@@ -387,7 +387,7 @@ impl ChatSession {
         let limits = llm_chat::run_limits(&self.state.config.llm);
         let worker_id = format!("ws-{}", self.user_id);
         let lease_seconds = self.state.config.llm.worker.lease_seconds;
-        // 提示词：默认提示词渲染 system / user，run 固化版本锚点，worker 恢复不漂移
+        // 提示词：岗位提示词优先，其次全局默认；run 固化版本锚点，worker 恢复不漂移
         let runtime = PromptRuntime::new(
             self.state.repos.prompts.as_ref(),
             self.state.repos.users.as_ref(),
@@ -395,7 +395,7 @@ impl ChatSession {
             self.state.repos.posts.as_ref(),
             &self.state.config.llm.system_prompt,
         );
-        let rendered = match runtime.resolve_default(self.user_id).await {
+        let rendered = match runtime.resolve_for_user(self.user_id).await {
             Ok(rendered) => rendered,
             Err(error) => {
                 tracing::warn!(error = %error, user_id = self.user_id, "提示词渲染失败，回退配置");

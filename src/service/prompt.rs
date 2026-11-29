@@ -23,6 +23,15 @@ use crate::domain::{
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 
+/// 岗位草稿最多返回的候选模板数。
+const TEMPLATE_CANDIDATE_LIMIT: usize = 3;
+
+/// 工具白名单条目上限。
+const TOOL_WHITELIST_MAX: usize = 64;
+
+/// 单个白名单条目长度上限。
+const TOOL_WHITELIST_ENTRY_MAX_CHARS: usize = 64;
+
 /// 管理端服务依赖。
 pub struct PromptService<'a> {
     prompts: &'a dyn PromptRepository,
@@ -80,6 +89,9 @@ impl<'a> PromptService<'a> {
     ) -> Result<Prompt, AppError> {
         ensure_tool(caller, self.tools, "prompt.create").await?;
         let draft = normalize(draft, true)?;
+        self.validate_post_and_whitelist(&draft).await?;
+        self.ensure_post_slot(draft.post_id, draft.status, None)
+            .await?;
         let code = draft
             .code
             .clone()
@@ -90,16 +102,120 @@ impl<'a> PromptService<'a> {
         Ok(self.prompts.create(&draft, Some(caller.user_id)).await?)
     }
 
+    /// 由岗位说明生成提示词草稿：只返回候选与草稿，不落库。
+    pub async fn generate(
+        &self,
+        caller: &CallerContext,
+        post_id: i64,
+        template_code: Option<&str>,
+    ) -> Result<GenerateOutcome, AppError> {
+        ensure_tool(caller, self.tools, "prompt.create").await?;
+        let post = self
+            .posts
+            .find(post_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("岗位不存在".into()))?;
+        let candidates = crate::service::agent_template::candidates(
+            &post.name,
+            &post.description,
+            TEMPLATE_CANDIDATE_LIMIT,
+        );
+        let selected = match template_code.map(str::trim).filter(|code| !code.is_empty()) {
+            Some(code) => Some(
+                candidates
+                    .iter()
+                    .find(|candidate| candidate.template.code == code)
+                    .cloned()
+                    .ok_or_else(|| AppError::BadRequest("模板不存在或与岗位不匹配".into()))?,
+            ),
+            None => candidates.first().cloned(),
+        };
+        let draft = crate::service::agent_template::compose_draft(&post, selected.as_ref());
+        Ok(GenerateOutcome {
+            post,
+            candidates,
+            draft,
+        })
+    }
+
+    /// 岗位存在性与白名单工具存在性校验。
+    async fn validate_post_and_whitelist(&self, draft: &PromptDraft) -> Result<(), AppError> {
+        if let Some(post_id) = draft.post_id
+            && self.posts.find(post_id).await?.is_none()
+        {
+            return Err(AppError::BadRequest("绑定岗位不存在".into()));
+        }
+        let Some(entries) = draft.tool_whitelist.as_deref() else {
+            return Ok(());
+        };
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let registered = self.tools.list_registered().await?;
+        for entry in entries {
+            let exists = match entry.strip_suffix(".*") {
+                Some(group) => {
+                    let prefix = format!("{group}.");
+                    registered.iter().any(|tool| tool.name.starts_with(&prefix))
+                }
+                None => registered.iter().any(|tool| tool.name == *entry),
+            };
+            if !exists {
+                return Err(AppError::BadRequest(format!(
+                    "工具白名单条目 {entry} 不存在"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 一个岗位同时只允许一条启用中的提示词。
+    async fn ensure_post_slot(
+        &self,
+        post_id: Option<i64>,
+        status: i16,
+        exclude_id: Option<i64>,
+    ) -> Result<(), AppError> {
+        let (Some(post_id), 1) = (post_id, status) else {
+            return Ok(());
+        };
+        if let Some(existing) = self.prompts.find_for_post(post_id).await?
+            && Some(existing.id) != exclude_id
+        {
+            return Err(AppError::Conflict(format!(
+                "该岗位已绑定启用中的提示词「{}」",
+                existing.name
+            )));
+        }
+        Ok(())
+    }
+
     /// 编辑：带版本号乐观锁，生成新版本。
+    ///
+    /// 岗位绑定与工具白名单采用补丁语义：请求未携带时保留原值，
+    /// 避免旧版前端编辑正文时误清岗位绑定。
     pub async fn update(
         &self,
         caller: &CallerContext,
         id: i64,
         version_no: i32,
-        draft: &PromptDraft,
+        patch: PromptPatch,
     ) -> Result<Prompt, AppError> {
         ensure_tool(caller, self.tools, "prompt.update").await?;
-        let draft = normalize(draft, false)?;
+        let existing = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+        let mut draft = patch.draft;
+        draft.post_id = patch.post_id.unwrap_or(existing.post_id);
+        draft.tool_whitelist = patch
+            .tool_whitelist
+            .unwrap_or_else(|| existing.tool_whitelist.clone());
+        let draft = normalize(&draft, false)?;
+        self.validate_post_and_whitelist(&draft).await?;
+        self.ensure_post_slot(draft.post_id, draft.status, Some(id))
+            .await?;
         self.prompts
             .update(id, &draft, version_no, Some(caller.user_id))
             .await?
@@ -133,6 +249,11 @@ impl<'a> PromptService<'a> {
         if prompt.status != 1 {
             return Err(AppError::BadRequest("停用的提示词不能设为默认".into()));
         }
+        if prompt.post_id.is_some() {
+            return Err(AppError::BadRequest(
+                "岗位提示词不能设为全局默认，请直接启用该提示词".into(),
+            ));
+        }
         let warnings = self.check_gate(&prompt).await?;
         let prompt = self
             .prompts
@@ -153,8 +274,14 @@ impl<'a> PromptService<'a> {
         if status != 0 && status != 1 {
             return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
         }
-        if self.prompts.find(id).await?.is_none() {
-            return Err(AppError::NotFound("提示词不存在".into()));
+        let prompt = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+        if status == 1 {
+            self.ensure_post_slot(prompt.post_id, status, Some(id))
+                .await?;
         }
         self.prompts
             .set_status(id, status, Some(caller.user_id))
@@ -277,6 +404,8 @@ impl<'a> PromptService<'a> {
             version_no: Some(prompt.version_no),
             system,
             user,
+            post_id: prompt.post_id,
+            tool_whitelist: prompt.tool_whitelist.clone(),
         };
         Ok((prompt, version, rendered))
     }
@@ -468,40 +597,25 @@ impl<'a> PromptRuntime<'a> {
         }
     }
 
-    /// 新 run：读取当前默认提示词并渲染；没有默认时回退配置。
+    /// 新 run：优先读取调用者岗位的启用提示词，其次全局默认，最后配置兜底。
+    pub async fn resolve_for_user(&self, user_id: i64) -> anyhow::Result<RenderedPrompt> {
+        let user = self.users.find_by_id(user_id).await.ok().flatten();
+        if let Some(post_id) = user.as_ref().and_then(|user| user.post_id)
+            && let Some(prompt) = self.prompts.find_for_post(post_id).await?
+        {
+            let values = self.values_for(user.as_ref()).await;
+            return self.render(&prompt, &values).await;
+        }
+        self.resolve_default(user_id).await
+    }
+
+    /// 新 run：读取全局默认提示词并渲染；没有默认时回退配置。
     pub async fn resolve_default(&self, user_id: i64) -> anyhow::Result<RenderedPrompt> {
         let Some(prompt) = self.prompts.find_default().await? else {
             return Ok(self.fallback());
         };
         let values = self.variable_values(user_id).await;
-        let (system, user) = render_prompt(
-            &prompt.system_content,
-            &prompt.user_content,
-            &prompt.custom_variables,
-            &values,
-        );
-        // 版本锚点必须存在：worker 恢复按此 id 重渲染
-        let version_id = self
-            .prompts
-            .versions(prompt.id)
-            .await?
-            .into_iter()
-            .find(|version| version.version_no == prompt.version_no)
-            .map(|version| version.id);
-        if version_id.is_none() {
-            tracing::warn!(
-                prompt_id = prompt.id,
-                version_no = prompt.version_no,
-                "默认提示词缺少版本快照，本轮不固化版本锚点"
-            );
-        }
-        Ok(RenderedPrompt {
-            version_id,
-            prompt_id: Some(prompt.id),
-            version_no: Some(prompt.version_no),
-            system,
-            user,
-        })
+        self.render(&prompt, &values).await
     }
 
     /// 恢复 run：按版本锚点读取同一快照重渲染；缺失时回退配置。
@@ -526,6 +640,8 @@ impl<'a> PromptRuntime<'a> {
             version_no: Some(version.version_no),
             system,
             user,
+            post_id: version.snapshot.post_id,
+            tool_whitelist: version.snapshot.tool_whitelist.clone(),
         }))
     }
 
@@ -534,13 +650,57 @@ impl<'a> PromptRuntime<'a> {
         RenderedPrompt::fallback(self.fallback_system.trim().to_string())
     }
 
+    /// 渲染指定提示词，并固化当前版本锚点。
+    async fn render(
+        &self,
+        prompt: &crate::domain::Prompt,
+        values: &VariableValues,
+    ) -> anyhow::Result<RenderedPrompt> {
+        let (system, user) = render_prompt(
+            &prompt.system_content,
+            &prompt.user_content,
+            &prompt.custom_variables,
+            values,
+        );
+        // 版本锚点必须存在：worker 恢复按此 id 重渲染
+        let version_id = self
+            .prompts
+            .versions(prompt.id)
+            .await?
+            .into_iter()
+            .find(|version| version.version_no == prompt.version_no)
+            .map(|version| version.id);
+        if version_id.is_none() {
+            tracing::warn!(
+                prompt_id = prompt.id,
+                version_no = prompt.version_no,
+                "提示词缺少版本快照，本轮不固化版本锚点"
+            );
+        }
+        Ok(RenderedPrompt {
+            version_id,
+            prompt_id: Some(prompt.id),
+            version_no: Some(prompt.version_no),
+            system,
+            user,
+            post_id: prompt.post_id,
+            tool_whitelist: prompt.tool_whitelist.clone(),
+        })
+    }
+
     /// 调用者身份对应的变量值；读取失败按空值降级，并记录 debug 便于排查。
     async fn variable_values(&self, user_id: i64) -> VariableValues {
         let user = self.users.find_by_id(user_id).await.ok().flatten();
+        self.values_for(user.as_ref()).await
+    }
+
+    /// 已取得用户时的变量值装载。
+    async fn values_for(&self, user: Option<&crate::domain::User>) -> VariableValues {
         let Some(user) = user else {
-            tracing::debug!(user_id, "提示词变量缺失用户信息，按空串替换");
+            tracing::debug!("提示词变量缺失用户信息，按空串替换");
             return VariableValues::new("", "", "", "", Utc::now());
         };
+        let user_id = user.id;
         let dept_name = match self.depts.find(user.dept_id).await.ok().flatten() {
             Some(dept) => dept.name,
             None => {
@@ -570,6 +730,28 @@ impl<'a> PromptRuntime<'a> {
             Utc::now(),
         )
     }
+}
+
+/// 编辑补丁：区分「未携带」「显式清空」「设置新值」。
+#[derive(Debug, Clone)]
+pub struct PromptPatch {
+    /// 其余字段的完整草稿
+    pub draft: PromptDraft,
+    /// None 保留原值；Some(None) 清空；Some(Some(id)) 绑定岗位
+    pub post_id: Option<Option<i64>>,
+    /// None 保留原值；Some(None) 不限制；Some(Some(list)) 设置白名单
+    pub tool_whitelist: Option<Option<Vec<String>>>,
+}
+
+/// 岗位草稿生成结果：候选模板与可编辑草稿。
+#[derive(Debug, Clone)]
+pub struct GenerateOutcome {
+    /// 来源岗位
+    pub post: crate::domain::Post,
+    /// 匹配到的候选模板
+    pub candidates: Vec<crate::service::agent_template::TemplateCandidate>,
+    /// 确定性装配出的草稿，未落库
+    pub draft: PromptDraft,
 }
 
 /// 预览结果。
@@ -670,6 +852,11 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
         .collect();
     validate_custom_variables(&custom_variables).map_err(AppError::BadRequest)?;
 
+    if draft.post_id.is_some_and(|id| id <= 0) {
+        return Err(AppError::BadRequest("绑定岗位 id 不合法".into()));
+    }
+    let tool_whitelist = normalize_tool_whitelist(draft.tool_whitelist.as_deref())?;
+
     validate_content(
         PromptSection::System,
         &draft.system_content,
@@ -686,8 +873,63 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
         system_content: draft.system_content.clone(),
         user_content: draft.user_content.clone(),
         custom_variables,
+        post_id: draft.post_id,
+        tool_whitelist,
         status: draft.status,
     })
+}
+
+/// 白名单条目：精确工具名或 `group.*`，去空白、去重、限量。
+fn normalize_tool_whitelist(value: Option<&[String]>) -> Result<Option<Vec<String>>, AppError> {
+    let Some(entries) = value else {
+        return Ok(None);
+    };
+    if entries.len() > TOOL_WHITELIST_MAX {
+        return Err(AppError::BadRequest(format!(
+            "工具白名单最多 {TOOL_WHITELIST_MAX} 项"
+        )));
+    }
+    let mut normalized: Vec<String> = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            return Err(AppError::BadRequest("工具白名单条目不能为空".into()));
+        }
+        if entry.chars().count() > TOOL_WHITELIST_ENTRY_MAX_CHARS {
+            return Err(AppError::BadRequest(format!(
+                "工具白名单条目 {entry} 长度不能超过 {TOOL_WHITELIST_ENTRY_MAX_CHARS} 个字符"
+            )));
+        }
+        let valid = match entry.strip_suffix(".*") {
+            Some(group) => valid_tool_identifier(group),
+            None => {
+                let segments: Vec<&str> = entry.split('.').collect();
+                segments.len() >= 2
+                    && segments
+                        .iter()
+                        .all(|segment| valid_tool_identifier(segment))
+            }
+        };
+        if !valid {
+            return Err(AppError::BadRequest(format!(
+                "工具白名单条目 {entry} 不合法：只能是工具名或 group.*"
+            )));
+        }
+        if !normalized.iter().any(|existing| existing == entry) {
+            normalized.push(entry.to_string());
+        }
+    }
+    Ok(Some(normalized))
+}
+
+/// 工具标识段：小写字母开头，仅小写字母、数字与下划线。
+fn valid_tool_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
 #[cfg(test)]
@@ -705,6 +947,8 @@ mod tests {
                 "product_name".to_string(),
                 "LingoMesh".to_string(),
             )]),
+            post_id: None,
+            tool_whitelist: None,
             status: 1,
         }
     }
@@ -743,5 +987,215 @@ mod tests {
         value.code = None;
         assert!(normalize(&value, true).is_err());
         assert!(normalize(&value, false).is_ok());
+    }
+
+    #[test]
+    fn normalizes_post_binding_and_whitelist() {
+        let mut value = draft();
+        value.post_id = Some(9);
+        value.tool_whitelist = Some(vec![
+            " user.* ".to_string(),
+            "user.list".to_string(),
+            "user.*".to_string(),
+        ]);
+        let normalized = normalize(&value, true).unwrap();
+        assert_eq!(normalized.post_id, Some(9));
+        assert_eq!(
+            normalized.tool_whitelist,
+            Some(vec!["user.*".to_string(), "user.list".to_string()]),
+            "条目去空白并按首次出现去重"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_post_binding_and_whitelist() {
+        let mut value = draft();
+        value.post_id = Some(0);
+        assert!(normalize(&value, true).is_err());
+
+        for entry in ["", "User.list", "user.*.x", "*", "user"] {
+            let mut value = draft();
+            value.tool_whitelist = Some(vec![entry.to_string()]);
+            assert!(normalize(&value, true).is_err(), "条目 {entry} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn accepts_empty_whitelist_as_no_tools() {
+        let mut value = draft();
+        value.tool_whitelist = Some(Vec::new());
+        assert_eq!(
+            normalize(&value, true).unwrap().tool_whitelist,
+            Some(Vec::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::infra::db::{PgStore, test_db};
+
+    fn draft(code: &str) -> PromptDraft {
+        PromptDraft {
+            code: Some(code.to_string()),
+            name: "解析测试提示词".to_string(),
+            description: None,
+            system_content: "你是测试助手".to_string(),
+            user_content: String::new(),
+            custom_variables: BTreeMap::new(),
+            post_id: None,
+            tool_whitelist: None,
+            status: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn generates_draft_from_post_description() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let post_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_post (id, name, description, sort, status)
+             VALUES ($1, $2, $3, 0, 1)",
+        )
+        .bind(post_id)
+        .bind(format!("系统管理员{post_id}"))
+        .bind("负责账号、角色、部门与操作日志的日常管理，处理工单并保证 SLA。")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let caller = CallerContext {
+            user_id: 1,
+            dept_id: None,
+            is_super: true,
+            scope: crate::domain::ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let service = PromptService::new(
+            &store,
+            &store,
+            &store,
+            &store,
+            &store,
+            crate::config::LlmEvalConfig::default(),
+        );
+        let outcome = service.generate(&caller, post_id, None).await.unwrap();
+        assert_eq!(outcome.post.id, post_id);
+        assert!(!outcome.candidates.is_empty(), "岗位说明应命中模板");
+        assert_eq!(outcome.draft.post_id, Some(post_id));
+        assert_eq!(outcome.draft.status, 0, "草稿默认停用");
+        assert!(outcome.draft.system_content.contains("系统管理员"));
+        assert!(
+            outcome
+                .draft
+                .tool_whitelist
+                .as_ref()
+                .unwrap()
+                .contains(&"user.list".to_string()),
+            "模板应给出只读工具建议"
+        );
+
+        sqlx::query("DELETE FROM sys_post WHERE id = $1")
+            .bind(post_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolves_post_prompt_before_global_default_and_keeps_anchor() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let user_id = test_db::user_with_tools(&pool, &ids, &["user.list"]).await;
+
+        // 清空默认项，避免部分唯一索引冲突
+        sqlx::query("UPDATE sys_prompt SET is_default = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let post_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_post (id, name, description, sort, status)
+             VALUES ($1, $2, $3, 0, 1)",
+        )
+        .bind(post_id)
+        .bind(format!("解析测试岗位{post_id}"))
+        .bind("负责账号与权限管理")
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sys_user SET post_id = $1 WHERE id = $2")
+            .bind(post_id)
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut global = draft(&format!("pg_global_{post_id}"));
+        global.status = 1;
+        let global = PromptRepository::create(&store, &global, Some(1))
+            .await
+            .unwrap();
+        let global = store
+            .set_default(global.id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut bound = draft(&format!("pg_bound_{post_id}"));
+        bound.post_id = Some(post_id);
+        bound.status = 1;
+        bound.system_content = "你是岗位测试助手".to_string();
+        bound.tool_whitelist = Some(vec!["user.*".to_string()]);
+        let bound = PromptRepository::create(&store, &bound, Some(1))
+            .await
+            .unwrap();
+
+        let runtime = PromptRuntime::new(&store, &store, &store, &store, "配置兜底");
+        let rendered = runtime.resolve_for_user(user_id).await.unwrap();
+        assert_eq!(rendered.post_id, Some(post_id), "岗位提示词优先");
+        assert_eq!(rendered.tool_whitelist, Some(vec!["user.*".to_string()]));
+        assert_eq!(rendered.system, "你是岗位测试助手");
+
+        let version_id = rendered.version_id.unwrap();
+        let restored = runtime
+            .resolve_version(version_id, user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.post_id, Some(post_id), "恢复时岗位锚点不丢失");
+        assert_eq!(restored.tool_whitelist, Some(vec!["user.*".to_string()]));
+
+        // 解除岗位绑定后回退全局默认
+        sqlx::query("UPDATE sys_user SET post_id = NULL WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fallback = runtime.resolve_for_user(user_id).await.unwrap();
+        assert_eq!(fallback.post_id, None);
+        assert_eq!(fallback.prompt_id, Some(global.id));
+
+        PromptRepository::delete(&store, bound.id, Some(1))
+            .await
+            .unwrap();
+        PromptRepository::delete(&store, global.id, Some(1))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sys_post WHERE id = $1")
+            .bind(post_id)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

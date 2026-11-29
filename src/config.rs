@@ -404,6 +404,8 @@ pub struct LlmConfig {
     ///
     /// 默认关闭：高危工具不进入模型可见列表，即使模型拼出名字也不会执行。
     pub expose_high_risk: bool,
+    /// 是否对所有会话启用工具渐进披露；岗位 Agent 会话始终启用
+    pub progressive_tools: bool,
     /// 单个工具执行超时（秒）：必须小于模型调用总超时
     pub tool_timeout_seconds: u64,
     /// 单个工具结果回填的字节上限，超出按字符边界截断
@@ -449,6 +451,7 @@ impl Default for LlmConfig {
             max_tool_calls: 48,
             max_total_tokens: 200_000,
             expose_high_risk: false,
+            progressive_tools: false,
             tool_timeout_seconds: 20,
             tool_result_max_bytes: 16 * 1024,
             tool_result_max_tokens: 4000,

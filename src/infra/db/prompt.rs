@@ -20,6 +20,8 @@ struct PromptRow {
     system_content: String,
     user_content: String,
     custom_variables: Json<BTreeMap<String, String>>,
+    post_id: Option<i64>,
+    tool_whitelist: Option<Json<Vec<String>>>,
     status: i16,
     is_default: bool,
     version_no: i32,
@@ -39,6 +41,8 @@ impl From<PromptRow> for Prompt {
             system_content: row.system_content,
             user_content: row.user_content,
             custom_variables: row.custom_variables.0,
+            post_id: row.post_id,
+            tool_whitelist: row.tool_whitelist.map(|value| value.0),
             status: row.status,
             is_default: row.is_default,
             version_no: row.version_no,
@@ -124,8 +128,8 @@ impl From<EvalRow> for PromptEvalReport {
 
 macro_rules! prompt_columns {
     () => {
-        "id, code, name, description, system_content, user_content, custom_variables, status,
-         is_default, version_no, created_by, updated_by, created_at, updated_at"
+        "id, code, name, description, system_content, user_content, custom_variables, post_id,
+         tool_whitelist, status, is_default, version_no, created_by, updated_by, created_at, updated_at"
     };
 }
 
@@ -216,8 +220,24 @@ impl PromptRepository for PgStore {
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "SELECT ",
             prompt_columns!(),
-            " FROM sys_prompt WHERE is_default AND status = 1 ORDER BY updated_at DESC LIMIT 1"
+            " FROM sys_prompt
+             WHERE is_default AND status = 1 AND post_id IS NULL
+             ORDER BY updated_at DESC LIMIT 1"
         ))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_for_post(&self, post_id: i64) -> anyhow::Result<Option<Prompt>> {
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "SELECT ",
+            prompt_columns!(),
+            " FROM sys_prompt
+             WHERE post_id = $1 AND status = 1
+             ORDER BY updated_at DESC LIMIT 1"
+        ))
+        .bind(post_id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(Into::into))
@@ -233,8 +253,8 @@ impl PromptRepository for PgStore {
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "INSERT INTO sys_prompt
                 (id, code, name, description, system_content, user_content, custom_variables,
-                 status, is_default, version_no, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, 1, $9, $9)
+                 post_id, tool_whitelist, status, is_default, version_no, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, 1, $11, $11)
              RETURNING ",
             prompt_columns!()
         ))
@@ -245,6 +265,8 @@ impl PromptRepository for PgStore {
         .bind(&draft.system_content)
         .bind(&draft.user_content)
         .bind(Json(&draft.custom_variables))
+        .bind(draft.post_id)
+        .bind(draft.tool_whitelist.as_ref().map(Json))
         .bind(draft.status)
         .bind(operator)
         .fetch_one(&mut *tx)
@@ -277,10 +299,10 @@ impl PromptRepository for PgStore {
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "UPDATE sys_prompt SET
                 name = $2, description = $3, system_content = $4, user_content = $5,
-                custom_variables = $6, status = $7,
-                is_default = CASE WHEN $7 = 1 THEN is_default ELSE false END,
-                version_no = version_no + 1, updated_by = $8, updated_at = now()
-             WHERE id = $1 AND version_no = $9
+                custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
+                is_default = CASE WHEN $9 = 1 THEN is_default ELSE false END,
+                version_no = version_no + 1, updated_by = $10, updated_at = now()
+             WHERE id = $1 AND version_no = $11
              RETURNING ",
             prompt_columns!()
         ))
@@ -290,6 +312,8 @@ impl PromptRepository for PgStore {
         .bind(&draft.system_content)
         .bind(&draft.user_content)
         .bind(Json(&draft.custom_variables))
+        .bind(draft.post_id)
+        .bind(draft.tool_whitelist.as_ref().map(Json))
         .bind(draft.status)
         .bind(operator)
         .bind(expected_version)
@@ -361,7 +385,7 @@ impl PromptRepository for PgStore {
             .await?;
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "UPDATE sys_prompt SET is_default = true, updated_by = $2, updated_at = now()
-             WHERE id = $1 AND status = 1
+             WHERE id = $1 AND status = 1 AND post_id IS NULL
              RETURNING ",
             prompt_columns!()
         ))
@@ -448,9 +472,9 @@ impl PromptRepository for PgStore {
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "UPDATE sys_prompt SET
                 name = $2, description = $3, system_content = $4, user_content = $5,
-                custom_variables = $6, status = $7,
-                is_default = CASE WHEN $7 = 1 THEN is_default ELSE false END,
-                version_no = version_no + 1, updated_by = $8, updated_at = now()
+                custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
+                is_default = CASE WHEN $9 = 1 THEN is_default ELSE false END,
+                version_no = version_no + 1, updated_by = $10, updated_at = now()
              WHERE id = $1
              RETURNING ",
             prompt_columns!()
@@ -461,6 +485,8 @@ impl PromptRepository for PgStore {
         .bind(&snapshot.system_content)
         .bind(&snapshot.user_content)
         .bind(Json(&snapshot.custom_variables))
+        .bind(snapshot.post_id)
+        .bind(snapshot.tool_whitelist.as_ref().map(Json))
         .bind(snapshot.status)
         .bind(operator)
         .fetch_optional(&mut *tx)
@@ -577,6 +603,8 @@ mod pg_tests {
                 "product_name".to_string(),
                 "LingoMesh".to_string(),
             )]),
+            post_id: None,
+            tool_whitelist: None,
             status: 1,
         }
     }
@@ -683,6 +711,56 @@ mod pg_tests {
 
         store.delete(first.id, Some(1)).await.unwrap();
         store.delete(second.id, Some(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_bound_prompt_is_unique_and_resolves() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let post_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_post (id, name, description, sort, status)
+             VALUES ($1, $2, $3, 0, 1)",
+        )
+        .bind(post_id)
+        .bind(format!("集成测试岗位{post_id}"))
+        .bind("负责账号、角色与日志管理")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut first = draft(&format!("pg_post_a_{post_id}"));
+        first.post_id = Some(post_id);
+        first.status = 1;
+        first.tool_whitelist = Some(vec!["user.*".to_string()]);
+        let created = store.create(&first, Some(1)).await.unwrap();
+        assert_eq!(created.post_id, Some(post_id));
+        assert_eq!(created.tool_whitelist, Some(vec!["user.*".to_string()]));
+
+        let found = store.find_for_post(post_id).await.unwrap().unwrap();
+        assert_eq!(found.id, created.id);
+        let version = store.versions(created.id).await.unwrap().remove(0);
+        assert_eq!(version.snapshot.post_id, Some(post_id));
+        assert_eq!(
+            version.snapshot.tool_whitelist,
+            Some(vec!["user.*".to_string()])
+        );
+
+        // 同一岗位第二条启用项由唯一部分索引拒绝
+        let mut second = draft(&format!("pg_post_b_{post_id}"));
+        second.post_id = Some(post_id);
+        second.status = 1;
+        assert!(store.create(&second, Some(1)).await.is_err());
+
+        store.delete(created.id, Some(1)).await.unwrap();
+        sqlx::query("DELETE FROM sys_post WHERE id = $1")
+            .bind(post_id)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

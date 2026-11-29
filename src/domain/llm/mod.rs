@@ -49,4 +49,7 @@ pub use run::{
 pub use run_repo::{
     NewRun, RecoveredRun, RunRecord, RunRepository, StepInput, StoredStep, rebuild_from_steps,
 };
-pub use tool::{RiskPolicy, ToolDef, ToolRisk, classify_risk, exposed_tools};
+pub use tool::{
+    RiskPolicy, ToolDef, ToolRisk, build_tool_hint, classify_risk, exposed_tools, tool_group,
+    tool_group_label,
+};

@@ -27,7 +27,7 @@ use crate::service::access::CallerContext;
 use crate::service::llm::context;
 use crate::service::llm::conversation::summarize_title;
 use crate::service::llm::memory::{MemoryInjection, MemoryPort};
-use crate::service::llm::tool_bridge::ToolPort;
+use crate::service::llm::tool_bridge::{ToolPort, ToolSurface};
 
 /// 工具尚未接入时的回填文案：让模型知道本轮无法得到工具结果。
 const TOOL_UNAVAILABLE: &str = "工具执行尚未接入，本轮不可用。请直接说明当前无法完成该操作。";
@@ -283,25 +283,28 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 let working_state = job
                     .working_state_enabled
                     .then(|| render_working_state(&job, &state));
-                let exposed = match job.bridge.as_ref() {
-                    Some(bridge) => match bridge.exposed().await {
-                        Ok(tools) => tools,
+                let surface = match job.bridge.as_ref() {
+                    Some(bridge) => match bridge.surface().await {
+                        Ok(surface) => surface,
                         Err(error) => {
                             tracing::warn!(
                                 error = %error,
                                 run_id = job.run_id,
                                 "工具暴露集合读取失败，本轮按无工具继续"
                             );
-                            Vec::new()
+                            ToolSurface::default()
                         }
                     },
-                    None => Vec::new(),
+                    None => ToolSurface::default(),
                 };
+                let exposed = surface.defs;
+                let tool_hint = surface.hint;
                 let built = match context::ContextBuilder::new(job.repo.as_ref())
                     .build(context::ContextInput {
                         conversation_id: job.conversation_id,
                         token_budget: job.context_token_budget,
                         system_prompt: &job.system_prompt,
+                        tool_hint: tool_hint.as_deref(),
                         user_prompt: job.user_prompt.as_deref(),
                         prompt_version: job.prompt_version,
                         retry: state.retry_requested(),
@@ -831,7 +834,7 @@ mod tests {
     use crate::domain::llm::{ChatRequest, Conversation, ConversationMessage, ToolDef};
     use crate::domain::scope::ScopeCondition;
     use crate::service::access::CallerContext;
-    use crate::service::llm::tool_bridge::ToolPort;
+    use crate::service::llm::tool_bridge::{ToolPort, ToolSurface};
 
     /// 固定事件流的模型桩；记录调用次数并可在第 N 次返回工具调用。
     struct StubModel {
@@ -1341,12 +1344,17 @@ mod tests {
 
         #[async_trait]
         impl ToolPort for StubPort {
-            async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
-                Ok(vec![ToolDef {
+            async fn surface(&self) -> anyhow::Result<ToolSurface> {
+                let defs = vec![ToolDef {
                     name: "user.list".to_string(),
                     description: "用户列表".to_string(),
                     input_schema: json!({ "type": "object" }),
-                }])
+                }];
+                Ok(ToolSurface {
+                    candidates: defs.clone(),
+                    defs,
+                    hint: None,
+                })
             }
 
             async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult> {

@@ -209,6 +209,8 @@ pub fn prompt_summary_json(prompt: &Prompt) -> Value {
         "systemSummary": summarize(&prompt.system_content),
         "userSummary": summarize(&prompt.user_content),
         "customVariableCount": prompt.custom_variables.len(),
+        "postId": id_json::opt_id_text(prompt.post_id),
+        "toolWhitelist": prompt.tool_whitelist,
         "status": prompt.status,
         "isDefault": prompt.is_default,
         "versionNo": prompt.version_no,
@@ -228,6 +230,8 @@ pub fn prompt_json(prompt: &Prompt) -> Value {
         "systemContent": prompt.system_content,
         "userContent": prompt.user_content,
         "customVariables": prompt.custom_variables,
+        "postId": id_json::opt_id_text(prompt.post_id),
+        "toolWhitelist": prompt.tool_whitelist,
         "status": prompt.status,
         "isDefault": prompt.is_default,
         "versionNo": prompt.version_no,
@@ -235,6 +239,21 @@ pub fn prompt_json(prompt: &Prompt) -> Value {
         "updatedBy": id_json::opt_id_text(prompt.updated_by),
         "createdAt": unix_millis(prompt.created_at),
         "updatedAt": unix_millis(prompt.updated_at),
+    })
+}
+
+/// 提示词草稿 JSON：与新增 / 编辑入参同构，供前端直接回填。
+pub fn prompt_draft_json(draft: &crate::domain::PromptDraft) -> Value {
+    json!({
+        "code": draft.code,
+        "name": draft.name,
+        "description": draft.description,
+        "systemContent": draft.system_content,
+        "userContent": draft.user_content,
+        "customVariables": draft.custom_variables,
+        "postId": id_json::opt_id_text(draft.post_id),
+        "toolWhitelist": draft.tool_whitelist,
+        "status": draft.status,
     })
 }
 

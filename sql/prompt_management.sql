@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS public.sys_prompt (
     system_content    text         NOT NULL DEFAULT '',
     user_content      text         NOT NULL DEFAULT '',
     custom_variables  jsonb        NOT NULL DEFAULT '{}'::jsonb,
+    post_id           bigint,
+    tool_whitelist    jsonb,
     status            smallint     NOT NULL DEFAULT 1,
     is_default        boolean      NOT NULL DEFAULT false,
     version_no        integer      NOT NULL DEFAULT 1,
@@ -27,9 +29,21 @@ COMMENT ON COLUMN public.sys_prompt.status IS '1 启用 / 0 停用';
 COMMENT ON COLUMN public.sys_prompt.is_default IS '同一条启用中的默认提示词；唯一部分索引兜底';
 COMMENT ON COLUMN public.sys_prompt.version_no IS '当前版本号，与 sys_prompt_history.version_no 对齐';
 
+-- 岗位绑定与工具白名单：存量库增量补齐
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS post_id bigint;
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS tool_whitelist jsonb;
+
+COMMENT ON COLUMN public.sys_prompt.post_id IS '绑定岗位；为空表示全局提示词';
+COMMENT ON COLUMN public.sys_prompt.tool_whitelist IS '工具白名单数组；为空表示不限制，空数组表示无工具';
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sys_prompt_default
     ON public.sys_prompt ((is_default))
     WHERE is_default AND status = 1;
+
+-- 一个岗位同时只允许一条启用中的提示词
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sys_prompt_post
+    ON public.sys_prompt (post_id)
+    WHERE post_id IS NOT NULL AND status = 1;
 
 -- 版本历史表：快照中已有则直接复用；缺失的旧库按同一结构补齐
 CREATE TABLE IF NOT EXISTS public.sys_prompt_history (

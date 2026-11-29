@@ -1,4 +1,5 @@
 pub mod access;
+pub mod agent_template;
 pub mod audit;
 pub mod captcha;
 pub mod config;

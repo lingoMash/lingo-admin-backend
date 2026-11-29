@@ -23,7 +23,7 @@ use crate::domain::scope::ScopeCondition;
 use crate::service::access::CallerContext;
 use crate::service::llm::memory::{MemoryInjection, MemoryPort};
 use crate::service::llm::runner::{RunEvent, RunJob, RunOutcome, RunSink, run};
-use crate::service::llm::tool_bridge::ToolPort;
+use crate::service::llm::tool_bridge::{ToolPort, ToolSurface};
 
 #[derive(Debug, Deserialize)]
 struct GoldenFile {
@@ -209,8 +209,13 @@ struct EvalToolPort;
 
 #[async_trait]
 impl ToolPort for EvalToolPort {
-    async fn exposed(&self) -> anyhow::Result<Vec<ToolDef>> {
-        Ok(tool_defs())
+    async fn surface(&self) -> anyhow::Result<ToolSurface> {
+        let defs = tool_defs();
+        Ok(ToolSurface {
+            candidates: defs.clone(),
+            defs,
+            hint: None,
+        })
     }
 
     async fn execute(&self, calls: &[ToolCall]) -> Vec<ToolResult> {

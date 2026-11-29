@@ -173,15 +173,18 @@ pub fn is_relevant_completion(intent: &IntentHint, completion: &Completion) -> R
 ///
 /// 上下文策略始终存在，保证记忆、摘要、工作记忆在任何一轮都被当作数据；
 /// 工具声明只在有工具时追加，避免用不到的规则占用上下文。
-pub fn compose_system_prompt(base: &str, has_tools: bool) -> String {
+pub fn compose_system_prompt(base: &str, has_tools: bool, tool_hint: Option<&str>) -> String {
     let base = base.trim();
-    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
     if !base.is_empty() {
         parts.push(base);
     }
     parts.push(CONTEXT_DATA_POLICY);
     if has_tools {
         parts.push(TOOL_DATA_SAFETY_NOTICE);
+    }
+    if let Some(hint) = tool_hint.filter(|hint| !hint.trim().is_empty()) {
+        parts.push(hint.trim());
     }
     parts.join("\n\n")
 }
@@ -382,16 +385,16 @@ mod tests {
 
     #[test]
     fn system_prompt_appends_context_policy_and_tool_notice() {
-        let base_only = compose_system_prompt("  你是助手 ", false);
+        let base_only = compose_system_prompt("  你是助手 ", false, None);
         assert!(base_only.starts_with("你是助手\n\n"));
         assert!(base_only.ends_with(CONTEXT_DATA_POLICY));
 
-        let with_tools = compose_system_prompt("你是助手", true);
+        let with_tools = compose_system_prompt("你是助手", true, None);
         assert!(with_tools.starts_with("你是助手\n\n"));
         assert!(with_tools.contains(CONTEXT_DATA_POLICY));
         assert!(with_tools.ends_with(TOOL_DATA_SAFETY_NOTICE));
 
-        let empty = compose_system_prompt("   ", true);
+        let empty = compose_system_prompt("   ", true, None);
         assert!(empty.starts_with(CONTEXT_DATA_POLICY));
         assert!(empty.ends_with(TOOL_DATA_SAFETY_NOTICE));
     }

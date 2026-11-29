@@ -128,13 +128,17 @@ impl RunAssembler {
         let memory_port: Option<Arc<dyn MemoryPort>> =
             memory.clone().map(|memory| memory as Arc<dyn MemoryPort>);
 
+        // 岗位 Agent 始终启用渐进披露；全局默认助手由配置决定
+        let progressive = rendered.post_id.is_some() || config.progressive_tools;
         let mut bridge = ToolBridge::new(
             self.deps.tools.clone(),
             self.deps.invoker.clone(),
             caller.clone(),
             policy::risk_policy(config),
             policy::tool_limits(config),
-        );
+        )
+        .with_whitelist(rendered.tool_whitelist.clone())
+        .with_progressive(progressive);
         if let Some(writer) = memory.map(|memory| memory as Arc<dyn MemoryWriter>) {
             bridge = bridge.with_memory(writer);
         }
@@ -549,6 +553,8 @@ mod tests {
             version_no: Some(2),
             system: "你是小凌".to_string(),
             user: Some("按表格回答".to_string()),
+            post_id: Some(5),
+            tool_whitelist: Some(vec!["user.*".to_string()]),
         });
         let job = assembler(false).assemble(value);
         assert_eq!(job.system_prompt, "你是小凌");
@@ -559,7 +565,14 @@ mod tests {
     #[tokio::test]
     async fn memory_toggle_controls_port_and_tool() {
         let disabled = assembler(false).assemble(input(conversation("会话")));
-        let exposed = disabled.bridge.as_ref().unwrap().exposed().await.unwrap();
+        let exposed = disabled
+            .bridge
+            .as_ref()
+            .unwrap()
+            .surface()
+            .await
+            .unwrap()
+            .defs;
         assert!(
             !exposed.iter().any(|def| def.name == "memory.save"),
             "记忆关闭时不暴露内置工具"
@@ -567,7 +580,14 @@ mod tests {
 
         let enabled = assembler(true).assemble(input(conversation("会话")));
         assert!(enabled.memory.is_some(), "记忆开启时注入端口");
-        let exposed = enabled.bridge.as_ref().unwrap().exposed().await.unwrap();
+        let exposed = enabled
+            .bridge
+            .as_ref()
+            .unwrap()
+            .surface()
+            .await
+            .unwrap()
+            .defs;
         assert!(
             exposed.iter().any(|def| def.name == "memory.save"),
             "记忆开启时应暴露内置工具"
