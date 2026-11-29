@@ -228,6 +228,17 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
             }
             NextAction::RetryWithPrompt => state.begin_retry(),
             NextAction::ExecuteTools(calls) => {
+                // 空名调用已在决策层忽略；这里只记录一次，便于定位模型 / 适配器噪声
+                if let Some(completion) = state.completion() {
+                    let ignored = completion
+                        .tool_calls
+                        .iter()
+                        .filter(|call| call.name.trim().is_empty())
+                        .count();
+                    if ignored > 0 {
+                        tracing::warn!(run_id = job.run_id, ignored, "忽略空名工具调用");
+                    }
+                }
                 let results = match job.bridge.as_ref() {
                     Some(bridge) => {
                         let step_span = observability::step_span(
@@ -562,6 +573,11 @@ pub async fn stream_with_tracking(
                 sink.emit(RunEvent::Reasoning { text });
             }
             ChatEvent::ToolCall(call) => {
+                // 空名调用是模型 / 适配器噪声：不进补全、不投递前端、不参与后续决策
+                if call.name.trim().is_empty() {
+                    tracing::warn!(tool_id = %call.id, "忽略空名工具调用");
+                    continue;
+                }
                 mark_first_token(&mut first_token_ms, started);
                 sink.emit(RunEvent::ToolCall { call: call.clone() });
                 completion.tool_calls.push(call);
@@ -1175,6 +1191,37 @@ mod tests {
         assert_eq!(
             sink.events.lock().unwrap().as_slice(),
             ["reasoning", "tool_call"]
+        );
+    }
+
+    #[tokio::test]
+    async fn drops_empty_name_tool_calls() {
+        let sink = RecordingSink::default();
+        let stream: ChatEventStream = Box::pin(stream::iter(vec![
+            Ok(ChatEvent::ToolCall(ToolCall {
+                id: "call-1".to_string(),
+                name: "user.list".to_string(),
+                arguments: json!({ "page": 1 }),
+            })),
+            Ok(ChatEvent::ToolCall(ToolCall {
+                id: "call_0".to_string(),
+                name: String::new(),
+                arguments: json!({}),
+            })),
+            Ok(end("tool_calls")),
+        ]));
+
+        let outcome = stream_with_tracking(stream, &sink, Instant::now())
+            .await
+            .unwrap();
+        let completion = outcome.completion;
+
+        assert_eq!(completion.tool_calls.len(), 1, "空名调用不得进入补全");
+        assert_eq!(completion.tool_calls[0].id, "call-1");
+        assert_eq!(
+            sink.events.lock().unwrap().as_slice(),
+            ["tool_call"],
+            "空名调用不得投递前端"
         );
     }
 

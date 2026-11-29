@@ -81,7 +81,14 @@ const SUMMARY_MESSAGE_LIMIT: usize = 6;
 /// 摘要中单条消息的最大字符数
 const SUMMARY_SNIPPET_CHARS: usize = 60;
 
-/// 估算消息列表的 token：CJK 按一字一 token，其余按四字符一 token。
+/// 非 CJK 文本的估算比例：JSON / 工具 schema 的标点与引号更碎，按三字符一 token 保守估算。
+const LATIN_CHARS_PER_TOKEN: i64 = 3;
+/// 估算安全系数的分子：原始估算上浮 25%，覆盖消息角色、工具包装与特殊 token。
+const TOKEN_ESTIMATE_SAFETY_NUM: i64 = 5;
+/// 估算安全系数的分母。
+const TOKEN_ESTIMATE_SAFETY_DEN: i64 = 4;
+
+/// 估算消息列表的 token：按 [`estimate_text_tokens`] 的保守口径逐条累加。
 pub fn estimate_tokens(messages: &[ChatMessage]) -> i64 {
     messages
         .iter()
@@ -90,6 +97,9 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> i64 {
 }
 
 /// 估算单段文本的 token。
+///
+/// 保守口径：CJK 按一字一 token，其余按三字符一 token，结果再上浮 25%
+/// （计划要求的 1.2–1.3 安全系数）；真实用量仍以 provider 返回为准。
 pub fn estimate_text_tokens(text: &str) -> i64 {
     let mut cjk = 0i64;
     let mut other = 0i64;
@@ -100,7 +110,8 @@ pub fn estimate_text_tokens(text: &str) -> i64 {
             other += 1;
         }
     }
-    cjk + (other + 3) / 4
+    let raw = cjk + (other + LATIN_CHARS_PER_TOKEN - 1) / LATIN_CHARS_PER_TOKEN;
+    (raw * TOKEN_ESTIMATE_SAFETY_NUM + TOKEN_ESTIMATE_SAFETY_DEN - 1) / TOKEN_ESTIMATE_SAFETY_DEN
 }
 
 /// 转义上下文数据段分隔符，避免数据正文闭合标签。
@@ -505,9 +516,11 @@ mod tests {
     }
 
     #[test]
-    fn estimates_cjk_and_latin_tokens() {
-        // 4 个汉字 + 4 个 ASCII 字符
-        assert_eq!(estimate_text_tokens("你好世界abcd"), 4 + 1);
+    fn estimates_cjk_and_latin_tokens_with_safety_margin() {
+        // 4 个汉字 + 4 个 ASCII：原始 4 + ceil(4/3) = 6，上浮 25% 后为 8
+        assert_eq!(estimate_text_tokens("你好世界abcd"), 8);
+        // 12 个 ASCII：原始 4，上浮 25% 后为 5
+        assert_eq!(estimate_text_tokens(&"a".repeat(12)), 5);
         assert_eq!(estimate_text_tokens(""), 0);
     }
 

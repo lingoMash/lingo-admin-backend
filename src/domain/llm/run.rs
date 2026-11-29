@@ -421,7 +421,7 @@ pub fn should_stop(snapshot: &RunSnapshot, limits: &RunLimits) -> Option<StopRea
 /// 判定顺序：
 /// 1. 硬上限命中 → `Finish`；
 /// 2. 尚无模型输出 → `CallModel`；
-/// 3. 模型给出工具调用且仍有未执行的调用 → `ExecuteTools`（只执行缺失的部分）；
+/// 3. 模型给出有效工具调用且仍有未执行的调用 → `ExecuteTools`（只执行缺失的部分；空名调用忽略）；
 /// 4. 工具结果已齐 → `CallModel`，把结果回填给模型；
 /// 5. 无工具调用：空输出交给连续空输出上限兜底后继续 `CallModel`；
 /// 6. 动作意图但回复不相关 → 重试一次，仍不相关则 `Finish(IrrelevantContent)`；
@@ -441,12 +441,17 @@ pub fn decide_next(
         return NextAction::CallModel;
     };
 
-    if !completion.tool_calls.is_empty() {
-        let pending: Vec<ToolCall> = completion
-            .tool_calls
-            .iter()
+    // 空名调用是模型 / 适配器噪声：不执行、不落 step、不占工具配额
+    let valid_calls: Vec<ToolCall> = completion
+        .tool_calls
+        .iter()
+        .filter(|call| !call.name.trim().is_empty())
+        .cloned()
+        .collect();
+    if !valid_calls.is_empty() {
+        let pending: Vec<ToolCall> = valid_calls
+            .into_iter()
             .filter(|call| !tool_results.iter().any(|result| result.call.id == call.id))
-            .cloned()
             .collect();
         if pending.is_empty() {
             // 结果已齐：回填给模型，由模型决定下一步
@@ -560,8 +565,12 @@ impl RunState {
 
     /// 记录一次模型输出：更新连续空输出计数并保存本轮结果。
     pub fn record_model_output(&mut self, completion: Completion) {
-        // 只有「既无正文也无工具调用」才算空输出；连续计数，成功一次即清零
-        if completion.content.trim().is_empty() && completion.tool_calls.is_empty() {
+        // 只有「既无正文也无有效工具调用」才算空输出；空名调用不构成有效动作
+        let has_valid_tool_call = completion
+            .tool_calls
+            .iter()
+            .any(|call| !call.name.trim().is_empty());
+        if completion.content.trim().is_empty() && !has_valid_tool_call {
             self.snapshot.empty_outputs = self.snapshot.empty_outputs.saturating_add(1);
         } else {
             self.snapshot.empty_outputs = 0;
@@ -889,6 +898,88 @@ mod tests {
             }
             other => panic!("期望 ExecuteTools，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn ignores_empty_name_tool_calls() {
+        let completion = Completion {
+            tool_calls: vec![
+                tool_call("a", "user.list"),
+                tool_call("call_0", ""),
+                tool_call("call_1", "   "),
+            ],
+            ..Completion::default()
+        };
+        // 空名与纯空白名都不是有效调用：只执行正常的 user.list
+        match decide_next(
+            &snapshot(),
+            Some(&completion),
+            &[],
+            &RunLimits::default(),
+            0,
+        ) {
+            NextAction::ExecuteTools(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "a");
+            }
+            other => panic!("期望 ExecuteTools，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn calls_model_when_only_invalid_tool_calls_remain() {
+        let completion = Completion {
+            tool_calls: vec![tool_call("call_0", "")],
+            ..Completion::default()
+        };
+        assert_eq!(
+            decide_next(
+                &snapshot(),
+                Some(&completion),
+                &[],
+                &RunLimits::default(),
+                0
+            ),
+            NextAction::CallModel
+        );
+    }
+
+    #[test]
+    fn ignores_invalid_tool_calls_after_valid_results_arrive() {
+        let completion = Completion {
+            tool_calls: vec![tool_call("a", "user.list"), tool_call("call_0", "")],
+            ..Completion::default()
+        };
+        let results = [ToolResult {
+            call: tool_call("a", "user.list"),
+            output: "[]".to_string(),
+        }];
+        assert_eq!(
+            decide_next(
+                &snapshot(),
+                Some(&completion),
+                &results,
+                &RunLimits::default(),
+                0
+            ),
+            NextAction::CallModel
+        );
+    }
+
+    #[test]
+    fn invalid_tool_calls_count_as_empty_outputs() {
+        let mut state = RunState::new(snapshot());
+        state.record_model_output(Completion {
+            tool_calls: vec![tool_call("call_0", "")],
+            ..Completion::default()
+        });
+        assert_eq!(state.snapshot().empty_outputs, 1);
+
+        state.record_model_output(Completion {
+            tool_calls: vec![tool_call("a", "user.list")],
+            ..Completion::default()
+        });
+        assert_eq!(state.snapshot().empty_outputs, 0, "有效工具调用应清零");
     }
 
     #[test]
