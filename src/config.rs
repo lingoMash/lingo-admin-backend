@@ -237,7 +237,7 @@ impl Default for WsConfig {
             heartbeat_interval_seconds: 25,
             idle_timeout_seconds: 60,
             max_message_bytes: 64 * 1024,
-            max_connections_per_user: 3,
+            max_connections_per_user: 8,
             send_buffer: 64,
             max_messages_per_second: 20,
             allowed_origins: Vec::new(),

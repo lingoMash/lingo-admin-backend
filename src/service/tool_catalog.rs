@@ -14,6 +14,8 @@ pub fn catalog() -> Vec<ToolSpec> {
     tools.extend(asset_tools());
     tools.extend(platform_tools());
     tools.extend(prompt_tools());
+    tools.extend(online_tools());
+    tools.extend(util_tools());
     tools
 }
 
@@ -447,6 +449,11 @@ fn query_tools() -> Vec<ToolSpec> {
             }),
         ),
         read_tool(
+            "user.me",
+            "查询调用者本人的账号信息（部门、岗位、角色）",
+            json!({"type": "object", "properties": {}}),
+        ),
+        read_tool(
             "role.list",
             "查询调用者可见的角色清单（含授权数量）",
             json!({"type": "object", "properties": {}}),
@@ -599,6 +606,63 @@ fn asset_tools() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {"id": id_schema()},
                 "required": ["id"]
+            }),
+        ),
+        with_output(
+            read_tool(
+                "file.read",
+                "读取文本文件内容（offset 与 limit 为字符数，默认 4000、上限 12000；返回 nextOffset 供续读；非文本或超过 8MB 拒绝）",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": id_schema(),
+                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 12000}
+                    },
+                    "required": ["id"]
+                }),
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "mime": {"type": ["string", "null"]},
+                    "size": {"type": "integer"},
+                    "encoding": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                    "totalChars": {"type": "integer"},
+                    "content": {"type": "string"},
+                    "truncated": {"type": "boolean"},
+                    "nextOffset": {"type": ["integer", "null"]}
+                }
+            }),
+        ),
+        with_output(
+            tool(
+                "file.text.create",
+                "将文本或 Markdown 内容保存为文件（单文件不超过 1MB；同一上传人相同内容复用已有文件）",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "content": {"type": "string"},
+                        "mime": {"type": "string"},
+                        "storageId": id_schema()
+                    },
+                    "required": ["name", "content"]
+                }),
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "mime": {"type": ["string", "null"]},
+                    "size": {"type": "integer"},
+                    "hash": {"type": "string"}
+                }
             }),
         ),
         tool(
@@ -925,6 +989,67 @@ fn prompt_tools() -> Vec<ToolSpec> {
     ]
 }
 
+/// 在线用户工具：仅面向接口，不暴露给大模型（含 IP / UA 等敏感信息）。
+fn online_tools() -> Vec<ToolSpec> {
+    vec![
+        api_tool(
+            "online.list",
+            "查询当前节点的实时连接用户（按用户聚合，含连接数、IP、User-Agent 与连接时间）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "pageSize": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "keyword": {"type": "string"}
+                }
+            }),
+        ),
+        api_tool(
+            "online.kick",
+            "强制指定用户下线（提升令牌版本使该用户全部令牌失效，并断开其全部实时连接）",
+            json!({
+                "type": "object",
+                "properties": {"userId": id_schema()},
+                "required": ["userId"]
+            }),
+        ),
+    ]
+}
+
+/// 通用确定性工具：一个工具覆盖时间、计算、JSON、正则与编解码。
+fn util_tools() -> Vec<ToolSpec> {
+    let ops = crate::service::util::OPS;
+    vec![with_output(
+        read_tool(
+            "util.compute",
+            &format!("确定性计算与转换工具，op 选择具体操作：{}", ops.join(" / ")),
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ops},
+                    "input": {"type": "string", "description": "主输入：表达式、文本、JSON 或毫秒时间戳"},
+                    "pattern": {"type": "string", "description": "正则表达式（regex.* 必填）"},
+                    "replacement": {"type": "string", "description": "正则替换内容，支持 $1 分组引用"},
+                    "pointer": {"type": "string", "description": "RFC 6901 JSON Pointer（json.pointer 必填）"},
+                    "offsetMinutes": {"type": "integer", "minimum": -720, "maximum": 840, "description": "时区偏移分钟，缺省 0（UTC）"},
+                    "format": {"type": "string", "description": "chrono 时间格式串，缺省 %Y-%m-%d %H:%M:%S"},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 100, "description": "uuid.v4 生成数量，缺省 1"}
+                },
+                "required": ["op"]
+            }),
+        ),
+        json!({"type": "object", "description": "结果字段随 op 变化"}),
+    )]
+}
+
+/// 为工具补充出参 schema：供工具管理端展示，不参与运行时校验。
+fn with_output(spec: ToolSpec, output_schema: Value) -> ToolSpec {
+    ToolSpec {
+        output_schema: Some(output_schema),
+        ..spec
+    }
+}
+
 /// 读取工具：同时面向接口与大模型，供跨模块先读后写。
 fn read_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
     ToolSpec {
@@ -1022,6 +1147,19 @@ mod tests {
     }
 
     #[test]
+    fn online_tools_are_api_only() {
+        let tools = catalog();
+        for name in ["online.list", "online.kick"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("缺少工具 {name}"));
+            assert_eq!(tool.exposure, "api", "{name} 不应暴露给大模型");
+            assert!(!tool.super_only, "{name} 应可经角色授权");
+        }
+    }
+
+    #[test]
     fn prompt_tools_are_api_only() {
         let tools = catalog();
         for name in [
@@ -1041,6 +1179,19 @@ mod tests {
                 .find(|tool| tool.name == name)
                 .unwrap_or_else(|| panic!("缺少工具 {name}"));
             assert_eq!(tool.exposure, "api", "{name} 不应暴露给大模型");
+        }
+    }
+
+    #[test]
+    fn tier0_common_tools_are_registered_with_output_schema() {
+        let tools = catalog();
+        for name in ["file.read", "file.text.create", "util.compute"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("缺少工具 {name}"));
+            assert_eq!(tool.exposure, "both", "{name} 应同时面向接口与大模型");
+            assert!(tool.output_schema.is_some(), "{name} 应声明出参 schema");
         }
     }
 }

@@ -13,6 +13,14 @@ use crate::utils::time::unix_millis;
 
 const NAME_MAX: usize = 255;
 const EXT_MAX: usize = 16;
+/// 文本读取允许的最大文件字节数：超过时拒绝，避免整文件读入内存。
+const TEXT_READ_MAX_BYTES: i64 = 8 * 1024 * 1024;
+/// 文本读取默认返回字符数。
+const TEXT_READ_DEFAULT_CHARS: usize = 4000;
+/// 文本读取单次返回字符数上限。
+const TEXT_READ_MAX_CHARS: usize = 12000;
+/// 智能体生成文本文件的单文件上限（字节）。
+const TEXT_CREATE_MAX_BYTES: usize = 1024 * 1024;
 
 /// 文件策略：由配置装配，业务模块只读取不判断形态。
 #[derive(Debug, Clone)]
@@ -73,6 +81,25 @@ pub struct FileView {
     pub url: String,
     /// 链接失效时间（毫秒时间戳）
     pub url_expires_at: i64,
+}
+
+/// 文本读取结果：按字符分页，避免大文件一次性进入模型上下文。
+#[derive(Debug, Clone)]
+pub struct FileText {
+    /// 文件元数据
+    pub record: FileRecord,
+    /// 实际使用的编码：utf-8 / utf-16le / utf-16be / gbk
+    pub encoding: &'static str,
+    /// 本次起始字符偏移
+    pub offset: usize,
+    /// 本次实际返回字符数
+    pub limit: usize,
+    /// 文件总字符数
+    pub total_chars: usize,
+    /// 本次返回的文本片段
+    pub content: String,
+    /// 下一页起始字符偏移；None 表示已到末尾
+    pub next_offset: Option<usize>,
 }
 
 /// 文件领域服务：上传、列表、删除与临时下载链接。
@@ -269,6 +296,91 @@ impl<'a> FileService<'a> {
         Ok((record, bytes))
     }
 
+    /// 读取文本文件内容：先按调用者数据范围校验，再按字符分页返回。
+    ///
+    /// `offset` 与 `limit` 均为字符数；`limit` 缺省 4000，上限 12000。
+    pub async fn read_text(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<FileText, AppError> {
+        ensure_tool(caller, self.tools, "file.read").await?;
+        let record = self
+            .files
+            .find_scoped(id, &caller.scope)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文件不存在".into()))?;
+
+        if !is_text_file(&record.name, record.mime.as_deref()) {
+            return Err(AppError::BadRequest(format!(
+                "文件不是文本类型（mime={}），无法按文本读取",
+                record.mime.as_deref().unwrap_or("未知")
+            )));
+        }
+        if record.size > TEXT_READ_MAX_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "文件超过 {} MB，不支持按文本读取",
+                TEXT_READ_MAX_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let storage = self.storage_of(&record).await?;
+        let driver = storage::build(&storage)?;
+        let bytes = driver
+            .read(&storage::object_key(&record.content_hash))
+            .await?;
+        let (content, encoding) = decode_text(&bytes)?;
+
+        let total_chars = content.chars().count();
+        let start = offset.unwrap_or(0).min(total_chars);
+        let limit = limit
+            .unwrap_or(TEXT_READ_DEFAULT_CHARS)
+            .clamp(1, TEXT_READ_MAX_CHARS);
+        let taken = limit.min(total_chars - start);
+        let content = content.chars().skip(start).take(taken).collect();
+        let next_offset = (start + taken < total_chars).then_some(start + taken);
+
+        Ok(FileText {
+            record,
+            encoding,
+            offset: start,
+            limit: taken,
+            total_chars,
+            content,
+            next_offset,
+        })
+    }
+
+    /// 将文本内容保存为文件：复用上传去重与默认存储连接。
+    pub async fn create_text(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        content: &str,
+        mime: Option<&str>,
+        storage_id: Option<i64>,
+    ) -> Result<FileView, AppError> {
+        ensure_tool(caller, self.tools, "file.text.create").await?;
+        if content.is_empty() {
+            return Err(AppError::BadRequest("文本内容不能为空".into()));
+        }
+        if content.len() > TEXT_CREATE_MAX_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "文本内容不能超过 {} KB",
+                TEXT_CREATE_MAX_BYTES / 1024
+            )));
+        }
+        let draft = FileDraft {
+            name: name.to_string(),
+            mime: Some(mime.unwrap_or("text/plain; charset=utf-8").to_string()),
+            content: content.as_bytes().to_vec(),
+            storage_id,
+        };
+        self.store(caller, &draft).await
+    }
+
     /// 校验本地存储临时链接：有效期 + HMAC 签名。
     pub fn verify_local_url(&self, id: i64, expires: i64, signature: &str) -> Result<(), AppError> {
         if expires < Utc::now().timestamp() {
@@ -373,6 +485,130 @@ fn sign_file_url(secret: &str, id: i64, expires: i64) -> String {
     storage::hmac_sha256_hex(secret, &format!("file:{id}:{expires}"))
 }
 
+/// 文本类型判定：MIME 优先，扩展名兜底（上传时活动类型会回落为八位字节流）。
+fn is_text_file(name: &str, mime: Option<&str>) -> bool {
+    if let Some(mime) = mime {
+        let base = mime
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if base.starts_with("text/")
+            || matches!(
+                base.as_str(),
+                "application/json"
+                    | "application/xml"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/toml"
+                    | "application/javascript"
+                    | "application/x-javascript"
+                    | "application/sql"
+                    | "application/x-sh"
+            )
+            || base.ends_with("+json")
+            || base.ends_with("+xml")
+            || base.ends_with("+yaml")
+        {
+            return true;
+        }
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "ps1"
+            | "bat"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "properties"
+    )
+}
+
+/// 文本解码：识别 BOM，优先 UTF-8，失败回退 GBK；二进制内容直接拒绝。
+fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), AppError> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let text = std::str::from_utf8(rest)
+            .map_err(|_| AppError::BadRequest("文本不是合法 UTF-8".into()))?;
+        return Ok((text.to_string(), "utf-8"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (text, had_errors) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
+        return if had_errors {
+            Err(AppError::BadRequest("UTF-16LE 文本解码失败".into()))
+        } else {
+            Ok((text.into_owned(), "utf-16le"))
+        };
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (text, had_errors) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
+        return if had_errors {
+            Err(AppError::BadRequest("UTF-16BE 文本解码失败".into()))
+        } else {
+            Ok((text.into_owned(), "utf-16be"))
+        };
+    }
+    if bytes.contains(&0) {
+        return Err(AppError::BadRequest(
+            "文件含二进制字节，无法按文本读取".into(),
+        ));
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok((text.to_string(), "utf-8")),
+        Err(_) => {
+            let (text, _, had_errors) = encoding_rs::GBK.decode(bytes);
+            if had_errors {
+                Err(AppError::BadRequest(
+                    "文本编码无法识别（仅支持 UTF-8 / UTF-16 / GBK）".into(),
+                ))
+            } else {
+                Ok((text.into_owned(), "gbk"))
+            }
+        }
+    }
+}
+
 /// 文件名归一化：去掉路径与控制字符，限制长度。
 fn sanitize_name(raw: &str) -> String {
     let base = raw
@@ -430,6 +666,34 @@ pub fn file_page_json(total: i64, views: &[FileView]) -> Value {
     json!({
         "total": total,
         "list": views.iter().map(file_json).collect::<Vec<Value>>(),
+    })
+}
+
+/// 文本读取视图：内容按字符分页，附带续读偏移。
+pub fn file_text_json(text: &FileText) -> Value {
+    json!({
+        "id": crate::utils::id_json::id_text(text.record.id),
+        "name": text.record.name,
+        "mime": text.record.mime,
+        "size": text.record.size,
+        "encoding": text.encoding,
+        "offset": text.offset,
+        "limit": text.limit,
+        "totalChars": text.total_chars,
+        "content": text.content,
+        "truncated": text.next_offset.is_some(),
+        "nextOffset": text.next_offset,
+    })
+}
+
+/// 文本落库视图：只返回必要元数据，不把临时下载链接带进模型上下文。
+pub fn file_text_created_json(view: &FileView) -> Value {
+    json!({
+        "id": crate::utils::id_json::id_text(view.record.id),
+        "name": view.record.name,
+        "mime": view.record.mime,
+        "size": view.record.size,
+        "hash": view.record.content_hash,
     })
 }
 
@@ -688,6 +952,10 @@ mod tests {
             };
             Ok(vec![
                 tool("file.upload", "上传文件"),
+                tool("file.list", "查询文件"),
+                tool("file.get", "文件详情"),
+                tool("file.read", "读取文本文件"),
+                tool("file.text.create", "保存文本文件"),
                 tool("file.delete", "删除文件"),
             ])
         }
@@ -975,5 +1243,142 @@ mod tests {
             ),
             "本地链接由文件 id 与有效期签名生成"
         );
+    }
+
+    #[tokio::test]
+    async fn read_text_pages_by_chars_and_detects_encoding() {
+        let root = std::env::temp_dir().join(format!("lingo-file-read-{}", uuid::Uuid::new_v4()));
+        let files = FakeFiles::new();
+        let storages = FakeStorages {
+            root: root.to_string_lossy().to_string(),
+            max_upload_mb: 1,
+        };
+        let policy = StoragePolicy {
+            local_root: storages.root.clone(),
+            max_upload_bytes: 10 * 1024 * 1024,
+            presign_ttl_seconds: 900,
+            public_base_url: String::new(),
+            url_secret: "secret".into(),
+        };
+        let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
+        let owner = caller(7);
+
+        let uploaded = service
+            .upload(
+                &owner,
+                &named_draft("note.txt", Some("text/plain"), "你好世界".as_bytes()),
+            )
+            .await
+            .unwrap();
+        let first = service
+            .read_text(&owner, uploaded.record.id, None, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(first.content, "你好");
+        assert_eq!(first.encoding, "utf-8");
+        assert_eq!(first.total_chars, 4);
+        assert_eq!(first.limit, 2);
+        assert_eq!(first.next_offset, Some(2));
+
+        let second = service
+            .read_text(&owner, uploaded.record.id, first.next_offset, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(second.content, "世界");
+        assert_eq!(second.next_offset, None, "读到末尾不再返回续读偏移");
+
+        let gbk = service
+            .upload(
+                &owner,
+                &named_draft("gbk.txt", Some("text/plain"), &[0xC4, 0xE3, 0xBA, 0xC3]),
+            )
+            .await
+            .unwrap();
+        let decoded = service
+            .read_text(&owner, gbk.record.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(decoded.encoding, "gbk");
+        assert_eq!(decoded.content, "你好");
+
+        let utf16 = service
+            .upload(
+                &owner,
+                &named_draft(
+                    "utf16.txt",
+                    Some("text/plain"),
+                    &[0xFF, 0xFE, 0x60, 0x4F, 0x7D, 0x59],
+                ),
+            )
+            .await
+            .unwrap();
+        let decoded = service
+            .read_text(&owner, utf16.record.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(decoded.encoding, "utf-16le");
+        assert_eq!(decoded.content, "你好");
+
+        let binary = service
+            .upload(&owner, &named_draft("logo.png", Some("image/png"), PNG))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .read_text(&owner, binary.record.id, None, None)
+                .await
+                .is_err(),
+            "非文本文件不进入文本读取通道"
+        );
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn create_text_saves_content_and_reads_it_back() {
+        let root = std::env::temp_dir().join(format!("lingo-file-save-{}", uuid::Uuid::new_v4()));
+        let files = FakeFiles::new();
+        let storages = FakeStorages {
+            root: root.to_string_lossy().to_string(),
+            max_upload_mb: 1,
+        };
+        let policy = StoragePolicy {
+            local_root: storages.root.clone(),
+            max_upload_bytes: 10 * 1024 * 1024,
+            presign_ttl_seconds: 900,
+            public_base_url: String::new(),
+            url_secret: "secret".into(),
+        };
+        let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
+        let owner = caller(7);
+
+        let created = service
+            .create_text(
+                &owner,
+                "note.md",
+                "# 标题\n正文",
+                Some("text/markdown"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.record.name, "note.md");
+        assert_eq!(created.record.mime.as_deref(), Some("text/markdown"));
+
+        let back = service
+            .read_text(&owner, created.record.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(back.content, "# 标题\n正文");
+
+        assert!(
+            service
+                .create_text(&owner, "empty.txt", "", None, None)
+                .await
+                .is_err(),
+            "空文本不落库"
+        );
+
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

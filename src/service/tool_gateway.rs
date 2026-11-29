@@ -667,7 +667,8 @@ mod pg_tests {
             audit: &audit,
         };
 
-        let reader_id = test_db::user_with_tools(&pool, &ids, &["user.list", "user.get"]).await;
+        let reader_id =
+            test_db::user_with_tools(&pool, &ids, &["user.list", "user.get", "user.me"]).await;
         let other_id = test_db::user_with_tools(&pool, &ids, &[]).await;
         let reader = CallerContext {
             user_id: reader_id,
@@ -697,6 +698,14 @@ mod pg_tests {
             .await;
         assert!(matches!(hidden, Err(AppError::NotFound(_))));
 
+        // me：无需传入 id，直接返回调用者本人
+        let me = gateway
+            .invoke(&reader, "user.me", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(me["id"], id_json::id_text(reader_id));
+        assert_eq!(me["userName"], format!("pg_user_{reader_id}"));
+
         // 未授权的读取工具默认拒绝
         let outsider = CallerContext {
             user_id: ids.next_id().unwrap(),
@@ -708,6 +717,8 @@ mod pg_tests {
         };
         let denied = gateway.invoke(&outsider, "user.list", &json!({})).await;
         assert!(matches!(denied, Err(AppError::Forbidden(_))));
+        let me_denied = gateway.invoke(&outsider, "user.me", &json!({})).await;
+        assert!(matches!(me_denied, Err(AppError::Forbidden(_))));
 
         // super 跳过授权与范围
         let super_caller = CallerContext {

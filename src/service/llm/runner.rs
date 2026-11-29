@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
+use serde_json::Value;
 use tracing::Instrument;
 
 use crate::config::LlmObservabilityConfig;
@@ -552,6 +553,8 @@ pub async fn stream_with_tracking(
     let mut completion = Completion::default();
     let mut emitted = false;
     let mut first_token_ms: Option<i64> = None;
+    // 流式工具参数按调用 id 增量返回：同一调用只保留最新累计值，结束态统一投递与执行
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
 
     while let Some(event) = stream.next().await {
         match event? {
@@ -582,8 +585,14 @@ pub async fn stream_with_tracking(
                     continue;
                 }
                 mark_first_token(&mut first_token_ms, started);
-                sink.emit(RunEvent::ToolCall { call: call.clone() });
-                completion.tool_calls.push(call);
+                // 同一 id 的后续片段携带累计参数：覆盖旧值，避免把半截参数交给工具执行
+                match tool_calls
+                    .iter_mut()
+                    .find(|existing| existing.id == call.id)
+                {
+                    Some(existing) => *existing = call,
+                    None => tool_calls.push(call),
+                }
             }
             ChatEvent::Heartbeat => {}
             ChatEvent::End {
@@ -611,6 +620,20 @@ pub async fn stream_with_tracking(
                 break;
             }
         }
+    }
+
+    // 结束态统一投递工具调用：参数已按 id 合并为完整 JSON，前端与执行层看到同一份
+    for mut call in tool_calls {
+        // 流式片段是 JSON 文本；收尾时解析为对象，避免回填给模型时二次转义
+        if let Value::String(text) = call.arguments.clone() {
+            call.arguments = match serde_json::from_str::<Value>(&text) {
+                Ok(parsed) => parsed,
+                Err(_) if text.trim().is_empty() => Value::Object(Default::default()),
+                Err(_) => Value::String(text),
+            };
+        }
+        sink.emit(RunEvent::ToolCall { call: call.clone() });
+        completion.tool_calls.push(call);
     }
 
     Ok(StreamOutcome {
@@ -1240,6 +1263,44 @@ mod tests {
         let recorded = first_token_ms;
         mark_first_token(&mut first_token_ms, started);
         assert_eq!(first_token_ms, recorded, "后续增量不得覆盖首包耗时");
+    }
+
+    #[tokio::test]
+    async fn merges_streamed_tool_call_argument_fragments() {
+        let fragment = |arguments: serde_json::Value| {
+            Ok(ChatEvent::ToolCall(ToolCall {
+                id: "call-1".to_string(),
+                name: "memory.save".to_string(),
+                arguments,
+            }))
+        };
+        let events = vec![
+            fragment(json!("")),
+            fragment(json!("{\"content\": \"紫罗兰-7\"")),
+            fragment(json!("{\"content\": \"紫罗兰-7\", \"kind\": \"fact\"}")),
+            Ok(end("tool_calls")),
+        ];
+        let stream: ChatEventStream = Box::pin(stream::iter(events));
+        let sink = RecordingSink::default();
+
+        let outcome = stream_with_tracking(stream, &sink, Instant::now())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.completion.tool_calls.len(),
+            1,
+            "同一 id 的流式片段只能合并为一次调用"
+        );
+        let call = &outcome.completion.tool_calls[0];
+        assert_eq!(call.arguments["content"], "紫罗兰-7");
+        assert_eq!(call.arguments["kind"], "fact");
+        let labels = sink.events.lock().unwrap();
+        assert_eq!(
+            labels.iter().filter(|label| **label == "tool_call").count(),
+            1,
+            "前端只应收到合并后的工具调用"
+        );
     }
 
     #[tokio::test]

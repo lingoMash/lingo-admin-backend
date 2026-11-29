@@ -45,8 +45,8 @@ heartbeat_interval_seconds = 25
 idle_timeout_seconds = 60
 # 单条入站消息最大字节数（1KB-1MB）
 max_message_bytes = 65536
-# 单用户最大并发连接数
-max_connections_per_user = 3
+# 单用户最大并发连接数；浏览器每个标签页各占一条，建议按常用标签数留余量
+max_connections_per_user = 8
 # 每连接出站缓冲消息数：慢消费者写满后丢弃新消息，不阻塞其它连接
 send_buffer = 64
 # 入站消息速率上限（条 / 秒），超限直接断开

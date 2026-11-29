@@ -38,6 +38,8 @@ pub mod system {
     pub const NOTICE: &str = "system.notice";
     /// 系统级错误：格式、权限、限流、认证失效等。
     pub const ERROR: &str = "system.error";
+    /// 强制下线：服务端下发后立即关闭连接。
+    pub const KICK: &str = "system.kick";
 }
 
 /// 聊天消息子分类。
@@ -217,6 +219,20 @@ pub struct ErrorPayload {
     pub code: String,
     /// 错误描述，仅作开发期辅助
     pub message: String,
+}
+
+/// 强制下线负载：告知客户端被踢原因与操作人，随后由服务端关闭连接。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KickPayload {
+    /// 机器可读原因码，客户端按码本地化展示
+    pub reason: String,
+    /// 操作人 id，字符串化下发
+    pub operator_id: String,
+    /// 操作人账号；系统触发时缺省
+    pub operator_name: Option<String>,
+    /// 强制下线时间（毫秒时间戳）
+    pub kicked_at: i64,
 }
 
 /// 聊天上行负载。

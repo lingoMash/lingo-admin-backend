@@ -181,6 +181,21 @@ pub trait UserRepository: Send + Sync {
         Ok(labels)
     }
 
+    /// 批量读取范围内未删除用户的展示信息；用于在线列表按数据范围收窄。
+    async fn visible_labels(
+        &self,
+        ids: &[i64],
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Vec<UserLabel>>;
+
+    /// 提升令牌版本（强制下线）并返回新版本；目标不存在或越出范围返回 None。
+    async fn bump_token_version(
+        &self,
+        id: i64,
+        update_by: i64,
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Option<i64>>;
+
     /// 按 id 在调用者范围条件内查找；不在范围内返回 None（对外按 403 处理）。
     async fn find_by_id_scoped(
         &self,

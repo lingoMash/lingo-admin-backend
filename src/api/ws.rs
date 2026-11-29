@@ -1,8 +1,10 @@
 //! 实时通信入口：一次性票据签发与 WebSocket 握手。
 
+use std::net::SocketAddr;
+
 use axum::{
     Extension, Json,
-    extract::{State, ws::WebSocketUpgrade},
+    extract::{ConnectInfo, State, ws::WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, header},
     response::Response,
 };
@@ -55,6 +57,7 @@ pub async fn ticket(
 /// 任何一步失败都返回普通 HTTP 错误，不建立连接。
 pub async fn connect(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
@@ -118,9 +121,6 @@ pub async fn connect(
     if ticket.exp <= Utc::now().timestamp() {
         return Err(AppError::Unauthorized("访问令牌已过期".into()));
     }
-    if state.ws.connection_count(ticket.user_id) >= state.config.ws.max_connections_per_user {
-        return Err(AppError::Forbidden("连接数超过上限".into()));
-    }
 
     let mut upgrade = ws
         .max_message_size(state.config.ws.max_message_bytes)
@@ -135,8 +135,20 @@ pub async fn connect(
         jti: ticket.jti,
         token_version: ticket.token_version,
         token_exp: ticket.exp,
+        ip: super::client_ip(&addr, &headers),
+        user_agent: user_agent(&headers),
+        connected_at: time::unix_millis(Utc::now()),
     };
     Ok(upgrade.on_upgrade(move |socket| realtime::run(socket, ctx)))
+}
+
+/// 客户端 User-Agent：截断到 512 字符，避免异常长头部占用内存与列表空间。
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(512).collect())
+        .filter(|value: &String| !value.is_empty())
 }
 
 /// 有效 Host：反向代理部署时优先取 `x-forwarded-host`，用于同源校验。

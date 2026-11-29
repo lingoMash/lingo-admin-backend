@@ -30,6 +30,8 @@ const MAX_PROTOCOL_ERRORS: u32 = 5;
 
 /// 关闭码（RFC 6455 私有区间）：认证失效。
 pub(crate) const CLOSE_AUTH_EXPIRED: u16 = 4401;
+/// 关闭码：被管理员强制下线。
+pub(crate) const CLOSE_KICKED: u16 = 4403;
 /// 关闭码：单用户连接数超限。
 pub(crate) const CLOSE_TOO_MANY: u16 = 4409;
 
@@ -59,6 +61,12 @@ pub struct SessionContext {
     pub token_version: i64,
     /// 访问令牌过期时间（秒）：连接不得存活超过签发它的令牌
     pub token_exp: i64,
+    /// 客户端 IP（握手时记录，供在线列表展示）
+    pub ip: Option<String>,
+    /// 客户端 User-Agent（握手时记录，供在线列表展示）
+    pub user_agent: Option<String>,
+    /// 连接建立时间（毫秒时间戳）
+    pub connected_at: i64,
 }
 
 /// 连接生命周期入口。
@@ -66,11 +74,16 @@ pub async fn run(socket: WebSocket, ctx: SessionContext) {
     let (mut sink, mut stream) = socket.split();
     let (tx, rx) = mpsc::channel(ctx.state.config.ws.send_buffer.max(1));
 
-    if !ctx
-        .state
-        .ws
-        .register(ctx.user_id, &ctx.connection_id, tx.clone())
-    {
+    if !ctx.state.ws.register(
+        super::hub::ConnectionMeta {
+            user_id: ctx.user_id,
+            connection_id: ctx.connection_id.clone(),
+            connected_at: ctx.connected_at,
+            ip: ctx.ip.clone(),
+            user_agent: ctx.user_agent.clone(),
+        },
+        tx.clone(),
+    ) {
         let error = Envelope::system_error("too_many_connections", "连接数超过上限");
         let _ = send_text(&mut sink, &error).await;
         let _ = sink

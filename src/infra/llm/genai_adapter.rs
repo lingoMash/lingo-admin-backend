@@ -49,6 +49,8 @@ impl GenaiModel {
         let mut options = ChatOptions::default()
             .with_capture_usage(config.capture_usage)
             .with_capture_content(true)
+            // 流式工具参数按增量片段返回：开启后每个 chunk 携带累计参数，供上层按调用 id 合并
+            .with_capture_tool_calls(true)
             .with_stream_header_timeout(Duration::from_secs(config.timeout_seconds))
             .with_stream_read_timeout(Duration::from_secs(config.stream_read_timeout_seconds));
         if let Some(temperature) = config.temperature {

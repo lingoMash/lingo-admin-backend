@@ -673,9 +673,20 @@ fn error_code(error: &ModelError) -> &'static str {
 mod tests {
     use tokio::sync::mpsc;
 
+    use super::super::hub::ConnectionMeta;
     use super::*;
     use crate::domain::llm::{StopReason, TokenUsage, ToolCall};
     use crate::service::llm::runner::RunOutcome;
+
+    fn meta(connection_id: &str) -> ConnectionMeta {
+        ConnectionMeta {
+            user_id: 1,
+            connection_id: connection_id.to_string(),
+            connected_at: 0,
+            ip: None,
+            user_agent: None,
+        }
+    }
 
     fn sink(hub: Arc<Hub>) -> WsSink {
         WsSink {
@@ -697,7 +708,7 @@ mod tests {
     fn ws_sink_maps_text_and_tool_events() {
         let hub = Arc::new(Hub::new(2));
         let (tx, mut rx) = mpsc::channel(8);
-        assert!(hub.register(1, "c1", tx));
+        assert!(hub.register(meta("c1"), tx));
         let sink = sink(hub);
 
         sink.emit(RunEvent::Content {
@@ -749,7 +760,7 @@ mod tests {
     fn ws_sink_maps_finish_error_and_title() {
         let hub = Arc::new(Hub::new(2));
         let (tx, mut rx) = mpsc::channel(8);
-        assert!(hub.register(1, "c1", tx));
+        assert!(hub.register(meta("c1"), tx));
         let sink = sink(hub);
 
         sink.emit(RunEvent::Title {

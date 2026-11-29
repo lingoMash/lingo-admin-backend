@@ -16,13 +16,16 @@ use crate::service::config::{
 };
 use crate::service::dept::DeptService;
 use crate::service::dict::DictService;
-use crate::service::file::{FileService, file_json, file_page_json};
+use crate::service::file::{
+    FileService, file_json, file_page_json, file_text_created_json, file_text_json,
+};
 use crate::service::menu::MenuService;
 use crate::service::post::PostService;
 use crate::service::role::{RoleConfigDraft, RoleDraft, RoleEditDraft, RoleService};
 use crate::service::storage_admin::{StorageService, setting_json, storage_json};
 use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json, tool_page_json};
-use crate::service::user::{UserCreateDraft, UserEditDraft, UserService};
+use crate::service::user::{UserCreateDraft, UserEditDraft, UserListItem, UserService};
+use crate::service::util;
 use crate::service::view;
 use crate::utils::id_json;
 use crate::utils::time::unix_millis;
@@ -57,6 +60,10 @@ impl ToolGateway<'_> {
             "file" => self.dispatch_file(caller, name, params).await,
             "storage" => self.dispatch_storage(caller, name, params).await,
             "config" => self.dispatch_config(caller, name, params).await,
+            "util" => util::compute(params),
+            "online" => Err(AppError::BadRequest(
+                "在线用户工具请使用 /system/online 专用接口".into(),
+            )),
             _ => Err(unmapped(name)),
         }
     }
@@ -153,6 +160,26 @@ impl ToolGateway<'_> {
                         .get(caller, required_id(params, "id")?)
                         .await?;
                 Ok(view::user_item_json(&item))
+            }
+            // 本人信息：只读调用者自身记录，不受数据范围收窄；工具授权已由网关判定。
+            "user.me" => {
+                let user = self
+                    .users
+                    .find_by_id(caller.user_id)
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+                let roles = self.roles.roles_of_users(&[user.id]).await?;
+                let dept_name = self.depts.find(user.dept_id).await?.map(|dept| dept.name);
+                let post_name = match user.post_id {
+                    Some(post_id) => self.posts.find(post_id).await?.map(|post| post.name),
+                    None => None,
+                };
+                Ok(view::user_item_json(&UserListItem {
+                    user,
+                    dept_name,
+                    post_name,
+                    roles,
+                }))
             }
             _ => Err(unmapped(name)),
         }
@@ -643,6 +670,41 @@ impl ToolGateway<'_> {
                 .get(caller, required_id(params, "id")?)
                 .await?;
                 Ok(file_json(&view))
+            }
+            "file.read" => {
+                let offset = opt_i32(params, "offset")?.map(|value| value.max(0) as usize);
+                let limit = opt_i32(params, "limit")?.map(|value| value.max(1) as usize);
+                let text = FileService::new(
+                    self.files,
+                    self.storages,
+                    self.tools,
+                    self.file_refs,
+                    self.storage_policy,
+                )
+                .read_text(caller, required_id(params, "id")?, offset, limit)
+                .await?;
+                Ok(file_text_json(&text))
+            }
+            "file.text.create" => {
+                let name = required_str(params, "name")?;
+                let content = required_str(params, "content")?;
+                let mime = opt_str(params, "mime")?;
+                let view = FileService::new(
+                    self.files,
+                    self.storages,
+                    self.tools,
+                    self.file_refs,
+                    self.storage_policy,
+                )
+                .create_text(
+                    caller,
+                    &name,
+                    &content,
+                    mime.as_deref(),
+                    opt_id(params, "storageId")?,
+                )
+                .await?;
+                Ok(file_text_created_json(&view))
             }
             "file.delete" => {
                 let id = required_id(params, "id")?;

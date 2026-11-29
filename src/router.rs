@@ -2,7 +2,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{any, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use tower_http::cors::{Any, CorsLayer};
 
@@ -186,6 +186,9 @@ pub fn build(state: AppState) -> Router {
         .route("/system/messages/targets", get(api::message::targets))
         .route("/system/messages/status", get(api::message::status))
         .route("/system/messages/push", post(api::message::push))
+        // 在线用户监控（实时连接列表 / 强制下线）
+        .route("/system/online/users", get(api::online::list))
+        .route("/system/online/users/{id}", delete(api::online::kick))
         // 日志查询（结果叠加调用者范围条件）
         .route("/logs/login", get(api::audit::login_logs))
         .route("/logs/oper", get(api::audit::oper_logs));

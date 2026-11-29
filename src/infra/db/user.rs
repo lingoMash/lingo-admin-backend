@@ -147,6 +147,59 @@ impl UserRepository for PgStore {
             .collect())
     }
 
+    async fn visible_labels(
+        &self,
+        ids: &[i64],
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Vec<UserLabel>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT u.id, u.user_name, u.nickname FROM sys_user u
+             WHERE u.deleted_at IS NULL AND u.id = ANY(",
+        );
+        qb.push_bind(ids.to_vec()).push(") AND (");
+        push_user_scope(&mut qb, &resolved);
+        qb.push(")");
+        let rows = qb
+            .build_query_as::<UserLabelRow>()
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| UserLabel {
+                id: row.id,
+                user_name: row.user_name,
+                nickname: row.nickname,
+            })
+            .collect())
+    }
+
+    async fn bump_token_version(
+        &self,
+        id: i64,
+        update_by: i64,
+        scope: &ScopeCondition,
+    ) -> anyhow::Result<Option<i64>> {
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "UPDATE sys_user u SET token_version = token_version + 1, update_by = ",
+        );
+        qb.push_bind(update_by)
+            .push(", update_time = now() WHERE u.id = ")
+            .push_bind(id)
+            .push(" AND u.deleted_at IS NULL AND (");
+        push_user_scope(&mut qb, &resolved);
+        qb.push(") RETURNING u.token_version");
+        let version: Option<(i64,)> = qb
+            .build_query_as::<(i64,)>()
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(version.map(|row| row.0))
+    }
+
     async fn find_by_id_scoped(
         &self,
         id: i64,
@@ -582,5 +635,92 @@ mod pg_tests {
         let after_status = store.auth_state(user).await.unwrap().unwrap();
         assert_eq!(after_status.token_version, after_password.token_version + 1);
         assert_eq!(after_status.status, 0);
+    }
+
+    #[tokio::test]
+    async fn bump_token_version_returns_new_version_and_respects_scope() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let actor = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let target = test_db::user_with_tools(&pool, &ids, &[]).await;
+
+        let before = store
+            .auth_state(target)
+            .await
+            .unwrap()
+            .unwrap()
+            .token_version;
+        let self_scope = ScopeCondition::SelfOnly { user_id: actor };
+        assert!(
+            store
+                .bump_token_version(target, actor, &self_scope)
+                .await
+                .unwrap()
+                .is_none(),
+            "范围外不命中"
+        );
+
+        let bumped = store
+            .bump_token_version(target, actor, &ScopeCondition::All)
+            .await
+            .unwrap();
+        assert_eq!(bumped, Some(before + 1));
+        assert_eq!(
+            store
+                .auth_state(target)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_version,
+            before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn visible_labels_apply_scope_and_skip_deleted_users() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let visible = test_db::user_with_tools(&pool, &ids, &[]).await;
+        let hidden = test_db::user_with_tools(&pool, &ids, &[]).await;
+
+        let labels = store
+            .visible_labels(
+                &[visible, hidden],
+                &ScopeCondition::SelfOnly { user_id: visible },
+            )
+            .await
+            .unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].id, visible);
+        assert_eq!(labels[0].user_name, format!("pg_user_{visible}"));
+
+        assert!(
+            store
+                .visible_labels(&[], &ScopeCondition::All)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            store
+                .soft_delete(visible, visible, &ScopeCondition::All)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .visible_labels(&[visible], &ScopeCondition::All)
+                .await
+                .unwrap()
+                .is_empty(),
+            "已删除用户不进入在线列表"
+        );
     }
 }

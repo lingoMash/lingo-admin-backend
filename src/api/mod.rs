@@ -9,6 +9,7 @@ pub mod health;
 pub mod llm;
 pub mod menu;
 pub mod message;
+pub mod online;
 pub mod post;
 pub mod prompt;
 pub mod role;

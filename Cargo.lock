@@ -1988,6 +1988,7 @@ dependencies = [
  "cbc",
  "chrono",
  "dotenvy",
+ "encoding_rs",
  "futures-util",
  "genai",
  "hex",
