@@ -49,6 +49,8 @@ pub struct RunRecord {
     pub deadline_at: Option<DateTime<Utc>>,
     /// 是否已请求取消
     pub cancel_requested: bool,
+    /// 最近一次失败原因；用于工作记忆与重试说明
+    pub last_error: Option<String>,
     /// 已领取次数
     pub attempt: u32,
 }
@@ -530,6 +532,7 @@ mod tests {
             max_tool_calls: 9,
             deadline_at: None,
             cancel_requested: true,
+            last_error: Some("上游超时".to_string()),
             attempt: 1,
         };
         let snapshot = record.snapshot(Utc::now(), Default::default());

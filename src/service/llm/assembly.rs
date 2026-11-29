@@ -153,6 +153,9 @@ impl RunAssembler {
             limits: record.apply_limits(chat::run_limits(config)),
             timeout: Duration::from_secs(config.timeout_seconds.max(1)),
             system_prompt: config.system_prompt.clone(),
+            prompt_version: None,
+            working_state_enabled: config.working_state_enabled,
+            last_error: record.last_error.clone(),
             temperature: config.temperature,
             max_tokens: config.max_tokens,
             trace_id: record.trace_id.clone(),
@@ -462,6 +465,7 @@ mod tests {
             max_tool_calls: 5,
             deadline_at: None,
             cancel_requested: false,
+            last_error: None,
             attempt: 0,
         }
     }

@@ -25,7 +25,7 @@ use crate::infra::observability;
 use crate::service::access::CallerContext;
 use crate::service::llm::context;
 use crate::service::llm::conversation::summarize_title;
-use crate::service::llm::memory::MemoryPort;
+use crate::service::llm::memory::{MemoryInjection, MemoryPort};
 use crate::service::llm::tool_bridge::ToolPort;
 
 /// 工具尚未接入时的回填文案：让模型知道本轮无法得到工具结果。
@@ -118,6 +118,12 @@ pub struct RunJob {
     pub timeout: Duration,
     /// 静态系统提示
     pub system_prompt: String,
+    /// 提示词版本 id；提示词管理未接线时为空
+    pub prompt_version: Option<i64>,
+    /// 是否注入工作记忆
+    pub working_state_enabled: bool,
+    /// 最近一次失败原因；用于工作记忆
+    pub last_error: Option<String>,
     /// 采样温度
     pub temperature: Option<f64>,
     /// 最大输出 token
@@ -197,8 +203,8 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
     }
 
     // 长期记忆：本轮起跑召回一次，作为用户消息前的参考数据；不进 system，也不落库
-    let memory_block = match job.memory.as_ref() {
-        Some(memory) => memory.recall_block(&job.user_text).await,
+    let memory: Option<MemoryInjection> = match job.memory.as_ref() {
+        Some(memory) => memory.recall(&job.user_text).await,
         None => None,
     };
 
@@ -259,8 +265,10 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 renew_lease(&job).await;
             }
             NextAction::CallModel => {
-                // 工作记忆每轮重算；上下文装配统一走 ContextBuilder
-                let working_state = render_working_state(&job, &state);
+                // 工作记忆每轮重算；关闭开关时不注入
+                let working_state = job
+                    .working_state_enabled
+                    .then(|| render_working_state(&job, &state));
                 let exposed = match job.bridge.as_ref() {
                     Some(bridge) => match bridge.exposed().await {
                         Ok(tools) => tools,
@@ -280,9 +288,15 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         conversation_id: job.conversation_id,
                         token_budget: job.context_token_budget,
                         system_prompt: &job.system_prompt,
+                        prompt_version: job.prompt_version,
                         retry: state.retry_requested(),
-                        memory_block: memory_block.as_deref(),
-                        working_state: Some(&working_state),
+                        memory_block: memory.as_ref().map(|memory| memory.block.as_str()),
+                        memory_ids: memory
+                            .as_ref()
+                            .map(|memory| memory.ids.as_slice())
+                            .unwrap_or(&[]),
+                        memory_hash: memory.as_ref().map(|memory| memory.hash.as_str()),
+                        working_state: working_state.as_deref(),
                         tools: &exposed,
                         rounds: state.rounds(),
                         tool_result_max_tokens: job.tool_result_max_tokens,
@@ -307,7 +321,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         .await);
                     }
                 };
-                let context_meta = built.meta;
+                let mut context_meta = built.meta;
                 let request = ChatRequest {
                     model: None,
                     system: built.system,
@@ -373,6 +387,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
 
                 let first_token_ms = next.first_token_ms;
                 let completion = next.completion;
+                enrich_context_meta(&mut context_meta, completion.usage.input);
                 match persist_step(
                     &job,
                     StepInput::model_call(&completion, job.model.model(), latency)
@@ -391,14 +406,43 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
     }
 }
 
-/// 生成最小工作记忆：目标、进度、下一步；每轮从运行状态重算。
+/// 用实际用量补全上下文估算偏差：只记数字，不记正文。
+fn enrich_context_meta(meta: &mut serde_json::Value, actual_input: i64) {
+    let estimated = meta
+        .get("estimatedTokens")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if let Some(object) = meta.as_object_mut() {
+        object.insert(
+            "actualInputTokens".to_string(),
+            serde_json::json!(actual_input),
+        );
+        object.insert(
+            "estimateDelta".to_string(),
+            serde_json::json!(actual_input.saturating_sub(estimated)),
+        );
+    }
+}
+
+/// 生成最小工作记忆：目标、进度、最近错误、下一步；每轮从运行状态重算。
 fn render_working_state(job: &RunJob, state: &RunState) -> String {
     let snapshot = state.snapshot();
     let goal = job.user_text.trim().replace('\n', " ");
     let goal: String = goal.chars().take(200).collect();
     let goal = escape_context_delimiters(&goal);
+    let last_error = job
+        .last_error
+        .as_deref()
+        .map(|error| error.trim().replace('\n', " "))
+        .unwrap_or_default();
+    let last_error: String = last_error.chars().take(120).collect();
+    let last_error = if last_error.is_empty() {
+        "无".to_string()
+    } else {
+        escape_context_delimiters(&last_error)
+    };
     format!(
-        "<working_state>\n目标：{goal}\n进度：已完成 {} 步，工具调用 {} 次\n下一步：继续完成当前任务\n</working_state>",
+        "<working_state>\n目标：{goal}\n进度：已完成 {} 步，工具调用 {} 次\n最近错误：{last_error}\n下一步：继续完成当前任务\n</working_state>",
         snapshot.step_count, snapshot.tool_call_count
     )
 }
@@ -852,6 +896,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingRunRepo {
         failed: Mutex<Vec<String>>,
+        /// 已持久化的上下文元数据：校验段顺序与用量偏差
+        context_metas: Mutex<Vec<serde_json::Value>>,
     }
 
     #[async_trait]
@@ -931,6 +977,7 @@ mod tests {
                 max_tool_calls: 48,
                 deadline_at: None,
                 cancel_requested: false,
+                last_error: None,
                 attempt: 1,
             }))
         }
@@ -957,11 +1004,10 @@ mod tests {
             Ok(true)
         }
 
-        async fn append_step(
-            &self,
-            _run_id: i64,
-            _step: &StepInput,
-        ) -> anyhow::Result<RunCounters> {
+        async fn append_step(&self, _run_id: i64, step: &StepInput) -> anyhow::Result<RunCounters> {
+            if let Some(meta) = step.context_meta.as_ref() {
+                self.context_metas.lock().unwrap().push(meta.clone());
+            }
             Ok(RunCounters::default())
         }
 
@@ -1055,6 +1101,9 @@ mod tests {
             limits,
             timeout: Duration::from_secs(1),
             system_prompt: "你是助手".to_string(),
+            prompt_version: None,
+            working_state_enabled: true,
+            last_error: None,
             temperature: None,
             max_tokens: None,
             trace_id: None,
@@ -1411,46 +1460,60 @@ mod tests {
         }
     }
 
+    /// 记录请求的模型桩：用于断言注入位置与工作记忆。
+    #[derive(Default)]
+    struct RequestRecordingModel {
+        requests: Mutex<Vec<ChatRequest>>,
+    }
+
+    #[async_trait]
+    impl ChatModel for RequestRecordingModel {
+        async fn stream(&self, request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ChatEvent::ContentDelta("好的".to_string())),
+                Ok(end("stop")),
+            ])))
+        }
+
+        fn provider(&self) -> &str {
+            "stub"
+        }
+
+        fn model(&self) -> &str {
+            "stub"
+        }
+    }
+
+    /// 固定召回块的记忆桩：附带记忆 id 与内容指纹。
+    struct StubMemory;
+
+    #[async_trait]
+    impl MemoryPort for StubMemory {
+        async fn recall(&self, query: &str) -> Option<MemoryInjection> {
+            assert_eq!(query, "查一下用户");
+            Some(MemoryInjection {
+                block: "<memory_context>\n长期记忆：用户偏好中文\n</memory_context>".to_string(),
+                ids: vec![7],
+                hash: "fingerprint".to_string(),
+            })
+        }
+    }
+
+    /// 取最后一条用户消息正文。
+    fn last_user_content(request: &ChatRequest) -> String {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
     #[tokio::test]
     async fn injects_recalled_memory_into_user_message() {
-        /// 记录请求的模型桩
-        struct MemoryModel {
-            requests: Mutex<Vec<ChatRequest>>,
-        }
-
-        #[async_trait]
-        impl ChatModel for MemoryModel {
-            async fn stream(&self, request: ChatRequest) -> Result<ChatEventStream, ModelError> {
-                self.requests.lock().unwrap().push(request);
-                Ok(Box::pin(stream::iter(vec![
-                    Ok(ChatEvent::ContentDelta("好的".to_string())),
-                    Ok(end("stop")),
-                ])))
-            }
-
-            fn provider(&self) -> &str {
-                "stub"
-            }
-
-            fn model(&self) -> &str {
-                "stub"
-            }
-        }
-
-        /// 固定召回块的记忆桩
-        struct StubMemory;
-
-        #[async_trait]
-        impl MemoryPort for StubMemory {
-            async fn recall_block(&self, query: &str) -> Option<String> {
-                assert_eq!(query, "查一下用户");
-                Some("<memory_context>\n长期记忆：用户偏好中文\n</memory_context>".to_string())
-            }
-        }
-
-        let model = Arc::new(MemoryModel {
-            requests: Mutex::new(Vec::new()),
-        });
+        let model = Arc::new(RequestRecordingModel::default());
         let repo = Arc::new(StubRepo::default());
         let sink = Arc::new(RecordingSink::default());
         let mut job = job(model.clone(), repo, sink, RunLimits::default());
@@ -1476,6 +1539,76 @@ mod tests {
             .expect("本轮应有用户消息");
         assert!(last_user.content.contains("<memory_context>"));
         assert!(last_user.content.contains("用户偏好中文"));
+    }
+
+    #[tokio::test]
+    async fn context_meta_records_memory_identity_prompt_version_and_usage_delta() {
+        // 有正文回复，避免空输出触发重试
+        let model = Arc::new(RequestRecordingModel::default());
+        let run_repo = Arc::new(RecordingRunRepo::default());
+        let mut job = job(
+            model,
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+        job.run_repo = Some(run_repo.clone());
+        job.memory = Some(Arc::new(StubMemory));
+        job.prompt_version = Some(42);
+        run(job).await.unwrap();
+
+        let metas = run_repo.context_metas.lock().unwrap();
+        assert_eq!(metas.len(), 1, "一次成功的模型调用落一条元数据");
+        let meta = &metas[0];
+        assert_eq!(
+            meta["sectionOrder"],
+            json!(["pinned", "summary", "recent", "memory", "working", "tool"])
+        );
+        assert_eq!(meta["memoryIds"], json!([7]));
+        assert_eq!(meta["memoryHash"], "fingerprint");
+        assert_eq!(meta["promptVersion"], 42);
+        // 桩模型固定返回 input=3；估算偏差按实际减估算写入
+        assert_eq!(meta["actualInputTokens"], 3);
+        let estimated = meta["estimatedTokens"].as_i64().unwrap();
+        assert_eq!(meta["estimateDelta"], 3 - estimated);
+    }
+
+    #[tokio::test]
+    async fn working_state_carries_last_error_and_honors_switch() {
+        // 开启：目标、进度与最近错误注入到最后一条消息尾部
+        let model = Arc::new(RequestRecordingModel::default());
+        let mut run_job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+        run_job.last_error = Some("上游超时\n请稍后重试".to_string());
+        run(run_job).await.unwrap();
+
+        let content = {
+            let requests = model.requests.lock().unwrap();
+            last_user_content(&requests[0])
+        };
+        assert!(content.contains("<working_state>"));
+        assert!(content.contains("最近错误：上游超时 请稍后重试"));
+
+        // 关闭：不注入工作记忆
+        let model = Arc::new(RequestRecordingModel::default());
+        let mut run_job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+        run_job.working_state_enabled = false;
+        run(run_job).await.unwrap();
+
+        let content = {
+            let requests = model.requests.lock().unwrap();
+            last_user_content(&requests[0])
+        };
+        assert!(!content.contains("<working_state>"));
     }
 
     fn fast_retry(max_retries: u32) -> RetryPolicy {

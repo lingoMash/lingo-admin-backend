@@ -13,7 +13,7 @@ use super::PgStore;
 /// 运行行的读取投影：所有查询共用同一组列，避免遗漏字段。
 const RUN_COLUMNS: &str = "id, conversation_id, user_id, dept_id, status, step_count, \
      tool_call_count, input_tokens, output_tokens, cost_micros, trace_id, max_steps, \
-     max_tool_calls, deadline_at, cancel_requested, attempt";
+     max_tool_calls, deadline_at, cancel_requested, last_error, attempt";
 
 #[derive(Debug, FromRow)]
 struct RunRow {
@@ -32,6 +32,7 @@ struct RunRow {
     max_tool_calls: i32,
     deadline_at: Option<DateTime<Utc>>,
     cancel_requested: bool,
+    last_error: Option<String>,
     attempt: i32,
 }
 
@@ -57,6 +58,7 @@ impl TryFrom<RunRow> for RunRecord {
             max_tool_calls: u32::try_from(row.max_tool_calls).unwrap_or(0),
             deadline_at: row.deadline_at,
             cancel_requested: row.cancel_requested,
+            last_error: row.last_error,
             attempt: u32::try_from(row.attempt).unwrap_or(0),
         })
     }

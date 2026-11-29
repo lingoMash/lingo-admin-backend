@@ -13,3 +13,6 @@ pub mod policy;
 pub mod runner;
 pub mod tool_bridge;
 pub mod worker;
+
+#[cfg(all(test, feature = "llm-genai"))]
+mod eval;

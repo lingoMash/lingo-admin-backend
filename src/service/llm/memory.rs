@@ -17,6 +17,7 @@ use crate::domain::llm::{
     extract_keywords, normalize_dedupe_key, render_memory_block, screen_memory_content,
     select_memories, take_within_token_budget,
 };
+use crate::infra::observability;
 
 /// 显式记忆工具名：由工具桥作为内置工具暴露，不经过业务网关。
 pub const MEMORY_SAVE_TOOL: &str = "memory.save";
@@ -80,7 +81,13 @@ impl MemoryService {
                 .await?;
             candidates.extend(conversation_memories);
         }
-        let selected = select_memories(candidates, &keywords, Utc::now(), self.config.max_inject);
+        let selected = select_memories(
+            candidates,
+            &keywords,
+            Utc::now(),
+            self.config.max_inject,
+            self.config.min_score,
+        );
         Ok(take_within_token_budget(
             selected,
             self.config.max_inject_tokens,
@@ -155,11 +162,22 @@ impl MemoryService {
     }
 }
 
+/// 一次记忆召回的注入结果：正文、记忆 id 与内容指纹。
+#[derive(Debug, Clone)]
+pub struct MemoryInjection {
+    /// 渲染后的 `<memory_context>` 块
+    pub block: String,
+    /// 本次注入的记忆 id，按渲染顺序
+    pub ids: Vec<i64>,
+    /// 渲染块的指纹，用于回放与归因
+    pub hash: String,
+}
+
 /// 记忆注入端口：runner 只依赖该接口，测试可替换为轻量桩。
 #[async_trait]
 pub trait MemoryPort: Send + Sync {
     /// 按当前问题召回并渲染注入块；无可用记忆时返回 None。
-    async fn recall_block(&self, query: &str) -> Option<String>;
+    async fn recall(&self, query: &str) -> Option<MemoryInjection>;
 }
 
 /// 记忆写入端口：工具桥据此执行内置工具 `memory.save`。
@@ -196,13 +214,23 @@ impl SessionMemory {
 
 #[async_trait]
 impl MemoryPort for SessionMemory {
-    async fn recall_block(&self, query: &str) -> Option<String> {
+    async fn recall(&self, query: &str) -> Option<MemoryInjection> {
         match self
             .service
             .recall(self.user_id, Some(self.conversation_id), query)
             .await
         {
-            Ok(memories) => self.service.render(&memories),
+            Ok(memories) => {
+                let ids = memories.iter().map(|memory| memory.id).collect();
+                self.service.render(&memories).map(|block| {
+                    let (_, hash) = observability::content_fingerprint(&block);
+                    MemoryInjection {
+                        block,
+                        ids,
+                        hash: format!("{hash:016x}"),
+                    }
+                })
+            }
             Err(error) => {
                 tracing::warn!(error = %error, user_id = self.user_id, "记忆召回失败，本轮不注入");
                 None

@@ -105,6 +105,9 @@ const ACTION_VERBS: &[(IntentKind, &[&str])] = &[
 /// 弱动作前缀：没有具体动词但表达了「替我做点什么」，按动作类处理。
 const ACTION_PREFIXES: &[&str] = &["帮我", "帮忙", "请帮"];
 
+/// 否定前缀：命中动作词但被否定时，不应触发「必须给出结果」判定。
+const NEGATION_PREFIXES: &[&str] = &["不要", "不用", "无需", "不需要", "别", "请勿", "禁止", "勿"];
+
 /// 领域关键词表：用于判定回复是否提到了用户关心的对象。
 const DOMAIN_KEYWORDS: &[&str] = &[
     "用户", "角色", "菜单", "部门", "岗位", "字典", "配置", "参数", "日志", "文件", "存储", "会话",
@@ -119,12 +122,19 @@ pub fn understand_intent(text: &str) -> IntentHint {
     let normalized = text.to_lowercase();
     let mut kind = IntentKind::Unknown;
     for (candidate, verbs) in ACTION_VERBS {
-        if verbs.iter().any(|verb| normalized.contains(verb)) {
+        if verbs
+            .iter()
+            .any(|verb| normalized.contains(verb) && !is_negated_action(&normalized, verb))
+        {
             kind = *candidate;
             break;
         }
     }
-    if kind == IntentKind::Unknown && ACTION_PREFIXES.iter().any(|p| normalized.contains(p)) {
+    if kind == IntentKind::Unknown
+        && ACTION_PREFIXES
+            .iter()
+            .any(|prefix| normalized.contains(prefix) && !is_negated_action(&normalized, prefix))
+    {
         kind = IntentKind::Action;
     }
 
@@ -174,6 +184,13 @@ pub fn compose_system_prompt(base: &str, has_tools: bool) -> String {
         parts.push(TOOL_DATA_SAFETY_NOTICE);
     }
     parts.join("\n\n")
+}
+
+/// 判断动作词是否被否定前缀修饰。
+fn is_negated_action(text: &str, verb: &str) -> bool {
+    NEGATION_PREFIXES
+        .iter()
+        .any(|prefix| text.contains(&format!("{prefix}{verb}")))
 }
 
 /// 抽取领域关键词：固定词表命中项 + 英文标识，去重后保持发现顺序。
@@ -348,6 +365,19 @@ mod tests {
             is_relevant_completion(&hint, &completion("好的，已整理完毕")),
             Relevance::Relevant
         );
+    }
+
+    #[test]
+    fn negated_action_does_not_trigger_result_check() {
+        let hint = understand_intent("不要调用任何工具，直接告诉我你是谁");
+        assert_eq!(hint.kind, IntentKind::Unknown);
+        assert_eq!(
+            is_relevant_completion(&hint, &completion("我是小凌，一名系统助手")),
+            Relevance::Relevant
+        );
+
+        let positive = understand_intent("帮我调用 user.list");
+        assert_eq!(positive.kind, IntentKind::Action);
     }
 
     #[test]

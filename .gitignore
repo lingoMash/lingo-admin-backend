@@ -5,3 +5,5 @@
 /data
 # 本地日志输出目录（log.path 默认值）
 /logs
+# 评测报告为本地生成物
+/eval/reports

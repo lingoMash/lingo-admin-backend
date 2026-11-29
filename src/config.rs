@@ -379,6 +379,8 @@ pub struct LlmConfig {
     pub api_key_env: String,
     /// 系统提示；留空时不带系统提示
     pub system_prompt: String,
+    /// 是否注入工作记忆（目标 / 进度 / 最近错误）
+    pub working_state_enabled: bool,
     /// 采样温度；留空使用模型默认
     pub temperature: Option<f64>,
     /// 最大输出 token；留空使用模型默认
@@ -435,6 +437,7 @@ impl Default for LlmConfig {
             model: String::new(),
             api_key_env: "LLM_API_KEY".to_string(),
             system_prompt: String::new(),
+            working_state_enabled: true,
             temperature: None,
             max_tokens: None,
             capture_usage: true,
@@ -473,6 +476,10 @@ impl LlmConfig {
         }
         if self.api_key_env.trim().is_empty() {
             anyhow::bail!("模型 API Key 环境变量名未配置：llm.api_key_env");
+        }
+        // 实时时间会破坏 system 前缀缓存：只允许出现在运行期上下文
+        if self.system_prompt.contains("{{now}}") {
+            anyhow::bail!("实时变量不得进入 system 提示，请移到运行期上下文：llm.system_prompt");
         }
         if self.timeout_seconds == 0 {
             anyhow::bail!("模型调用总超时必须大于 0：llm.timeout_seconds");
@@ -594,6 +601,8 @@ pub struct LlmMemoryConfig {
     pub max_inject: usize,
     /// 单次注入的记忆 token 上限；与条数上限共同约束
     pub max_inject_tokens: usize,
+    /// 相关性阈值：低于该得分的记忆不注入
+    pub min_score: f64,
     /// 每个作用域参与打分的候选上限
     pub candidate_limit: i64,
     /// 每个作用域保留的最大记忆条数，超出按更新时间淘汰
@@ -609,6 +618,7 @@ impl Default for LlmMemoryConfig {
             retrieval: RetrievalMode::Keyword,
             max_inject: 8,
             max_inject_tokens: 800,
+            min_score: 0.2,
             candidate_limit: 50,
             max_per_scope: 500,
             default_ttl_days: 90,
@@ -630,6 +640,9 @@ impl LlmMemoryConfig {
         }
         if self.max_inject_tokens == 0 {
             anyhow::bail!("记忆注入 token 上限必须大于 0：llm.memory.max_inject_tokens");
+        }
+        if !(0.0..=1.0).contains(&self.min_score) {
+            anyhow::bail!("记忆相关性阈值必须在 0-1 之间：llm.memory.min_score");
         }
         if self.candidate_limit <= 0 {
             anyhow::bail!("记忆候选上限必须大于 0：llm.memory.candidate_limit");
@@ -895,6 +908,13 @@ api_key_env = "LLM_API_KEY"
     fn accepts_keyword_retrieval() {
         let config = llm_config("[memory]\nretrieval = \"keyword\"");
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_realtime_variable_in_system_prompt() {
+        let config = llm_config("system_prompt = \"现在是 {{now}}\"");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.system_prompt"), "{error}");
     }
 
     #[test]
