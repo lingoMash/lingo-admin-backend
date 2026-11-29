@@ -73,6 +73,8 @@ pub struct RunInput {
     pub worker_id: String,
     /// 租约时长（秒）
     pub lease_seconds: i64,
+    /// 已渲染的提示词；为空时使用配置兜底
+    pub rendered_prompt: Option<crate::domain::RenderedPrompt>,
 }
 
 /// run 装配器：把稳定依赖与单次输入合成为 [`RunJob`]。
@@ -102,8 +104,13 @@ impl RunAssembler {
             sink,
             worker_id,
             lease_seconds,
+            rendered_prompt,
         } = input;
         let config = self.deps.config.as_ref();
+        // 入口未提供渲染结果时回退配置；提示词管理未接线时的默认行为
+        let rendered = rendered_prompt.unwrap_or_else(|| {
+            crate::domain::RenderedPrompt::fallback(config.system_prompt.clone())
+        });
 
         // 记忆未启用时不注入、不暴露 `memory.save`：模型看不到该工具
         let memory = config.memory.enabled.then(|| {
@@ -152,8 +159,9 @@ impl RunAssembler {
             caller,
             limits: record.apply_limits(chat::run_limits(config)),
             timeout: Duration::from_secs(config.timeout_seconds.max(1)),
-            system_prompt: config.system_prompt.clone(),
-            prompt_version: None,
+            system_prompt: rendered.system,
+            user_prompt: rendered.user,
+            prompt_version: rendered.version_id,
             working_state_enabled: config.working_state_enabled,
             last_error: record.last_error.clone(),
             temperature: config.temperature,
@@ -467,6 +475,7 @@ mod tests {
             cancel_requested: false,
             last_error: None,
             attempt: 0,
+            prompt_version_id: None,
         }
     }
 
@@ -506,6 +515,7 @@ mod tests {
             sink: Arc::new(NullSink),
             worker_id: "test".to_string(),
             lease_seconds: 60,
+            rendered_prompt: None,
         }
     }
 
@@ -527,6 +537,22 @@ mod tests {
     async fn default_title_marks_title_pending() {
         let job = assembler(false).assemble(input(conversation(DEFAULT_CONVERSATION_TITLE)));
         assert!(job.title_pending);
+    }
+
+    #[tokio::test]
+    async fn rendered_prompt_sets_system_user_and_version() {
+        let mut value = input(conversation("会话"));
+        value.rendered_prompt = Some(crate::domain::RenderedPrompt {
+            version_id: Some(9),
+            prompt_id: Some(3),
+            version_no: Some(2),
+            system: "你是小凌".to_string(),
+            user: Some("按表格回答".to_string()),
+        });
+        let job = assembler(false).assemble(value);
+        assert_eq!(job.system_prompt, "你是小凌");
+        assert_eq!(job.user_prompt.as_deref(), Some("按表格回答"));
+        assert_eq!(job.prompt_version, Some(9), "run 需固化版本锚点");
     }
 
     #[tokio::test]

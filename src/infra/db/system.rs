@@ -156,6 +156,121 @@ impl SystemChannel {
             disabled: plan.disable,
         })
     }
+
+    /// 启动幂等引导：提示词管理页面与按钮。
+    ///
+    /// 按钮按 `sys_tool.name` 绑定，因此必须在工具对账之后调用；
+    /// 只补菜单节点，不写入任何角色授权，授权仍由管理员在角色树中勾选。
+    pub(crate) async fn ensure_prompt_menus(&self) -> anyhow::Result<usize> {
+        // 页面节点：挂在「系统设置」目录下，排在消息推送之后
+        const PAGE: (&str, &str, &str, &str, &str, i32) = (
+            "promptSetting",
+            "提示词管理",
+            "/setting/prompt",
+            "/setting/prompt/index.vue",
+            "icon-park-outline:robot",
+            12,
+        );
+        // 按钮节点：展示名 + 绑定的工具名
+        const BUTTONS: &[(&str, &str, &str)] = &[
+            ("promptList", "查询提示词", "prompt.list"),
+            ("promptGet", "查询提示词详情", "prompt.get"),
+            ("promptCreate", "新增提示词", "prompt.create"),
+            ("promptUpdate", "编辑提示词", "prompt.update"),
+            ("promptDelete", "删除提示词", "prompt.delete"),
+            ("promptDefault", "设为默认", "prompt.default"),
+            ("promptStatus", "启停提示词", "prompt.status"),
+            ("promptRollback", "回滚版本", "prompt.rollback"),
+            ("promptPreview", "预览提示词", "prompt.preview"),
+            ("promptEval", "运行评测", "prompt.eval"),
+        ];
+
+        let mut tx = self.pool.begin().await?;
+        let parent: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM sys_menu WHERE name = 'setting' AND type = 'dir'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((parent_id,)) = parent else {
+            tx.rollback().await?;
+            tracing::warn!("菜单树缺少「系统设置」目录，跳过提示词菜单引导");
+            return Ok(0);
+        };
+
+        let mut inserted = 0;
+        let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM sys_menu WHERE name = $1")
+            .bind(PAGE.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let page_id = match existing {
+            Some((id,)) => id,
+            None => {
+                let id = self.ids.next_id()?;
+                sqlx::query(
+                    "INSERT INTO sys_menu
+                        (id, pid, type, name, title, path, component_path, icon, sort, meta, status)
+                     VALUES ($1, $2, 'menu', $3, $4, $5, $6, $7, $8, '{}'::jsonb, 1)",
+                )
+                .bind(id)
+                .bind(parent_id)
+                .bind(PAGE.0)
+                .bind(PAGE.1)
+                .bind(PAGE.2)
+                .bind(PAGE.3)
+                .bind(PAGE.4)
+                .bind(PAGE.5)
+                .execute(&mut *tx)
+                .await?;
+                inserted += 1;
+                id
+            }
+        };
+
+        for (index, (name, title, tool_name)) in BUTTONS.iter().enumerate() {
+            let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM sys_menu WHERE name = $1")
+                .bind(*name)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if exists.is_some() {
+                continue;
+            }
+            let tool: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM sys_tool WHERE name = $1 AND status = 'registered'")
+                    .bind(*tool_name)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((tool_id,)) = tool else {
+                tracing::warn!(tool = *tool_name, "提示词菜单按钮缺少对应工具，跳过");
+                continue;
+            };
+            // 一个工具只绑定一个菜单节点，避免与手工配置冲突
+            let bound: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM sys_menu WHERE tool_id = $1")
+                    .bind(tool_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if bound.is_some() {
+                continue;
+            }
+            let id = self.ids.next_id()?;
+            sqlx::query(
+                "INSERT INTO sys_menu
+                    (id, pid, type, name, title, sort, tool_id, meta, status)
+                 VALUES ($1, $2, 'button', $3, $4, $5, $6, '{}'::jsonb, 1)",
+            )
+            .bind(id)
+            .bind(page_id)
+            .bind(*name)
+            .bind(*title)
+            .bind(i32::try_from(index).unwrap_or(0) + 1)
+            .bind(tool_id)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+
+        tx.commit().await?;
+        Ok(inserted)
+    }
 }
 
 #[cfg(test)]

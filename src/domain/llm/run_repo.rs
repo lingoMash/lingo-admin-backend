@@ -53,6 +53,8 @@ pub struct RunRecord {
     pub last_error: Option<String>,
     /// 已领取次数
     pub attempt: u32,
+    /// 固定的提示词版本（sys_prompt_history.id）；为空表示使用配置兜底
+    pub prompt_version_id: Option<i64>,
 }
 
 impl RunRecord {
@@ -101,6 +103,8 @@ pub struct NewRun {
     pub max_attempts: u32,
     /// 截止时间
     pub deadline_at: Option<DateTime<Utc>>,
+    /// 固定的提示词版本（sys_prompt_history.id）；为空表示使用配置兜底
+    pub prompt_version_id: Option<i64>,
 }
 
 /// 待写入的步骤：序号与计数由仓储在同一事务内分配。
@@ -534,6 +538,7 @@ mod tests {
             cancel_requested: true,
             last_error: Some("上游超时".to_string()),
             attempt: 1,
+            prompt_version_id: None,
         };
         let snapshot = record.snapshot(Utc::now(), Default::default());
         assert_eq!(snapshot.run_id, 9);

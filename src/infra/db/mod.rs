@@ -8,6 +8,7 @@ pub mod llm_memory;
 pub mod llm_run;
 pub mod menu;
 pub mod post;
+pub mod prompt;
 pub mod role;
 pub mod scope_sql;
 pub mod storage;

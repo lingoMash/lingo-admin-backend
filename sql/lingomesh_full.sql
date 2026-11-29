@@ -51,6 +51,9 @@ DROP INDEX IF EXISTS public.idx_user_create_by;
 DROP INDEX IF EXISTS public.idx_role_tool_role;
 DROP INDEX IF EXISTS public.idx_role_menu_role;
 DROP INDEX IF EXISTS public.idx_prompt_history_prompt_version;
+DROP INDEX IF EXISTS public.idx_prompt_eval_prompt_version;
+DROP INDEX IF EXISTS public.idx_prompt_eval_created;
+DROP INDEX IF EXISTS public.uq_sys_prompt_default;
 DROP INDEX IF EXISTS public.idx_oper_log_time;
 DROP INDEX IF EXISTS public.idx_oper_log_dept;
 DROP INDEX IF EXISTS public.idx_menu_tool;
@@ -88,6 +91,9 @@ ALTER TABLE IF EXISTS ONLY public.sys_role_menu DROP CONSTRAINT IF EXISTS sys_ro
 ALTER TABLE IF EXISTS ONLY public.sys_role_dept DROP CONSTRAINT IF EXISTS sys_role_dept_pkey;
 ALTER TABLE IF EXISTS ONLY public.sys_role DROP CONSTRAINT IF EXISTS sys_role_code_key;
 ALTER TABLE IF EXISTS ONLY public.sys_prompt_history DROP CONSTRAINT IF EXISTS sys_prompt_history_pkey;
+ALTER TABLE IF EXISTS ONLY public.sys_prompt_eval DROP CONSTRAINT IF EXISTS sys_prompt_eval_pkey;
+ALTER TABLE IF EXISTS ONLY public.sys_prompt DROP CONSTRAINT IF EXISTS sys_prompt_pkey;
+ALTER TABLE IF EXISTS ONLY public.sys_prompt DROP CONSTRAINT IF EXISTS sys_prompt_code_key;
 ALTER TABLE IF EXISTS ONLY public.sys_post DROP CONSTRAINT IF EXISTS sys_post_pkey;
 ALTER TABLE IF EXISTS ONLY public.sys_post DROP CONSTRAINT IF EXISTS sys_post_name_key;
 ALTER TABLE IF EXISTS ONLY public.sys_oper_log DROP CONSTRAINT IF EXISTS sys_oper_log_pkey;
@@ -122,7 +128,9 @@ DROP TABLE IF EXISTS public.sys_role_tool;
 DROP TABLE IF EXISTS public.sys_role_menu;
 DROP TABLE IF EXISTS public.sys_role_dept;
 DROP TABLE IF EXISTS public.sys_role;
+DROP TABLE IF EXISTS public.sys_prompt_eval;
 DROP TABLE IF EXISTS public.sys_prompt_history;
+DROP TABLE IF EXISTS public.sys_prompt;
 DROP TABLE IF EXISTS public.sys_post;
 DROP TABLE IF EXISTS public.sys_oper_log;
 DROP TABLE IF EXISTS public.sys_menu;
@@ -624,7 +632,8 @@ CREATE TABLE public.llm_run (
     cost_micros bigint DEFAULT 0 NOT NULL,
     trace_id character varying(64),
     started_at timestamp with time zone,
-    finished_at timestamp with time zone
+    finished_at timestamp with time zone,
+    prompt_version_id bigint
 );
 
 
@@ -822,6 +831,13 @@ COMMENT ON COLUMN public.llm_run.started_at IS '首次领取时间；领取延�
 --
 
 COMMENT ON COLUMN public.llm_run.finished_at IS '进入终态的时间';
+
+
+--
+-- Name: COLUMN llm_run.prompt_version_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_run.prompt_version_id IS '本轮固定的提示词版本 id（sys_prompt_history.id）；为空表示使用 llm.system_prompt';
 
 
 --
@@ -1898,6 +1914,84 @@ COMMENT ON COLUMN public.sys_post.updated_at IS '更新时间';
 
 
 --
+-- Name: sys_prompt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sys_prompt (
+    id bigint NOT NULL,
+    code character varying(64) NOT NULL,
+    name character varying(128) NOT NULL,
+    description text,
+    system_content text DEFAULT ''::text NOT NULL,
+    user_content text DEFAULT ''::text NOT NULL,
+    custom_variables jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status smallint DEFAULT 1 NOT NULL,
+    is_default boolean DEFAULT false NOT NULL,
+    version_no integer DEFAULT 1 NOT NULL,
+    created_by bigint,
+    updated_by bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE sys_prompt; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sys_prompt IS '提示词主表：系统提示词、用户提示词与自定义静态变量';
+
+
+--
+-- Name: COLUMN sys_prompt.code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.code IS '稳定标识，创建后不可修改';
+
+
+--
+-- Name: COLUMN sys_prompt.system_content; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.system_content IS '系统提示词正文，支持声明式变量';
+
+
+--
+-- Name: COLUMN sys_prompt.user_content; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.user_content IS '用户提示词正文，每轮前置拼接到最后一条用户消息';
+
+
+--
+-- Name: COLUMN sys_prompt.custom_variables; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.custom_variables IS '自定义静态变量键值对，引用语法 {{custom.key}}';
+
+
+--
+-- Name: COLUMN sys_prompt.status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.status IS '1 启用 / 0 停用';
+
+
+--
+-- Name: COLUMN sys_prompt.is_default; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.is_default IS '同一条启用中的默认提示词；唯一部分索引兜底';
+
+
+--
+-- Name: COLUMN sys_prompt.version_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt.version_no IS '当前版本号，与 sys_prompt_history.version_no 对齐';
+
+
+--
 -- Name: sys_prompt_history; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1910,7 +2004,7 @@ CREATE TABLE public.sys_prompt_history (
     operator_user_id bigint,
     remark text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT sys_prompt_history_action_check CHECK ((action = ANY (ARRAY['create'::text, 'update'::text, 'rollback'::text])))
+    CONSTRAINT sys_prompt_history_action_check CHECK ((action = ANY (ARRAY['create'::text, 'update'::text, 'rollback'::text, 'delete'::text])))
 );
 
 
@@ -1918,7 +2012,7 @@ CREATE TABLE public.sys_prompt_history (
 -- Name: TABLE sys_prompt_history; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.sys_prompt_history IS '提示词版本历史：create / update / rollback 全量快照';
+COMMENT ON TABLE public.sys_prompt_history IS '提示词版本历史：create / update / rollback / delete 全量快照';
 
 
 --
@@ -1932,7 +2026,7 @@ COMMENT ON COLUMN public.sys_prompt_history.version_no IS '同一提示词内单
 -- Name: COLUMN sys_prompt_history.action; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.sys_prompt_history.action IS 'create / update / rollback';
+COMMENT ON COLUMN public.sys_prompt_history.action IS 'create / update / rollback / delete';
 
 
 --
@@ -1947,6 +2041,66 @@ COMMENT ON COLUMN public.sys_prompt_history.snapshot IS '当时提示词完整�
 --
 
 COMMENT ON COLUMN public.sys_prompt_history.remark IS 'rollback 时记录回滚目标版本号';
+
+
+--
+-- Name: sys_prompt_eval; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sys_prompt_eval (
+    id bigint NOT NULL,
+    prompt_id bigint NOT NULL,
+    prompt_version_id bigint NOT NULL,
+    version_no integer NOT NULL,
+    status character varying(16) NOT NULL,
+    total integer DEFAULT 0 NOT NULL,
+    passed integer DEFAULT 0 NOT NULL,
+    pass_rate real DEFAULT 0 NOT NULL,
+    baseline_pass_rate real,
+    input_tokens bigint DEFAULT 0 NOT NULL,
+    output_tokens bigint DEFAULT 0 NOT NULL,
+    cost_micros bigint DEFAULT 0 NOT NULL,
+    provider character varying(64),
+    model character varying(128),
+    report jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE sys_prompt_eval; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sys_prompt_eval IS '提示词评测报告：显式评测归档，切换默认时读取最新报告做门禁';
+
+
+--
+-- Name: COLUMN sys_prompt_eval.status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt_eval.status IS 'passed / failed / error';
+
+
+--
+-- Name: COLUMN sys_prompt_eval.pass_rate; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt_eval.pass_rate IS '通过率 0-1';
+
+
+--
+-- Name: COLUMN sys_prompt_eval.baseline_pass_rate; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt_eval.baseline_pass_rate IS '评测时对比的上一版通过率';
+
+
+--
+-- Name: COLUMN sys_prompt_eval.report; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_prompt_eval.report IS '逐任务明细与检查项';
 
 
 --
@@ -3978,6 +4132,30 @@ ALTER TABLE ONLY public.sys_post
 
 
 --
+-- Name: sys_prompt sys_prompt_code_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sys_prompt
+    ADD CONSTRAINT sys_prompt_code_key UNIQUE (code);
+
+
+--
+-- Name: sys_prompt sys_prompt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sys_prompt
+    ADD CONSTRAINT sys_prompt_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: sys_prompt_eval sys_prompt_eval_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sys_prompt_eval
+    ADD CONSTRAINT sys_prompt_eval_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: sys_prompt_history sys_prompt_history_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4263,6 +4441,27 @@ CREATE INDEX idx_oper_log_time ON public.sys_oper_log USING btree (oper_time DES
 --
 
 CREATE INDEX idx_prompt_history_prompt_version ON public.sys_prompt_history USING btree (prompt_id, version_no DESC);
+
+
+--
+-- Name: idx_prompt_eval_prompt_version; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_prompt_eval_prompt_version ON public.sys_prompt_eval USING btree (prompt_id, version_no DESC);
+
+
+--
+-- Name: idx_prompt_eval_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_prompt_eval_created ON public.sys_prompt_eval USING btree (created_at DESC);
+
+
+--
+-- Name: uq_sys_prompt_default; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_sys_prompt_default ON public.sys_prompt USING btree (is_default) WHERE (is_default AND (status = 1));
 
 
 --

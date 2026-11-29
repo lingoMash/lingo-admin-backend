@@ -426,6 +426,8 @@ pub struct LlmConfig {
     pub worker: LlmWorkerConfig,
     /// 可观测性：内容采集、单价与队列指标节奏
     pub observability: LlmObservabilityConfig,
+    /// 提示词评测门禁：切换默认提示词时校验最近一次评测报告
+    pub eval: LlmEvalConfig,
 }
 
 impl Default for LlmConfig {
@@ -458,6 +460,7 @@ impl Default for LlmConfig {
             embedding: LlmEmbeddingConfig::default(),
             worker: LlmWorkerConfig::default(),
             observability: LlmObservabilityConfig::default(),
+            eval: LlmEvalConfig::default(),
         }
     }
 }
@@ -528,6 +531,58 @@ impl LlmConfig {
         self.embedding.validate()?;
         self.worker.validate()?;
         self.observability.validate()?;
+        self.eval.validate()?;
+        Ok(())
+    }
+}
+
+/// 提示词评测门禁配置。
+///
+/// 只读取已归档报告，不在切换默认时同步跑模型；评测由管理端显式触发。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmEvalConfig {
+    /// 门禁模式：off 不校验 / warn 仅告警 / block 拒绝切换
+    pub mode: String,
+    /// 允许切换的最低通过率（0-1）
+    pub min_pass_rate: f64,
+    /// 允许相对上一版通过率下降的幅度（0-1）
+    pub max_regression: f64,
+}
+
+impl Default for LlmEvalConfig {
+    fn default() -> Self {
+        Self {
+            mode: "warn".to_string(),
+            min_pass_rate: 0.8,
+            max_regression: 0.05,
+        }
+    }
+}
+
+impl LlmEvalConfig {
+    /// 是否完全关闭门禁。
+    pub fn is_off(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("off")
+    }
+
+    /// 是否强制拦截。
+    pub fn is_block(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("block")
+    }
+
+    /// 启动期校验：模式与阈值必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mode = self.mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "off" | "warn" | "block") {
+            anyhow::bail!("评测门禁模式只能是 off / warn / block：llm.eval.mode");
+        }
+        if !(0.0..=1.0).contains(&self.min_pass_rate) {
+            anyhow::bail!("评测门禁最低通过率必须在 0-1 之间：llm.eval.min_pass_rate");
+        }
+        if !(0.0..=1.0).contains(&self.max_regression) {
+            anyhow::bail!("评测门禁允许回退幅度必须在 0-1 之间：llm.eval.max_regression");
+        }
         Ok(())
     }
 }
@@ -923,6 +978,21 @@ api_key_env = "LLM_API_KEY"
     #[test]
     fn memory_inject_defaults_to_soft_limit() {
         assert_eq!(LlmMemoryConfig::default().max_inject, 5);
+    }
+
+    #[test]
+    fn validates_prompt_eval_gate_mode_and_thresholds() {
+        assert!(!LlmEvalConfig::default().is_off());
+        let config = llm_config("[eval]\nmode = \"block\"");
+        assert!(config.eval.is_block());
+
+        let config = llm_config("[eval]\nmode = \"strict\"");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.eval.mode"), "{error}");
+
+        let config = llm_config("[eval]\nmin_pass_rate = 1.5");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.eval.min_pass_rate"), "{error}");
     }
 
     #[test]

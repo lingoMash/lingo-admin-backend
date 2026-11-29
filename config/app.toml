@@ -213,3 +213,12 @@ price_input_micros = 500000
 price_output_micros = 2000000
 # 队列指标日志间隔（秒）：状态计数、重试 / 死信、领取延迟
 queue_metrics_interval_secs = 60
+
+[llm.eval]
+# 提示词评测门禁：切换默认提示词时校验最近一次归档报告
+# off 不校验 | warn 仅告警 | block 拒绝切换
+mode = "warn"
+# 允许切换的最低通过率（0-1）
+min_pass_rate = 0.8
+# 允许相对上一版通过率下降的幅度（0-1）
+max_regression = 0.05

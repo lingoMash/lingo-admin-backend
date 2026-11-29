@@ -1,0 +1,738 @@
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, types::Json};
+
+use crate::domain::{
+    NewPromptEvalReport, Prompt, PromptAction, PromptDraft, PromptEvalReport, PromptQuery,
+    PromptRepository, PromptSnapshot, PromptVersion,
+};
+
+use super::PgStore;
+
+#[derive(Debug, FromRow)]
+struct PromptRow {
+    id: i64,
+    code: String,
+    name: String,
+    description: Option<String>,
+    system_content: String,
+    user_content: String,
+    custom_variables: Json<BTreeMap<String, String>>,
+    status: i16,
+    is_default: bool,
+    version_no: i32,
+    created_by: Option<i64>,
+    updated_by: Option<i64>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<PromptRow> for Prompt {
+    fn from(row: PromptRow) -> Self {
+        Self {
+            id: row.id,
+            code: row.code,
+            name: row.name,
+            description: row.description,
+            system_content: row.system_content,
+            user_content: row.user_content,
+            custom_variables: row.custom_variables.0,
+            status: row.status,
+            is_default: row.is_default,
+            version_no: row.version_no,
+            created_by: row.created_by,
+            updated_by: row.updated_by,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct VersionRow {
+    id: i64,
+    prompt_id: i64,
+    version_no: i32,
+    action: String,
+    snapshot: Json<PromptSnapshot>,
+    operator_user_id: Option<i64>,
+    remark: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+impl From<VersionRow> for PromptVersion {
+    fn from(row: VersionRow) -> Self {
+        Self {
+            id: row.id,
+            prompt_id: row.prompt_id,
+            version_no: row.version_no,
+            action: PromptAction::parse(&row.action),
+            snapshot: row.snapshot.0,
+            operator_user_id: row.operator_user_id,
+            remark: row.remark,
+            created_at: row.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct EvalRow {
+    id: i64,
+    prompt_id: i64,
+    prompt_version_id: i64,
+    version_no: i32,
+    status: String,
+    total: i32,
+    passed: i32,
+    pass_rate: f32,
+    baseline_pass_rate: Option<f32>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+    provider: Option<String>,
+    model: Option<String>,
+    report: Json<serde_json::Value>,
+    created_by: Option<i64>,
+    created_at: DateTime<Utc>,
+}
+
+impl From<EvalRow> for PromptEvalReport {
+    fn from(row: EvalRow) -> Self {
+        Self {
+            id: row.id,
+            prompt_id: row.prompt_id,
+            prompt_version_id: row.prompt_version_id,
+            version_no: row.version_no,
+            status: row.status,
+            total: row.total,
+            passed: row.passed,
+            pass_rate: f64::from(row.pass_rate),
+            baseline_pass_rate: row.baseline_pass_rate.map(f64::from),
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            provider: row.provider,
+            model: row.model,
+            report: row.report.0,
+            created_by: row.created_by,
+            created_at: row.created_at,
+        }
+    }
+}
+
+macro_rules! prompt_columns {
+    () => {
+        "id, code, name, description, system_content, user_content, custom_variables, status,
+         is_default, version_no, created_by, updated_by, created_at, updated_at"
+    };
+}
+
+macro_rules! eval_columns {
+    () => {
+        "id, prompt_id, prompt_version_id, version_no, status, total, passed, pass_rate,
+         baseline_pass_rate, input_tokens, output_tokens, cost_micros, provider, model,
+         report, created_by, created_at"
+    };
+}
+
+/// 写入一条版本快照：主表写与历史写必须处于同一事务。
+async fn insert_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i64,
+    prompt_id: i64,
+    version_no: i32,
+    action: PromptAction,
+    snapshot: &PromptSnapshot,
+    operator: Option<i64>,
+    remark: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO sys_prompt_history
+            (id, prompt_id, version_no, action, snapshot, operator_user_id, remark)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(prompt_id)
+    .bind(version_no)
+    .bind(action.as_str())
+    .bind(Json(snapshot))
+    .bind(operator)
+    .bind(remark)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[async_trait]
+impl PromptRepository for PgStore {
+    async fn list(&self, query: &PromptQuery) -> anyhow::Result<Vec<Prompt>> {
+        let keyword = query
+            .keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let rows = sqlx::query_as::<_, PromptRow>(concat!(
+            "SELECT ",
+            prompt_columns!(),
+            " FROM sys_prompt
+             WHERE ($1::text IS NULL OR code ILIKE '%' || $1 || '%' OR name ILIKE '%' || $1 || '%')
+               AND ($2::smallint IS NULL OR status = $2)
+             ORDER BY updated_at DESC, id DESC"
+        ))
+        .bind(keyword)
+        .bind(query.status)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn find(&self, id: i64) -> anyhow::Result<Option<Prompt>> {
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "SELECT ",
+            prompt_columns!(),
+            " FROM sys_prompt WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_by_code(&self, code: &str) -> anyhow::Result<Option<Prompt>> {
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "SELECT ",
+            prompt_columns!(),
+            " FROM sys_prompt WHERE code = $1"
+        ))
+        .bind(code)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_default(&self) -> anyhow::Result<Option<Prompt>> {
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "SELECT ",
+            prompt_columns!(),
+            " FROM sys_prompt WHERE is_default AND status = 1 ORDER BY updated_at DESC LIMIT 1"
+        ))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn create(&self, draft: &PromptDraft, operator: Option<i64>) -> anyhow::Result<Prompt> {
+        let mut tx = self.pool.begin().await?;
+        let id = self.ids.next_id()?;
+        let code = draft
+            .code
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("新增提示词缺少编码"))?;
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "INSERT INTO sys_prompt
+                (id, code, name, description, system_content, user_content, custom_variables,
+                 status, is_default, version_no, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, 1, $9, $9)
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
+        .bind(code)
+        .bind(&draft.name)
+        .bind(&draft.description)
+        .bind(&draft.system_content)
+        .bind(&draft.user_content)
+        .bind(Json(&draft.custom_variables))
+        .bind(draft.status)
+        .bind(operator)
+        .fetch_one(&mut *tx)
+        .await?;
+        let prompt: Prompt = row.into();
+        insert_version(
+            &mut tx,
+            self.ids.next_id()?,
+            prompt.id,
+            prompt.version_no,
+            PromptAction::Create,
+            &PromptSnapshot::from_prompt(&prompt),
+            operator,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(prompt)
+    }
+
+    async fn update(
+        &self,
+        id: i64,
+        draft: &PromptDraft,
+        expected_version: i32,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<Prompt>> {
+        let mut tx = self.pool.begin().await?;
+        // 版本号在一条 UPDATE 内原子递增；compare 失败即乐观锁冲突
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "UPDATE sys_prompt SET
+                name = $2, description = $3, system_content = $4, user_content = $5,
+                custom_variables = $6, status = $7,
+                is_default = CASE WHEN $7 = 1 THEN is_default ELSE false END,
+                version_no = version_no + 1, updated_by = $8, updated_at = now()
+             WHERE id = $1 AND version_no = $9
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
+        .bind(&draft.name)
+        .bind(&draft.description)
+        .bind(&draft.system_content)
+        .bind(&draft.user_content)
+        .bind(Json(&draft.custom_variables))
+        .bind(draft.status)
+        .bind(operator)
+        .bind(expected_version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let prompt: Prompt = row.into();
+        insert_version(
+            &mut tx,
+            self.ids.next_id()?,
+            prompt.id,
+            prompt.version_no,
+            PromptAction::Update,
+            &PromptSnapshot::from_prompt(&prompt),
+            operator,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(prompt))
+    }
+
+    async fn delete(&self, id: i64, operator: Option<i64>) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "SELECT ",
+            prompt_columns!(),
+            " FROM sys_prompt WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let prompt: Prompt = row.into();
+        sqlx::query("DELETE FROM sys_prompt WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        // 删除也占用一个新版本号，避免与既有版本冲突；历史永不删除
+        let mut snapshot = PromptSnapshot::from_prompt(&prompt);
+        snapshot.version_no = prompt.version_no.saturating_add(1);
+        insert_version(
+            &mut tx,
+            self.ids.next_id()?,
+            prompt.id,
+            snapshot.version_no,
+            PromptAction::Delete,
+            &snapshot,
+            operator,
+            Some("删除提示词"),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn set_default(&self, id: i64, operator: Option<i64>) -> anyhow::Result<Option<Prompt>> {
+        let mut tx = self.pool.begin().await?;
+        // 先清空其它默认再置位：唯一部分索引在语句末校验，同事务内安全
+        sqlx::query("UPDATE sys_prompt SET is_default = false, updated_at = now() WHERE is_default AND id <> $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "UPDATE sys_prompt SET is_default = true, updated_by = $2, updated_at = now()
+             WHERE id = $1 AND status = 1
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
+        .bind(operator)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(row.into()))
+    }
+
+    async fn set_status(
+        &self,
+        id: i64,
+        status: i16,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<Prompt>> {
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "UPDATE sys_prompt SET
+                status = $2,
+                is_default = CASE WHEN $2 = 1 THEN is_default ELSE false END,
+                updated_by = $3, updated_at = now()
+             WHERE id = $1
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
+        .bind(status)
+        .bind(operator)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn versions(&self, prompt_id: i64) -> anyhow::Result<Vec<PromptVersion>> {
+        let rows = sqlx::query_as::<_, VersionRow>(
+            "SELECT id, prompt_id, version_no, action, snapshot, operator_user_id, remark, created_at
+             FROM sys_prompt_history
+             WHERE prompt_id = $1
+             ORDER BY version_no DESC, id DESC",
+        )
+        .bind(prompt_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn find_version(&self, version_id: i64) -> anyhow::Result<Option<PromptVersion>> {
+        let row = sqlx::query_as::<_, VersionRow>(
+            "SELECT id, prompt_id, version_no, action, snapshot, operator_user_id, remark, created_at
+             FROM sys_prompt_history WHERE id = $1",
+        )
+        .bind(version_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn rollback(
+        &self,
+        id: i64,
+        target_version_no: i32,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<Prompt>> {
+        let mut tx = self.pool.begin().await?;
+        let target = sqlx::query_as::<_, VersionRow>(
+            "SELECT id, prompt_id, version_no, action, snapshot, operator_user_id, remark, created_at
+             FROM sys_prompt_history WHERE prompt_id = $1 AND version_no = $2",
+        )
+        .bind(id)
+        .bind(target_version_no)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(target) = target else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        // 回滚到删除快照没有意义：主表已不存在
+        let snapshot = target.snapshot.0;
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "UPDATE sys_prompt SET
+                name = $2, description = $3, system_content = $4, user_content = $5,
+                custom_variables = $6, status = $7,
+                is_default = CASE WHEN $7 = 1 THEN is_default ELSE false END,
+                version_no = version_no + 1, updated_by = $8, updated_at = now()
+             WHERE id = $1
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
+        .bind(&snapshot.name)
+        .bind(&snapshot.description)
+        .bind(&snapshot.system_content)
+        .bind(&snapshot.user_content)
+        .bind(Json(&snapshot.custom_variables))
+        .bind(snapshot.status)
+        .bind(operator)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let prompt: Prompt = row.into();
+        insert_version(
+            &mut tx,
+            self.ids.next_id()?,
+            prompt.id,
+            prompt.version_no,
+            PromptAction::Rollback,
+            &PromptSnapshot::from_prompt(&prompt),
+            operator,
+            Some(&format!("回滚至 v{target_version_no}")),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(prompt))
+    }
+
+    async fn insert_eval(&self, report: &NewPromptEvalReport) -> anyhow::Result<PromptEvalReport> {
+        let id = self.ids.next_id()?;
+        let row = sqlx::query_as::<_, EvalRow>(concat!(
+            "INSERT INTO sys_prompt_eval
+                (id, prompt_id, prompt_version_id, version_no, status, total, passed, pass_rate,
+                 baseline_pass_rate, input_tokens, output_tokens, cost_micros, provider, model,
+                 report, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             RETURNING ",
+            eval_columns!()
+        ))
+        .bind(id)
+        .bind(report.prompt_id)
+        .bind(report.prompt_version_id)
+        .bind(report.version_no)
+        .bind(&report.status)
+        .bind(report.total)
+        .bind(report.passed)
+        .bind(report.pass_rate as f32)
+        .bind(report.baseline_pass_rate.map(|value| value as f32))
+        .bind(report.input_tokens)
+        .bind(report.output_tokens)
+        .bind(report.cost_micros)
+        .bind(&report.provider)
+        .bind(&report.model)
+        .bind(Json(&report.report))
+        .bind(report.created_by)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
+    }
+
+    async fn latest_eval(&self, prompt_id: i64) -> anyhow::Result<Option<PromptEvalReport>> {
+        let row = sqlx::query_as::<_, EvalRow>(concat!(
+            "SELECT ",
+            eval_columns!(),
+            " FROM sys_prompt_eval WHERE prompt_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))
+        .bind(prompt_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn latest_eval_for_version(
+        &self,
+        prompt_id: i64,
+        version_no: i32,
+    ) -> anyhow::Result<Option<PromptEvalReport>> {
+        let row = sqlx::query_as::<_, EvalRow>(concat!(
+            "SELECT ",
+            eval_columns!(),
+            " FROM sys_prompt_eval
+             WHERE prompt_id = $1 AND version_no = $2
+             ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))
+        .bind(prompt_id)
+        .bind(version_no)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn eval_history(&self, prompt_id: i64) -> anyhow::Result<Vec<PromptEvalReport>> {
+        let rows = sqlx::query_as::<_, EvalRow>(concat!(
+            "SELECT ",
+            eval_columns!(),
+            " FROM sys_prompt_eval WHERE prompt_id = $1 ORDER BY created_at DESC, id DESC LIMIT 50"
+        ))
+        .bind(prompt_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::infra::db::test_db;
+
+    fn draft(code: &str) -> PromptDraft {
+        PromptDraft {
+            code: Some(code.to_string()),
+            name: "集成测试提示词".to_string(),
+            description: Some("测试".to_string()),
+            system_content: "你是 {{user_name}}".to_string(),
+            user_content: "{{custom.product_name}}".to_string(),
+            custom_variables: BTreeMap::from([(
+                "product_name".to_string(),
+                "LingoMesh".to_string(),
+            )]),
+            status: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_update_rollback_and_delete_keep_history() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let code = format!("pg_prompt_{}", ids.next_id().unwrap());
+
+        let created = store.create(&draft(&code), Some(1)).await.unwrap();
+        assert_eq!(created.version_no, 1);
+        let versions = store.versions(created.id).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].action, PromptAction::Create);
+
+        let mut changed = draft(&code);
+        changed.system_content = "你是 {{user_name}}，请简洁回答".to_string();
+        let updated = store
+            .update(created.id, &changed, 1, Some(1))
+            .await
+            .unwrap()
+            .expect("版本匹配应更新成功");
+        assert_eq!(updated.version_no, 2);
+
+        // 旧版本号提交冲突
+        assert!(
+            store
+                .update(created.id, &changed, 1, Some(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let rolled = store
+            .rollback(created.id, 1, Some(1))
+            .await
+            .unwrap()
+            .expect("回滚目标存在");
+        assert_eq!(rolled.version_no, 3);
+        assert_eq!(rolled.system_content, "你是 {{user_name}}");
+        let versions = store.versions(created.id).await.unwrap();
+        assert_eq!(versions[0].action, PromptAction::Rollback);
+        assert_eq!(versions[0].remark.as_deref(), Some("回滚至 v1"));
+
+        assert!(store.delete(created.id, Some(1)).await.unwrap());
+        assert!(store.find(created.id).await.unwrap().is_none());
+        let versions = store.versions(created.id).await.unwrap();
+        assert_eq!(versions[0].action, PromptAction::Delete);
+        assert_eq!(versions[0].version_no, 4);
+        assert!(
+            store.find_version(versions[0].id).await.unwrap().is_some(),
+            "删除后历史与版本锚点仍可解析"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_switch_clears_others_and_disable_cancels_default() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+
+        // 清理可能存在的默认项，避免部分唯一索引冲突
+        sqlx::query("UPDATE sys_prompt SET is_default = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let first = store
+            .create(&draft(&format!("pg_a_{}", ids.next_id().unwrap())), Some(1))
+            .await
+            .unwrap();
+        let second = store
+            .create(&draft(&format!("pg_b_{}", ids.next_id().unwrap())), Some(1))
+            .await
+            .unwrap();
+
+        let default = store.set_default(first.id, Some(1)).await.unwrap().unwrap();
+        assert!(default.is_default);
+        let default = store
+            .set_default(second.id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(default.is_default);
+        assert!(
+            !store.find(first.id).await.unwrap().unwrap().is_default,
+            "设新默认时旧默认应清空"
+        );
+
+        let disabled = store
+            .set_status(second.id, 0, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(disabled.status, 0);
+        assert!(!disabled.is_default, "停用默认项应同步取消默认");
+        assert!(store.find_default().await.unwrap().is_none());
+
+        store.delete(first.id, Some(1)).await.unwrap();
+        store.delete(second.id, Some(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eval_report_roundtrip() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let prompt = store
+            .create(
+                &draft(&format!("pg_eval_{}", ids.next_id().unwrap())),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let version = store.versions(prompt.id).await.unwrap().remove(0);
+
+        let report = store
+            .insert_eval(&NewPromptEvalReport {
+                prompt_id: prompt.id,
+                prompt_version_id: version.id,
+                version_no: version.version_no,
+                status: "passed".to_string(),
+                total: 14,
+                passed: 13,
+                pass_rate: 13.0 / 14.0,
+                baseline_pass_rate: Some(0.9),
+                input_tokens: 100,
+                output_tokens: 20,
+                cost_micros: 30,
+                provider: Some("openai".to_string()),
+                model: Some("test".to_string()),
+                report: serde_json::json!({"tasks": []}),
+                created_by: Some(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.total, 14);
+
+        let latest = store.latest_eval(prompt.id).await.unwrap().unwrap();
+        assert_eq!(latest.id, report.id);
+        assert!((latest.pass_rate - 13.0 / 14.0).abs() < 1e-5);
+        let by_version = store
+            .latest_eval_for_version(prompt.id, version.version_no)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_version.id, report.id);
+
+        store.delete(prompt.id, Some(1)).await.unwrap();
+    }
+}

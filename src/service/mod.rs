@@ -9,6 +9,7 @@ pub mod llm;
 pub mod menu;
 pub mod message;
 pub mod post;
+pub mod prompt;
 pub mod role;
 pub mod storage_admin;
 pub mod tool_admin;

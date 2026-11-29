@@ -1,9 +1,9 @@
-//! LLM smoke 评测基线：真实模型 + 固定 golden 任务。
+//! LLM smoke 评测：真实模型 + 固定 golden 任务。
 //!
-//! 运行（在 backend 目录）：
-//! `cargo test llm_smoke_baseline --features llm-genai -- --ignored --nocapture`
-//!
-//! 报告写入 `eval/reports/baseline-*.json` 与 `eval/reports/latest.json`。
+//! 两种用法：
+//! - 管理端显式评测：`run_eval` 接收渲染后的提示词，报告由提示词服务归档；
+//! - 本地基线（在 backend 目录）：
+//!   `cargo test llm_smoke_baseline --features llm-genai -- --ignored --nocapture`
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,8 +18,8 @@ use crate::domain::llm::{
     AttachmentInput, ChatModel, Conversation, ConversationMessage, ConversationRepository,
     ModelError, Role, RunLimits, StopReason, ToolCall, ToolDef, ToolResult, cost_micros,
 };
+use crate::domain::prompt::RenderedPrompt;
 use crate::domain::scope::ScopeCondition;
-use crate::infra::llm::GenaiModel;
 use crate::service::access::CallerContext;
 use crate::service::llm::memory::{MemoryInjection, MemoryPort};
 use crate::service::llm::runner::{RunEvent, RunJob, RunOutcome, RunSink, run};
@@ -55,41 +55,69 @@ struct GoldenTask {
     max_latency_ms: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
-struct EvalReport {
-    generated_at: String,
-    provider: String,
-    model: String,
-    total: usize,
-    passed: usize,
-    pass_rate: f64,
-    input_tokens: i64,
-    output_tokens: i64,
-    cost_micros: i64,
-    tasks: Vec<TaskReport>,
+/// 一次评测的汇总报告；同时落库归档与返回给管理端。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EvalReport {
+    /// 生成时间
+    pub generated_at: String,
+    /// 提供方
+    pub provider: String,
+    /// 模型
+    pub model: String,
+    /// 任务总数
+    pub total: usize,
+    /// 通过数
+    pub passed: usize,
+    /// 通过率 0-1
+    pub pass_rate: f64,
+    /// 输入 token
+    pub input_tokens: i64,
+    /// 输出 token
+    pub output_tokens: i64,
+    /// 成本（微元）
+    pub cost_micros: i64,
+    /// 逐任务结果
+    pub tasks: Vec<TaskReport>,
 }
 
-#[derive(Debug, Serialize)]
-struct TaskReport {
-    id: String,
-    category: String,
-    passed: bool,
-    checks: Vec<CheckReport>,
-    latency_ms: i64,
-    stop: String,
-    input_tokens: i64,
-    output_tokens: i64,
-    cost_micros: i64,
-    content: String,
-    tool_calls: Vec<String>,
-    error: Option<String>,
+/// 单任务评测结果。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TaskReport {
+    /// 任务 id
+    pub id: String,
+    /// 分类
+    pub category: String,
+    /// 是否通过
+    pub passed: bool,
+    /// 检查项
+    pub checks: Vec<CheckReport>,
+    /// 耗时（毫秒）
+    pub latency_ms: i64,
+    /// 终止原因
+    pub stop: String,
+    /// 输入 token
+    pub input_tokens: i64,
+    /// 输出 token
+    pub output_tokens: i64,
+    /// 成本
+    pub cost_micros: i64,
+    /// 回复正文
+    pub content: String,
+    /// 工具调用名称
+    pub tool_calls: Vec<String>,
+    /// 错误
+    pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct CheckReport {
-    name: String,
-    passed: bool,
-    detail: String,
+/// 单项检查结果。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckReport {
+    /// 检查名
+    pub name: String,
+    /// 是否通过
+    pub passed: bool,
+    /// 说明
+    pub detail: String,
 }
 
 #[derive(Default)]
@@ -293,6 +321,7 @@ fn caller() -> CallerContext {
     }
 }
 
+#[cfg(all(test, feature = "llm-genai"))]
 fn load_llm_config() -> anyhow::Result<LlmConfig> {
     let raw = std::fs::read_to_string("config/app.toml")?;
     let root: toml::Value = toml::from_str(&raw)?;
@@ -307,16 +336,19 @@ fn load_llm_config() -> anyhow::Result<LlmConfig> {
     Ok(llm)
 }
 
+/// golden 任务在编译期嵌入，运行期不依赖工作目录。
 fn load_golden() -> anyhow::Result<GoldenFile> {
-    let raw = std::fs::read_to_string("eval/golden.json")?;
-    serde_json::from_str(&raw)
+    const GOLDEN: &str = include_str!("../../../eval/golden.json");
+    serde_json::from_str(GOLDEN)
         .map_err(|error| anyhow::anyhow!("解析 eval/golden.json 失败: {error}"))
 }
 
-async fn run_eval() -> anyhow::Result<EvalReport> {
-    dotenvy::dotenv().ok();
-    let llm = load_llm_config()?;
-    let model: Arc<dyn ChatModel> = Arc::new(GenaiModel::new(&llm)?);
+/// 用指定提示词跑一遍 golden 任务；报告由调用方归档。
+pub async fn run_eval(
+    llm: &LlmConfig,
+    model: Arc<dyn ChatModel>,
+    prompt: &RenderedPrompt,
+) -> anyhow::Result<EvalReport> {
     let golden = load_golden()?;
 
     let mut task_reports = Vec::with_capacity(golden.tasks.len());
@@ -331,6 +363,14 @@ async fn run_eval() -> anyhow::Result<EvalReport> {
                 block: block.clone(),
             }) as Arc<dyn MemoryPort>
         });
+        // 独立基线复跑时允许任务自带 system；评测具体提示词时统一使用被测提示词
+        let system_prompt = if prompt.version_id.is_none() {
+            task.system_prompt
+                .clone()
+                .unwrap_or_else(|| prompt.system.clone())
+        } else {
+            prompt.system.clone()
+        };
         let job = RunJob {
             run_id: i64::try_from(index).unwrap_or(0) + 1,
             user_id: 1,
@@ -357,11 +397,10 @@ async fn run_eval() -> anyhow::Result<EvalReport> {
                 ..RunLimits::default()
             },
             timeout: Duration::from_secs(llm.timeout_seconds.max(1)),
-            system_prompt: task
-                .system_prompt
-                .clone()
-                .unwrap_or_else(|| llm.system_prompt.clone()),
-            prompt_version: None,
+            // 评测对象就是待发布提示词：system / user 都按线上链路注入
+            system_prompt,
+            user_prompt: prompt.user.clone(),
+            prompt_version: prompt.version_id,
             working_state_enabled: llm.working_state_enabled,
             last_error: None,
             temperature: llm.temperature,
@@ -373,7 +412,7 @@ async fn run_eval() -> anyhow::Result<EvalReport> {
         let started = Instant::now();
         let result = run(job).await;
         let latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        task_reports.push(grade(task, &result, &sink, latency_ms, &llm));
+        task_reports.push(grade(task, &result, &sink, latency_ms, llm));
     }
 
     let total = task_reports.len();
@@ -546,6 +585,7 @@ fn json_payload(content: &str) -> &str {
     trimmed
 }
 
+#[cfg(all(test, feature = "llm-genai"))]
 fn write_report(report: &EvalReport) -> anyhow::Result<String> {
     std::fs::create_dir_all("eval/reports")?;
     let pretty = serde_json::to_string_pretty(report)?;
@@ -558,6 +598,7 @@ fn write_report(report: &EvalReport) -> anyhow::Result<String> {
     Ok(path)
 }
 
+#[cfg(all(test, feature = "llm-genai"))]
 fn print_summary(report: &EvalReport) {
     println!(
         "[llm-eval] model={}/{} tasks={} passed={} pass_rate={:.1}% tokens={}/{} cost_micros={}",
@@ -588,10 +629,17 @@ fn print_summary(report: &EvalReport) {
     }
 }
 
+#[cfg(all(test, feature = "llm-genai"))]
 #[tokio::test]
 #[ignore = "调用真实模型，需要 LLM_API_KEY 与网络"]
 async fn llm_smoke_baseline() {
-    let report = run_eval().await.expect("LLM smoke 评测失败");
+    dotenvy::dotenv().ok();
+    let llm = load_llm_config().expect("读取 [llm] 配置失败");
+    let model: Arc<dyn ChatModel> = Arc::new(crate::infra::llm::GenaiModel::new(&llm).unwrap());
+    let prompt = RenderedPrompt::fallback(llm.system_prompt.clone());
+    let report = run_eval(&llm, model, &prompt)
+        .await
+        .expect("LLM smoke 评测失败");
     let path = write_report(&report).expect("写入评测报告失败");
     print_summary(&report);
     println!("[llm-eval] report={path}");

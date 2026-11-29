@@ -6,6 +6,7 @@ pub mod file;
 pub mod llm;
 pub mod menu;
 pub mod post;
+pub mod prompt;
 pub mod role;
 pub mod scope;
 pub mod storage;
@@ -25,6 +26,10 @@ pub use file::{
 };
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};
+pub use prompt::{
+    NewPromptEvalReport, Prompt, PromptAction, PromptDraft, PromptEvalReport, PromptQuery,
+    PromptRepository, PromptSnapshot, PromptVersion, RenderedPrompt, VariableSource,
+};
 pub use role::{Role, RoleGrants, RoleInput, RoleRepository, UserRole};
 pub use scope::ScopeCondition;
 pub use storage::{Storage, StorageInput, StorageRepository, StorageSetting};

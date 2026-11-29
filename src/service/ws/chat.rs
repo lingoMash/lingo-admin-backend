@@ -30,6 +30,7 @@ use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::chat as llm_chat;
 use crate::service::llm::conversation::ConversationService;
 use crate::service::llm::runner::{RunEvent, RunSink, run};
+use crate::service::prompt::PromptRuntime;
 use crate::service::translate;
 use crate::state::AppState;
 use crate::utils::{id_json, time as utils_time};
@@ -386,6 +387,21 @@ impl ChatSession {
         let limits = llm_chat::run_limits(&self.state.config.llm);
         let worker_id = format!("ws-{}", self.user_id);
         let lease_seconds = self.state.config.llm.worker.lease_seconds;
+        // 提示词：默认提示词渲染 system / user，run 固化版本锚点，worker 恢复不漂移
+        let runtime = PromptRuntime::new(
+            self.state.repos.prompts.as_ref(),
+            self.state.repos.users.as_ref(),
+            self.state.repos.depts.as_ref(),
+            self.state.repos.posts.as_ref(),
+            &self.state.config.llm.system_prompt,
+        );
+        let rendered = match runtime.resolve_default(self.user_id).await {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                tracing::warn!(error = %error, user_id = self.user_id, "提示词渲染失败，回退配置");
+                runtime.fallback()
+            }
+        };
         let run_record = match self
             .state
             .repos
@@ -399,6 +415,7 @@ impl ChatSession {
                     max_tool_calls: limits.max_tool_calls,
                     max_attempts: self.state.config.llm.worker.max_attempts,
                     deadline_at: None,
+                    prompt_version_id: rendered.version_id,
                 },
                 &worker_id,
                 lease_seconds,
@@ -440,6 +457,7 @@ impl ChatSession {
             sink,
             worker_id,
             lease_seconds,
+            rendered_prompt: Some(rendered),
         });
         let semaphore = self.state.llm_semaphore.clone();
         let handle = tokio::spawn(async move {

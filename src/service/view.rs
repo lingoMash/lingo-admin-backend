@@ -5,7 +5,9 @@
 
 use serde_json::{Value, json};
 
-use crate::domain::{Dept, DictItem, DictType, Menu, Post, Role, User};
+use crate::domain::{
+    Dept, DictItem, DictType, Menu, Post, Prompt, PromptEvalReport, PromptVersion, Role, User,
+};
 use crate::service::dept::DeptNode;
 use crate::service::role::RoleView;
 use crate::service::user::{UserListItem, UserPageView};
@@ -195,4 +197,90 @@ pub fn dict_item_json(item: &DictItem) -> Value {
         "createdAt": unix_millis(item.created_at),
         "updatedAt": unix_millis(item.updated_at),
     })
+}
+
+/// 提示词列表项 JSON：正文只给摘要，避免列表体积过大。
+pub fn prompt_summary_json(prompt: &Prompt) -> Value {
+    json!({
+        "id": id_json::id_text(prompt.id),
+        "code": prompt.code,
+        "name": prompt.name,
+        "description": prompt.description,
+        "systemSummary": summarize(&prompt.system_content),
+        "userSummary": summarize(&prompt.user_content),
+        "customVariableCount": prompt.custom_variables.len(),
+        "status": prompt.status,
+        "isDefault": prompt.is_default,
+        "versionNo": prompt.version_no,
+        "updatedBy": id_json::opt_id_text(prompt.updated_by),
+        "createdAt": unix_millis(prompt.created_at),
+        "updatedAt": unix_millis(prompt.updated_at),
+    })
+}
+
+/// 提示词详情 JSON：正文与自定义变量全量返回。
+pub fn prompt_json(prompt: &Prompt) -> Value {
+    json!({
+        "id": id_json::id_text(prompt.id),
+        "code": prompt.code,
+        "name": prompt.name,
+        "description": prompt.description,
+        "systemContent": prompt.system_content,
+        "userContent": prompt.user_content,
+        "customVariables": prompt.custom_variables,
+        "status": prompt.status,
+        "isDefault": prompt.is_default,
+        "versionNo": prompt.version_no,
+        "createdBy": id_json::opt_id_text(prompt.created_by),
+        "updatedBy": id_json::opt_id_text(prompt.updated_by),
+        "createdAt": unix_millis(prompt.created_at),
+        "updatedAt": unix_millis(prompt.updated_at),
+    })
+}
+
+/// 提示词版本 JSON。
+pub fn prompt_version_json(version: &PromptVersion) -> Value {
+    json!({
+        "id": id_json::id_text(version.id),
+        "promptId": id_json::id_text(version.prompt_id),
+        "versionNo": version.version_no,
+        "action": version.action.as_str(),
+        "snapshot": version.snapshot,
+        "operatorUserId": id_json::opt_id_text(version.operator_user_id),
+        "remark": version.remark,
+        "createdAt": unix_millis(version.created_at),
+    })
+}
+
+/// 评测报告 JSON。
+pub fn prompt_eval_json(report: &PromptEvalReport) -> Value {
+    json!({
+        "id": id_json::id_text(report.id),
+        "promptId": id_json::id_text(report.prompt_id),
+        "promptVersionId": id_json::id_text(report.prompt_version_id),
+        "versionNo": report.version_no,
+        "status": report.status,
+        "total": report.total,
+        "passed": report.passed,
+        "passRate": report.pass_rate,
+        "baselinePassRate": report.baseline_pass_rate,
+        "inputTokens": report.input_tokens,
+        "outputTokens": report.output_tokens,
+        "costMicros": report.cost_micros,
+        "provider": report.provider,
+        "model": report.model,
+        "report": report.report,
+        "createdBy": id_json::opt_id_text(report.created_by),
+        "createdAt": unix_millis(report.created_at),
+    })
+}
+
+/// 正文摘要：换行压成空格并截断到 80 字。
+fn summarize(content: &str) -> String {
+    let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut summary: String = single_line.chars().take(80).collect();
+    if single_line.chars().count() > 80 {
+        summary.push('…');
+    }
+    summary
 }

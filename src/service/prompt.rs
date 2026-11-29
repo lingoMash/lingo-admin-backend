@@ -1,0 +1,747 @@
+//! 提示词服务：管理端 CRUD、默认切换门禁、预览，以及运行期渲染。
+//!
+//! 边界：
+//! - 管理操作按工具授权判定，运行期渲染不需要终端用户拥有任何 prompt 权限；
+//! - 校验与渲染复用 `domain::prompt` 的纯函数，预览与线上一致；
+//! - 评测门禁只读取已归档报告，不在切换默认时同步调用模型。
+
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+
+use crate::config::LlmEvalConfig;
+use crate::domain::llm::estimate_text_tokens;
+use crate::domain::prompt::{
+    BUILTIN_VARIABLES, CODE_MAX_CHARS, DESCRIPTION_MAX_CHARS, NAME_MAX_CHARS, PromptSection,
+    RenderedPrompt, VariableValues, render_prompt, valid_custom_key, validate_content,
+    validate_custom_variables,
+};
+use crate::domain::{
+    DeptRepository, PostRepository, Prompt, PromptDraft, PromptEvalReport, PromptQuery,
+    PromptRepository, PromptVersion, UserRepository,
+};
+use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool};
+
+/// 管理端服务依赖。
+pub struct PromptService<'a> {
+    prompts: &'a dyn PromptRepository,
+    tools: &'a dyn crate::domain::ToolRepository,
+    users: &'a dyn UserRepository,
+    depts: &'a dyn DeptRepository,
+    posts: &'a dyn PostRepository,
+    eval: LlmEvalConfig,
+}
+
+impl<'a> PromptService<'a> {
+    /// 绑定仓储与评测门禁配置。
+    pub fn new(
+        prompts: &'a dyn PromptRepository,
+        tools: &'a dyn crate::domain::ToolRepository,
+        users: &'a dyn UserRepository,
+        depts: &'a dyn DeptRepository,
+        posts: &'a dyn PostRepository,
+        eval: LlmEvalConfig,
+    ) -> Self {
+        Self {
+            prompts,
+            tools,
+            users,
+            depts,
+            posts,
+            eval,
+        }
+    }
+
+    /// 列表。
+    pub async fn list(
+        &self,
+        caller: &CallerContext,
+        query: &PromptQuery,
+    ) -> Result<Vec<Prompt>, AppError> {
+        ensure_tool(caller, self.tools, "prompt.list").await?;
+        Ok(self.prompts.list(query).await?)
+    }
+
+    /// 详情。
+    pub async fn get(&self, caller: &CallerContext, id: i64) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.get").await?;
+        self.prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))
+    }
+
+    /// 新增：生成 v1 与 create 历史。
+    pub async fn create(
+        &self,
+        caller: &CallerContext,
+        draft: &PromptDraft,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.create").await?;
+        let draft = normalize(draft, true)?;
+        let code = draft
+            .code
+            .clone()
+            .ok_or_else(|| AppError::BadRequest("提示词编码不能为空".into()))?;
+        if self.prompts.find_by_code(&code).await?.is_some() {
+            return Err(AppError::BadRequest("提示词编码已存在".into()));
+        }
+        Ok(self.prompts.create(&draft, Some(caller.user_id)).await?)
+    }
+
+    /// 编辑：带版本号乐观锁，生成新版本。
+    pub async fn update(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        version_no: i32,
+        draft: &PromptDraft,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.update").await?;
+        let draft = normalize(draft, false)?;
+        self.prompts
+            .update(id, &draft, version_no, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| AppError::Conflict("提示词已被其他管理员修改，请刷新后重试".into()))
+    }
+
+    /// 删除主表并保留历史。
+    pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "prompt.delete").await?;
+        if self.prompts.find(id).await?.is_none() {
+            return Err(AppError::NotFound("提示词不存在".into()));
+        }
+        if !self.prompts.delete(id, Some(caller.user_id)).await? {
+            return Err(AppError::NotFound("提示词不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 设为默认：先过评测门禁，再清空其它默认。
+    pub async fn set_default(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<DefaultOutcome, AppError> {
+        ensure_tool(caller, self.tools, "prompt.default").await?;
+        let prompt = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+        if prompt.status != 1 {
+            return Err(AppError::BadRequest("停用的提示词不能设为默认".into()));
+        }
+        let warnings = self.check_gate(&prompt).await?;
+        let prompt = self
+            .prompts
+            .set_default(id, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在或已停用".into()))?;
+        Ok(DefaultOutcome { prompt, warnings })
+    }
+
+    /// 启停：停用默认项时同步取消默认。
+    pub async fn set_status(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        status: i16,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.status").await?;
+        if status != 0 && status != 1 {
+            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        }
+        if self.prompts.find(id).await?.is_none() {
+            return Err(AppError::NotFound("提示词不存在".into()));
+        }
+        self.prompts
+            .set_status(id, status, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))
+    }
+
+    /// 版本历史：主表删除后仍可查询，供运行锚点追溯。
+    pub async fn versions(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<Vec<PromptVersion>, AppError> {
+        ensure_tool(caller, self.tools, "prompt.get").await?;
+        Ok(self.prompts.versions(id).await?)
+    }
+
+    /// 回滚：复制目标版本为新版本。
+    pub async fn rollback(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        target_version_no: i32,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.rollback").await?;
+        if target_version_no <= 0 {
+            return Err(AppError::BadRequest("回滚目标版本号不合法".into()));
+        }
+        self.prompts
+            .rollback(id, target_version_no, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词或目标版本不存在".into()))
+    }
+
+    /// 预览：用调用者身份渲染并估算 token。
+    pub async fn preview(
+        &self,
+        caller: &CallerContext,
+        draft: &PromptDraft,
+    ) -> Result<PreviewOutcome, AppError> {
+        ensure_tool(caller, self.tools, "prompt.preview").await?;
+        // 预览只关心正文与变量：编码 / 名称未填完不应阻断
+        let mut draft = draft.clone();
+        draft.code = None;
+        if draft.name.trim().is_empty() {
+            draft.name = "预览".to_string();
+        }
+        let normalized = normalize(&draft, false)?;
+        let values = self.variable_values(caller.user_id).await;
+        let (system, user) = render_prompt(
+            &normalized.system_content,
+            &normalized.user_content,
+            &normalized.custom_variables,
+            &values,
+        );
+        let variables = self
+            .variable_entries(&normalized.custom_variables, &values)
+            .await;
+        Ok(PreviewOutcome {
+            system_tokens: estimate_text_tokens(&system),
+            user_tokens: user.as_deref().map(estimate_text_tokens).unwrap_or(0),
+            system,
+            user,
+            variables,
+        })
+    }
+
+    /// 内置变量元数据：含示例值与是否允许用于系统提示。
+    pub async fn variables(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<&'static [crate::domain::prompt::BuiltinVariable], AppError> {
+        ensure_tool(caller, self.tools, "prompt.get").await?;
+        Ok(BUILTIN_VARIABLES)
+    }
+
+    /// 评测授权：由接口层在调用模型前显式校验。
+    pub async fn ensure_eval(&self, caller: &CallerContext) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "prompt.eval").await
+    }
+
+    /// 评测历史。
+    pub async fn eval_history(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<Vec<PromptEvalReport>, AppError> {
+        ensure_tool(caller, self.tools, "prompt.get").await?;
+        Ok(self.prompts.eval_history(id).await?)
+    }
+
+    /// 解析提示词当前版本的快照，供评测渲染。
+    pub async fn render_current(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<(Prompt, PromptVersion, RenderedPrompt), AppError> {
+        let prompt = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+        let version = self
+            .prompts
+            .versions(id)
+            .await?
+            .into_iter()
+            .find(|version| version.version_no == prompt.version_no)
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("提示词当前版本缺少历史快照")))?;
+        let values = self.variable_values(caller.user_id).await;
+        let (system, user) = render_prompt(
+            &prompt.system_content,
+            &prompt.user_content,
+            &prompt.custom_variables,
+            &values,
+        );
+        let rendered = RenderedPrompt {
+            version_id: Some(version.id),
+            prompt_id: Some(prompt.id),
+            version_no: Some(prompt.version_no),
+            system,
+            user,
+        };
+        Ok((prompt, version, rendered))
+    }
+
+    /// 归档评测报告；`run` 由调用方执行后传入结果。
+    pub async fn save_eval(
+        &self,
+        caller: &CallerContext,
+        prompt: &Prompt,
+        version: &PromptVersion,
+        report: &crate::service::llm::eval::EvalReport,
+    ) -> Result<PromptEvalReport, AppError> {
+        // 对比上一版本的最近一次报告；没有基线时留空
+        let baseline = if version.version_no > 1 {
+            self.prompts
+                .latest_eval_for_version(prompt.id, version.version_no - 1)
+                .await?
+                .map(|report| report.pass_rate)
+        } else {
+            None
+        };
+        let status = if report.total > 0 && report.passed == report.total {
+            "passed"
+        } else {
+            "failed"
+        };
+        let report_json = serde_json::to_value(report)
+            .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
+        Ok(self
+            .prompts
+            .insert_eval(&crate::domain::NewPromptEvalReport {
+                prompt_id: prompt.id,
+                prompt_version_id: version.id,
+                version_no: version.version_no,
+                status: status.to_string(),
+                total: i32::try_from(report.total).unwrap_or(i32::MAX),
+                passed: i32::try_from(report.passed).unwrap_or(i32::MAX),
+                pass_rate: report.pass_rate,
+                baseline_pass_rate: baseline,
+                input_tokens: report.input_tokens,
+                output_tokens: report.output_tokens,
+                cost_micros: report.cost_micros,
+                provider: Some(report.provider.clone()),
+                model: Some(report.model.clone()),
+                report: report_json,
+                created_by: Some(caller.user_id),
+            })
+            .await?)
+    }
+
+    /// 评测门禁：off 放行；warn 返回告警；block 直接拒绝。
+    async fn check_gate(&self, prompt: &Prompt) -> Result<Vec<String>, AppError> {
+        if self.eval.is_off() {
+            return Ok(Vec::new());
+        }
+        let latest = self
+            .prompts
+            .latest_eval(prompt.id)
+            .await?
+            .filter(|report| report.version_no == prompt.version_no);
+        let Some(latest) = latest else {
+            let message = "当前版本尚未完成评测".to_string();
+            return self.gate_result(message);
+        };
+        let mut failures = Vec::new();
+        if latest.status == "error" {
+            failures.push("最近一次评测执行失败".to_string());
+        }
+        if latest.pass_rate < self.eval.min_pass_rate {
+            failures.push(format!(
+                "评测通过率 {:.1}% 低于门禁 {:.1}%",
+                latest.pass_rate * 100.0,
+                self.eval.min_pass_rate * 100.0
+            ));
+        }
+        if let Some(baseline) = latest.baseline_pass_rate
+            && baseline - latest.pass_rate > self.eval.max_regression
+        {
+            failures.push(format!(
+                "评测通过率较上一版下降 {:.1} 个百分点，超过允许的 {:.1}",
+                (baseline - latest.pass_rate) * 100.0,
+                self.eval.max_regression * 100.0
+            ));
+        }
+        if failures.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.gate_result(failures.join("；"))
+    }
+
+    /// 按门禁模式处理失败原因。
+    fn gate_result(&self, message: String) -> Result<Vec<String>, AppError> {
+        if self.eval.is_block() {
+            Err(AppError::BadRequest(format!(
+                "评测门禁未通过：{message}；如需强制切换请先将 llm.eval.mode 调整为 warn 或 off"
+            )))
+        } else {
+            tracing::warn!(%message, "提示词评测门禁告警");
+            Ok(vec![format!("评测门禁告警：{message}")])
+        }
+    }
+
+    /// 调用者身份对应的变量值；读取失败按空值降级，不阻断预览。
+    async fn variable_values(&self, user_id: i64) -> VariableValues {
+        let user = self.users.find_by_id(user_id).await.ok().flatten();
+        let Some(user) = user else {
+            return VariableValues::new("", "", "", "", Utc::now());
+        };
+        let dept_name = self
+            .depts
+            .find(user.dept_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|dept| dept.name)
+            .unwrap_or_default();
+        let post_name = match user.post_id {
+            Some(post_id) => self
+                .posts
+                .find(post_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|post| post.name)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        VariableValues::new(
+            &user.user_name,
+            user.nickname.as_deref().unwrap_or_default(),
+            &dept_name,
+            &post_name,
+            Utc::now(),
+        )
+    }
+
+    /// 预览用变量清单：内置变量 + 自定义变量，带渲染后的实际值。
+    async fn variable_entries(
+        &self,
+        custom: &BTreeMap<String, String>,
+        values: &VariableValues,
+    ) -> Vec<PreviewVariable> {
+        let mut entries: Vec<PreviewVariable> = BUILTIN_VARIABLES
+            .iter()
+            .map(|variable| PreviewVariable {
+                name: variable.name.to_string(),
+                label: variable.label.to_string(),
+                value: values.get(variable.name).to_string(),
+                custom: false,
+                system_allowed: variable.system_allowed,
+            })
+            .collect();
+        entries.extend(custom.iter().map(|(key, value)| PreviewVariable {
+            name: format!("custom.{key}"),
+            label: key.clone(),
+            value: value.clone(),
+            custom: true,
+            system_allowed: true,
+        }));
+        entries
+    }
+}
+
+/// 运行期提示词解析：默认提示词或指定版本快照。
+pub struct PromptRuntime<'a> {
+    prompts: &'a dyn PromptRepository,
+    users: &'a dyn UserRepository,
+    depts: &'a dyn DeptRepository,
+    posts: &'a dyn PostRepository,
+    /// `[llm].system_prompt` 兜底文本
+    fallback_system: String,
+}
+
+impl<'a> PromptRuntime<'a> {
+    /// 绑定仓储与兜底系统提示。
+    pub fn new(
+        prompts: &'a dyn PromptRepository,
+        users: &'a dyn UserRepository,
+        depts: &'a dyn DeptRepository,
+        posts: &'a dyn PostRepository,
+        fallback_system: &str,
+    ) -> Self {
+        Self {
+            prompts,
+            users,
+            depts,
+            posts,
+            fallback_system: fallback_system.to_string(),
+        }
+    }
+
+    /// 新 run：读取当前默认提示词并渲染；没有默认时回退配置。
+    pub async fn resolve_default(&self, user_id: i64) -> anyhow::Result<RenderedPrompt> {
+        let Some(prompt) = self.prompts.find_default().await? else {
+            return Ok(self.fallback());
+        };
+        let values = self.variable_values(user_id).await;
+        let (system, user) = render_prompt(
+            &prompt.system_content,
+            &prompt.user_content,
+            &prompt.custom_variables,
+            &values,
+        );
+        // 版本锚点必须存在：worker 恢复按此 id 重渲染
+        let version_id = self
+            .prompts
+            .versions(prompt.id)
+            .await?
+            .into_iter()
+            .find(|version| version.version_no == prompt.version_no)
+            .map(|version| version.id);
+        if version_id.is_none() {
+            tracing::warn!(
+                prompt_id = prompt.id,
+                version_no = prompt.version_no,
+                "默认提示词缺少版本快照，本轮不固化版本锚点"
+            );
+        }
+        Ok(RenderedPrompt {
+            version_id,
+            prompt_id: Some(prompt.id),
+            version_no: Some(prompt.version_no),
+            system,
+            user,
+        })
+    }
+
+    /// 恢复 run：按版本锚点读取同一快照重渲染；缺失时回退配置。
+    pub async fn resolve_version(
+        &self,
+        version_id: i64,
+        user_id: i64,
+    ) -> anyhow::Result<Option<RenderedPrompt>> {
+        let Some(version) = self.prompts.find_version(version_id).await? else {
+            return Ok(None);
+        };
+        let values = self.variable_values(user_id).await;
+        let (system, user) = render_prompt(
+            &version.snapshot.system_content,
+            &version.snapshot.user_content,
+            &version.snapshot.custom_variables,
+            &values,
+        );
+        Ok(Some(RenderedPrompt {
+            version_id: Some(version.id),
+            prompt_id: Some(version.prompt_id),
+            version_no: Some(version.version_no),
+            system,
+            user,
+        }))
+    }
+
+    /// 配置兜底。
+    pub fn fallback(&self) -> RenderedPrompt {
+        RenderedPrompt::fallback(self.fallback_system.trim().to_string())
+    }
+
+    /// 调用者身份对应的变量值；读取失败按空值降级，并记录 debug 便于排查。
+    async fn variable_values(&self, user_id: i64) -> VariableValues {
+        let user = self.users.find_by_id(user_id).await.ok().flatten();
+        let Some(user) = user else {
+            tracing::debug!(user_id, "提示词变量缺失用户信息，按空串替换");
+            return VariableValues::new("", "", "", "", Utc::now());
+        };
+        let dept_name = match self.depts.find(user.dept_id).await.ok().flatten() {
+            Some(dept) => dept.name,
+            None => {
+                tracing::debug!(
+                    user_id,
+                    dept_id = user.dept_id,
+                    "提示词变量 dept_name 缺失，按空串替换"
+                );
+                String::new()
+            }
+        };
+        let post_name = match user.post_id {
+            Some(post_id) => match self.posts.find(post_id).await.ok().flatten() {
+                Some(post) => post.name,
+                None => {
+                    tracing::debug!(user_id, post_id, "提示词变量 post_name 缺失，按空串替换");
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        VariableValues::new(
+            &user.user_name,
+            user.nickname.as_deref().unwrap_or_default(),
+            &dept_name,
+            &post_name,
+            Utc::now(),
+        )
+    }
+}
+
+/// 预览结果。
+#[derive(Debug, Clone)]
+pub struct PreviewOutcome {
+    /// 渲染后的系统提示
+    pub system: String,
+    /// 渲染后的用户提示
+    pub user: Option<String>,
+    /// 系统提示估算 token
+    pub system_tokens: i64,
+    /// 用户提示估算 token
+    pub user_tokens: i64,
+    /// 变量与实际值
+    pub variables: Vec<PreviewVariable>,
+}
+
+/// 预览变量条目。
+#[derive(Debug, Clone)]
+pub struct PreviewVariable {
+    /// 变量名（不含花括号）
+    pub name: String,
+    /// 展示名称
+    pub label: String,
+    /// 渲染后的实际值
+    pub value: String,
+    /// 是否自定义变量
+    pub custom: bool,
+    /// 是否允许用于系统提示
+    pub system_allowed: bool,
+}
+
+/// 设为默认的结果：提示词与告警。
+#[derive(Debug, Clone)]
+pub struct DefaultOutcome {
+    /// 更新后的提示词
+    pub prompt: Prompt,
+    /// 门禁告警（warn 模式）
+    pub warnings: Vec<String>,
+}
+
+/// 归一化并校验写入参数。
+fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, AppError> {
+    let code = draft
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if require_code && code.is_none() {
+        return Err(AppError::BadRequest("提示词编码不能为空".into()));
+    }
+    if let Some(code) = code.as_deref() {
+        if code.chars().count() > CODE_MAX_CHARS {
+            return Err(AppError::BadRequest(format!(
+                "提示词编码长度不能超过 {CODE_MAX_CHARS} 个字符"
+            )));
+        }
+        if !valid_custom_key(code) {
+            return Err(AppError::BadRequest(
+                "提示词编码只能包含小写字母、数字与下划线，且以小写字母开头".into(),
+            ));
+        }
+    }
+
+    let name = draft.name.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("提示词名称不能为空".into()));
+    }
+    if name.chars().count() > NAME_MAX_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "提示词名称长度不能超过 {NAME_MAX_CHARS} 个字符"
+        )));
+    }
+
+    let description = draft
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(description) = description.as_deref()
+        && description.chars().count() > DESCRIPTION_MAX_CHARS
+    {
+        return Err(AppError::BadRequest(format!(
+            "提示词描述长度不能超过 {DESCRIPTION_MAX_CHARS} 个字符"
+        )));
+    }
+
+    if draft.status != 0 && draft.status != 1 {
+        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+    }
+
+    let custom_variables: BTreeMap<String, String> = draft
+        .custom_variables
+        .iter()
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect();
+    validate_custom_variables(&custom_variables).map_err(AppError::BadRequest)?;
+
+    validate_content(
+        PromptSection::System,
+        &draft.system_content,
+        &custom_variables,
+    )
+    .map_err(AppError::BadRequest)?;
+    validate_content(PromptSection::User, &draft.user_content, &custom_variables)
+        .map_err(AppError::BadRequest)?;
+
+    Ok(PromptDraft {
+        code,
+        name: name.to_string(),
+        description,
+        system_content: draft.system_content.clone(),
+        user_content: draft.user_content.clone(),
+        custom_variables,
+        status: draft.status,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> PromptDraft {
+        PromptDraft {
+            code: Some("assistant".to_string()),
+            name: "助手".to_string(),
+            description: None,
+            system_content: "你是 {{user_name}}".to_string(),
+            user_content: "请使用 {{custom.product_name}}".to_string(),
+            custom_variables: BTreeMap::from([(
+                "product_name".to_string(),
+                "LingoMesh".to_string(),
+            )]),
+            status: 1,
+        }
+    }
+
+    #[test]
+    fn normalizes_code_name_and_variables() {
+        let mut value = draft();
+        value.name = "  助手  ".to_string();
+        value.code = Some("  assistant  ".to_string());
+        value.custom_variables =
+            BTreeMap::from([("  product_name  ".to_string(), "  LingoMesh  ".to_string())]);
+        let normalized = normalize(&value, true).unwrap();
+        assert_eq!(normalized.name, "助手");
+        assert_eq!(normalized.code.as_deref(), Some("assistant"));
+        assert_eq!(normalized.custom_variables["product_name"], "LingoMesh");
+    }
+
+    #[test]
+    fn rejects_invalid_code_and_content() {
+        let mut value = draft();
+        value.code = Some("Bad-Code".to_string());
+        assert!(normalize(&value, true).is_err());
+
+        let mut value = draft();
+        value.system_content = "{{nickname}}".to_string();
+        assert!(normalize(&value, true).is_err());
+
+        let mut value = draft();
+        value.user_content = "{{custom.missing}}".to_string();
+        assert!(normalize(&value, true).is_err());
+    }
+
+    #[test]
+    fn requires_code_only_on_create() {
+        let mut value = draft();
+        value.code = None;
+        assert!(normalize(&value, true).is_err());
+        assert!(normalize(&value, false).is_ok());
+    }
+}

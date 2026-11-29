@@ -118,6 +118,8 @@ pub struct RunJob {
     pub timeout: Duration,
     /// 静态系统提示
     pub system_prompt: String,
+    /// 用户提示：每轮前置拼接到最后一条用户消息，仅本次调用生效
+    pub user_prompt: Option<String>,
     /// 提示词版本 id；提示词管理未接线时为空
     pub prompt_version: Option<i64>,
     /// 是否注入工作记忆
@@ -299,6 +301,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         conversation_id: job.conversation_id,
                         token_budget: job.context_token_budget,
                         system_prompt: &job.system_prompt,
+                        user_prompt: job.user_prompt.as_deref(),
                         prompt_version: job.prompt_version,
                         retry: state.retry_requested(),
                         memory_block: memory.as_ref().map(|memory| memory.block.as_str()),
@@ -995,6 +998,7 @@ mod tests {
                 cancel_requested: false,
                 last_error: None,
                 attempt: 1,
+                prompt_version_id: None,
             }))
         }
 
@@ -1117,6 +1121,7 @@ mod tests {
             limits,
             timeout: Duration::from_secs(1),
             system_prompt: "你是助手".to_string(),
+            user_prompt: None,
             prompt_version: None,
             working_state_enabled: true,
             last_error: None,

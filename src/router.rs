@@ -105,6 +105,28 @@ pub fn build(state: AppState) -> Router {
             "/system/menus/{id}",
             axum::routing::put(api::menu::update).delete(api::menu::delete),
         )
+        // 提示词管理
+        .route(
+            "/system/prompts",
+            get(api::prompt::list).post(api::prompt::create),
+        )
+        .route("/system/prompts/variables", get(api::prompt::variables))
+        .route("/system/prompts/preview", post(api::prompt::preview))
+        .route(
+            "/system/prompts/{id}",
+            get(api::prompt::get)
+                .put(api::prompt::update)
+                .delete(api::prompt::delete),
+        )
+        .route(
+            "/system/prompts/{id}/default",
+            put(api::prompt::set_default),
+        )
+        .route("/system/prompts/{id}/status", put(api::prompt::set_status))
+        .route("/system/prompts/{id}/versions", get(api::prompt::versions))
+        .route("/system/prompts/{id}/rollback", post(api::prompt::rollback))
+        .route("/system/prompts/{id}/eval", post(api::prompt::eval))
+        .route("/system/prompts/{id}/evals", get(api::prompt::evals))
         // 文件管理（上传 / 列表 / 删除）与存储连接配置
         .route(
             "/system/files",

@@ -13,6 +13,7 @@ pub fn catalog() -> Vec<ToolSpec> {
     tools.extend(query_tools());
     tools.extend(asset_tools());
     tools.extend(platform_tools());
+    tools.extend(prompt_tools());
     tools
 }
 
@@ -800,10 +801,142 @@ fn platform_tools() -> Vec<ToolSpec> {
     ]
 }
 
+/// 提示词管理工具：仅面向管理接口，不暴露给大模型（避免模型改写自身指令）。
+fn prompt_tools() -> Vec<ToolSpec> {
+    vec![
+        api_tool(
+            "prompt.list",
+            "查询提示词清单（按名称 / 编码与状态筛选）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string"},
+                    "status": {"type": "integer", "enum": [0, 1]}
+                }
+            }),
+        ),
+        api_tool(
+            "prompt.get",
+            "按 id 查询提示词详情与版本历史",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        api_tool(
+            "prompt.create",
+            "新增提示词（生成 v1 与 create 历史）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "systemContent": {"type": "string"},
+                    "userContent": {"type": "string"},
+                    "customVariables": {"type": "object"},
+                    "status": {"type": "integer", "enum": [0, 1]}
+                },
+                "required": ["code", "name"]
+            }),
+        ),
+        api_tool(
+            "prompt.update",
+            "编辑提示词（body 带 versionNo 乐观锁，生成新版本）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "systemContent": {"type": "string"},
+                    "userContent": {"type": "string"},
+                    "customVariables": {"type": "object"},
+                    "status": {"type": "integer", "enum": [0, 1]},
+                    "versionNo": {"type": "integer"}
+                },
+                "required": ["id", "name", "versionNo"]
+            }),
+        ),
+        api_tool(
+            "prompt.delete",
+            "删除提示词主表（历史与运行锚点保留）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        api_tool(
+            "prompt.default",
+            "设为默认提示词（事务内清空其它默认，并校验评测门禁）",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+        api_tool(
+            "prompt.status",
+            "启用 / 停用提示词（停用默认项时同步取消默认）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "status": {"type": "integer", "enum": [0, 1]}
+                },
+                "required": ["id", "status"]
+            }),
+        ),
+        api_tool(
+            "prompt.rollback",
+            "回滚到指定版本（复制旧快照为新版本）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "versionNo": {"type": "integer"}
+                },
+                "required": ["id", "versionNo"]
+            }),
+        ),
+        api_tool(
+            "prompt.preview",
+            "渲染预览提示词（复用后端渲染器，返回 token 估算）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "systemContent": {"type": "string"},
+                    "userContent": {"type": "string"},
+                    "customVariables": {"type": "object"}
+                }
+            }),
+        ),
+        api_tool(
+            "prompt.eval",
+            "对提示词当前版本运行显式评测并归档报告",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+    ]
+}
+
 /// 读取工具：同时面向接口与大模型，供跨模块先读后写。
 fn read_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
     ToolSpec {
         exposure: "both".to_string(),
+        ..tool(name, description, input_schema)
+    }
+}
+
+/// 接口专用工具：不暴露给大模型（含敏感信息或依赖进程内实时状态）。
+fn api_tool(name: &str, description: &str, input_schema: Value) -> ToolSpec {
+    ToolSpec {
+        exposure: "api".to_string(),
         ..tool(name, description, input_schema)
     }
 }
@@ -876,6 +1009,7 @@ mod tests {
             "file",
             "storage",
             "config",
+            "prompt",
         ] {
             let list = format!("{domain}.list");
             let get = format!("{domain}.get");
@@ -884,6 +1018,29 @@ mod tests {
         }
         for name in ["dict.item.list", "log.login.list", "log.oper.list"] {
             assert!(names.contains(name), "缺少 {name}");
+        }
+    }
+
+    #[test]
+    fn prompt_tools_are_api_only() {
+        let tools = catalog();
+        for name in [
+            "prompt.list",
+            "prompt.get",
+            "prompt.create",
+            "prompt.update",
+            "prompt.delete",
+            "prompt.default",
+            "prompt.status",
+            "prompt.rollback",
+            "prompt.preview",
+            "prompt.eval",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("缺少工具 {name}"));
+            assert_eq!(tool.exposure, "api", "{name} 不应暴露给大模型");
         }
     }
 }

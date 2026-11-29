@@ -19,6 +19,7 @@ use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::context;
 use crate::service::llm::memory::MemoryService;
 use crate::service::llm::runner::{self, RunEvent, RunJob, RunSink};
+use crate::service::prompt::PromptRuntime;
 use crate::state::AppState;
 
 /// 恢复用事件出口：没有在线客户端，只记录关键节点。
@@ -267,6 +268,29 @@ async fn build_job(
 
     let caller = resolve_caller(state, record.user_id).await?;
 
+    // 提示词：按 run 固化的版本锚点重渲染；没有锚点或快照缺失时回退配置
+    let runtime = PromptRuntime::new(
+        state.repos.prompts.as_ref(),
+        state.repos.users.as_ref(),
+        state.repos.depts.as_ref(),
+        state.repos.posts.as_ref(),
+        &state.config.llm.system_prompt,
+    );
+    let rendered = match record.prompt_version_id {
+        Some(version_id) => match runtime.resolve_version(version_id, record.user_id).await {
+            Ok(Some(rendered)) => rendered,
+            Ok(None) => {
+                tracing::warn!(run_id, version_id, "提示词版本快照缺失，回退配置");
+                runtime.fallback()
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, run_id, version_id, "提示词版本渲染失败，回退配置");
+                runtime.fallback()
+            }
+        },
+        None => runtime.fallback(),
+    };
+
     // 长期记忆：恢复运行同样注入历史记忆，来源消息为最后一条用户消息
     Ok(RunAssembler::from_state(state, model).assemble(RunInput {
         record,
@@ -277,6 +301,7 @@ async fn build_job(
         sink: Arc::new(LogSink { run_id }),
         worker_id: owner.to_string(),
         lease_seconds,
+        rendered_prompt: Some(rendered),
     }))
 }
 

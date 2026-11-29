@@ -38,6 +38,8 @@ pub struct ContextInput<'a> {
     pub token_budget: i64,
     /// 静态系统提示
     pub system_prompt: &'a str,
+    /// 用户提示：前置拼接到最后一条用户消息
+    pub user_prompt: Option<&'a str>,
     /// 提示词版本 id；提示词管理未接线时为空
     pub prompt_version: Option<i64>,
     /// 是否因上一轮回复不相关而重试
@@ -121,6 +123,10 @@ impl<'a> ContextBuilder<'a> {
         // 不进入 system，避免同一 run 内两次调用的 system 前缀不一致。
         if input.retry {
             prepend_to_last_user(&mut messages, RETRY_DIRECTIVE);
+        }
+        // 管理员配置的用户提示词同属本轮指令：紧跟纠偏之后、原文之前，不落库
+        if let Some(prompt) = input.user_prompt.filter(|text| !text.trim().is_empty()) {
+            prepend_to_last_user(&mut messages, prompt);
         }
 
         if input.token_budget > 0 {
@@ -584,6 +590,7 @@ mod tests {
             conversation_id: 1,
             token_budget: 0,
             system_prompt: "你是助手",
+            user_prompt: None,
             prompt_version: None,
             retry,
             memory_block: Some("<memory_context>偏好中文</memory_context>"),
@@ -709,6 +716,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                user_prompt: None,
                 prompt_version: None,
                 retry: false,
                 memory_block: Some(&memory),
@@ -762,6 +770,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                user_prompt: None,
                 prompt_version: None,
                 retry: false,
                 memory_block: Some(&other_memory),
@@ -780,6 +789,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_prompt_prepends_to_last_user_message_only() {
+        let repo = StubRepo {
+            history: vec![
+                ConversationMessage {
+                    id: 1,
+                    role: Role::User,
+                    content: "第一问".to_string(),
+                    created_at: Utc::now(),
+                },
+                ConversationMessage {
+                    id: 2,
+                    role: Role::Assistant,
+                    content: "回答".to_string(),
+                    created_at: Utc::now(),
+                },
+                ConversationMessage {
+                    id: 3,
+                    role: Role::User,
+                    content: "当前问题".to_string(),
+                    created_at: Utc::now(),
+                },
+            ],
+        };
+        let built = ContextBuilder::new(&repo)
+            .build(ContextInput {
+                conversation_id: 1,
+                token_budget: 0,
+                system_prompt: "你是助手",
+                user_prompt: Some("按表格回答"),
+                prompt_version: Some(42),
+                retry: false,
+                memory_block: None,
+                memory_ids: &[],
+                memory_hash: None,
+                working_state: None,
+                tools: &[],
+                rounds: &[],
+                tool_result_max_tokens: 4000,
+                tool_result_total_tokens: 8000,
+                tool_result_max_rounds: 4,
+            })
+            .await
+            .unwrap();
+
+        let system = built.system.as_deref().unwrap_or_default();
+        assert!(system.contains("你是助手"));
+        assert!(!system.contains("按表格回答"), "用户提示不能进入 system");
+        assert_eq!(built.messages[0].content, "第一问", "历史消息不受影响");
+        assert_eq!(built.messages[2].content, "按表格回答\n\n当前问题");
+        assert_eq!(built.meta["promptVersion"], 42);
+    }
+
+    #[tokio::test]
     async fn pinned_over_limit_is_rejected_instead_of_truncated() {
         let repo = StubRepo {
             history: Vec::new(),
@@ -791,6 +853,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: &system,
+                user_prompt: None,
                 prompt_version: None,
                 retry: false,
                 memory_block: None,
@@ -827,6 +890,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 200,
                 system_prompt: "你是助手",
+                user_prompt: None,
                 prompt_version: None,
                 retry: false,
                 memory_block: Some(&memory),
@@ -872,6 +936,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 300,
                 system_prompt: "你是助手",
+                user_prompt: None,
                 prompt_version: None,
                 retry: false,
                 memory_block: None,

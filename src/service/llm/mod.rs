@@ -8,11 +8,9 @@ pub mod assembly;
 pub mod chat;
 pub mod context;
 pub mod conversation;
+pub mod eval;
 pub mod memory;
 pub mod policy;
 pub mod runner;
 pub mod tool_bridge;
 pub mod worker;
-
-#[cfg(all(test, feature = "llm-genai"))]
-mod eval;
