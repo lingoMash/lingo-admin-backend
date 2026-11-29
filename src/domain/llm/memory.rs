@@ -3,6 +3,8 @@
 //! L5 起步只做「关键词 + 重要度 + 时间衰减」：检索在应用侧打分，SQL 只按
 //! 作用域与有效期粗筛，避免中文分词扩展进入默认迁移链。向量召回留作可选演进。
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
@@ -355,7 +357,11 @@ pub fn score_memory(record: &MemoryRecord, keywords: &[String], now: DateTime<Ut
     hit * KEYWORD_WEIGHT + importance * IMPORTANCE_WEIGHT + recency * RECENCY_WEIGHT
 }
 
-/// 过滤失效记录、低于相关性阈值的记录，并按得分截断：得分相同时新记录优先。
+/// 过滤失效记录、低于相关性阈值的记录，同一 `dedupe_key` 只保留一个赢家，
+/// 再按得分截断；得分相同时新记录优先。
+///
+/// 去重发生在用户级与会话级候选合并之后：同键优先来源等级更高（显式 > 工具 > 推断），
+/// 同级优先更新时间较新，再按得分与 id 决定，避免两处作用域注入互相矛盾的同一条事实。
 pub fn select_memories(
     records: Vec<MemoryRecord>,
     keywords: &[String],
@@ -363,21 +369,61 @@ pub fn select_memories(
     limit: usize,
     min_score: f64,
 ) -> Vec<MemoryRecord> {
-    let mut scored: Vec<(f64, MemoryRecord)> = records
+    let scored: Vec<(f64, MemoryRecord)> = records
         .into_iter()
         .filter(|record| !is_expired(record, now))
         .map(|record| (score_memory(&record, keywords, now), record))
         .filter(|(score, _)| *score >= min_score)
         .collect();
-    scored.sort_by(|(left_score, left), (right_score, right)| {
+
+    let mut winners: HashMap<String, (f64, MemoryRecord)> = HashMap::new();
+    let mut plain: Vec<(f64, MemoryRecord)> = Vec::new();
+    for (score, record) in scored {
+        match record.dedupe_key.as_ref() {
+            Some(key) => {
+                let replace = winners.get(key).is_none_or(|(current_score, current)| {
+                    prefer_candidate(&record, score, current, *current_score)
+                });
+                if replace {
+                    winners.insert(key.clone(), (score, record));
+                }
+            }
+            None => plain.push((score, record)),
+        }
+    }
+
+    let mut merged: Vec<(f64, MemoryRecord)> = winners.into_values().chain(plain).collect();
+    merged.sort_by(|(left_score, left), (right_score, right)| {
         right_score
             .partial_cmp(left_score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| right.id.cmp(&left.id))
     });
-    scored.truncate(limit);
-    scored.into_iter().map(|(_, record)| record).collect()
+    merged.truncate(limit);
+    merged.into_iter().map(|(_, record)| record).collect()
+}
+
+/// 同键候选的胜负：来源等级 > 更新时间 > 得分 > id。
+fn prefer_candidate(
+    candidate: &MemoryRecord,
+    candidate_score: f64,
+    current: &MemoryRecord,
+    current_score: f64,
+) -> bool {
+    let candidate_rank = candidate.source.rank();
+    let current_rank = current.source.rank();
+    if candidate_rank != current_rank {
+        return candidate_rank > current_rank;
+    }
+    match candidate.updated_at.cmp(&current.updated_at) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            candidate_score > current_score
+                || (candidate_score == current_score && candidate.id > current.id)
+        }
+    }
 }
 
 /// 单条记忆的固定格式开销：类别、来源、日期与分隔符的粗估。
@@ -714,6 +760,37 @@ mod tests {
         let selected = select_memories(records, &["偏好".to_string()], now, 10, 0.4);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, 1);
+    }
+
+    #[test]
+    fn same_dedupe_key_keeps_explicit_then_newer() {
+        let now = Utc::now();
+        let mut explicit = memory(1, "用户偏好中文", 3, 10);
+        explicit.dedupe_key = Some("偏好中文".to_string());
+        explicit.source = MemorySource::Explicit;
+        let mut tool = memory(2, "用户偏好中文", 5, 0);
+        tool.dedupe_key = Some("偏好中文".to_string());
+        tool.source = MemorySource::Tool;
+
+        // 来源等级优先：即使工具记忆更新、得分更高，也保留显式记忆
+        let selected = select_memories(vec![tool.clone(), explicit], &[], now, 10, 0.0);
+        assert_eq!(selected.len(), 1, "同键只保留一个赢家");
+        assert_eq!(selected[0].id, 1, "显式记忆优先");
+
+        // 同级时保留更新记录
+        let mut older = memory(3, "用户偏好中文", 3, 10);
+        older.dedupe_key = Some("偏好中文".to_string());
+        let newer = memory(4, "用户偏好中文", 3, 0);
+        let mut newer = newer;
+        newer.dedupe_key = Some("偏好中文".to_string());
+        let selected = select_memories(vec![older, newer], &[], now, 10, 0.0);
+        assert_eq!(selected[0].id, 4, "同级按更新时间取新");
+
+        // 不同键各保留一条
+        let mut other = memory(5, "用户偏好英文", 3, 0);
+        other.dedupe_key = Some("偏好英文".to_string());
+        let selected = select_memories(vec![tool, other], &[], now, 10, 0.0);
+        assert_eq!(selected.len(), 2, "不同去重键不应互相覆盖");
     }
 
     #[test]

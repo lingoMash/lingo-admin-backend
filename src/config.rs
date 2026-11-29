@@ -616,7 +616,7 @@ impl Default for LlmMemoryConfig {
         Self {
             enabled: true,
             retrieval: RetrievalMode::Keyword,
-            max_inject: 8,
+            max_inject: 5,
             max_inject_tokens: 800,
             min_score: 0.2,
             candidate_limit: 50,
@@ -637,6 +637,9 @@ impl LlmMemoryConfig {
         }
         if self.max_inject == 0 {
             anyhow::bail!("记忆注入条数必须大于 0：llm.memory.max_inject");
+        }
+        if self.max_inject > 8 {
+            anyhow::bail!("记忆注入条数不得超过硬上限 8：llm.memory.max_inject");
         }
         if self.max_inject_tokens == 0 {
             anyhow::bail!("记忆注入 token 上限必须大于 0：llm.memory.max_inject_tokens");
@@ -908,6 +911,18 @@ api_key_env = "LLM_API_KEY"
     fn accepts_keyword_retrieval() {
         let config = llm_config("[memory]\nretrieval = \"keyword\"");
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_memory_inject_above_hard_cap() {
+        let config = llm_config("[memory]\nmax_inject = 9");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.memory.max_inject"), "{error}");
+    }
+
+    #[test]
+    fn memory_inject_defaults_to_soft_limit() {
+        assert_eq!(LlmMemoryConfig::default().max_inject, 5);
     }
 
     #[test]

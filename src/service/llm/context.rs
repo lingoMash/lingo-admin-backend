@@ -17,6 +17,15 @@ use crate::service::llm::conversation::ConversationService;
 /// 每次调用模型携带的最近消息条数。
 pub const CONTEXT_MESSAGE_LIMIT: i64 = 20;
 
+/// pinned 段运行期硬上限；超出直接失败，不截断。
+const MAX_PINNED_TOKENS: i64 = 4000;
+/// 工作记忆 token 上限。
+const MAX_WORKING_TOKENS: i64 = 400;
+/// 摘要 token 上限。
+const MAX_SUMMARY_TOKENS: usize = 1000;
+/// recent 最低保留：6 轮约 12 条消息。
+const MIN_RECENT_MESSAGES: usize = 12;
+
 /// 上一轮回复与用户意图不匹配时追加的系统提示。
 pub const RETRY_DIRECTIVE: &str =
     "上一次回复没有直接给出用户要的结果。请直接回答或调用合适的工具，不要寒暄或改换话题。";
@@ -77,28 +86,16 @@ impl<'a> ContextBuilder<'a> {
     }
 
     /// 装配一次模型输入。
+    ///
+    /// 预算按固定优先级分配：pinned > 当前 user > working > 工具结果
+    /// > recent 最低保留 > summary > memory；memory 最后让位，空召回合法。
     pub async fn build(&self, input: ContextInput<'_>) -> anyhow::Result<BuiltContext> {
-        let mut messages = ConversationService::new(self.repo)
-            .recent_context(input.conversation_id, CONTEXT_MESSAGE_LIMIT)
-            .await?;
-        let compaction = compact(&mut messages, input.token_budget);
-        if compaction.is_compacted() {
-            tracing::debug!(
-                conversation_id = input.conversation_id,
-                dropped = compaction.dropped,
-                estimated_tokens = compaction.estimated_tokens,
-                "上下文超出预算，已折叠为摘要"
-            );
-        }
-        // 重试纠偏属于本轮指令：先写入 user 段，再前置记忆，得到「记忆 → 纠偏 → 原文」。
-        // 不进入 system，避免同一 run 内两次调用的 system 前缀不一致。
-        if input.retry {
-            prepend_to_last_user(&mut messages, RETRY_DIRECTIVE);
-        }
-        if let Some(block) = input.memory_block.filter(|block| !block.trim().is_empty()) {
-            prepend_to_last_user(&mut messages, block);
-        }
         let system = compose_system_prompt(input.system_prompt, !input.tools.is_empty());
+        let system_tokens = estimate_text_tokens(&system);
+        if system_tokens > MAX_PINNED_TOKENS {
+            anyhow::bail!("系统提示约 {system_tokens} token，超过 pinned 上限 {MAX_PINNED_TOKENS}");
+        }
+        let tools_tokens = estimate_tools_tokens(input.tools);
         let mut rounds = prune_tool_rounds(
             input.rounds,
             ToolResultBudget {
@@ -107,21 +104,107 @@ impl<'a> ContextBuilder<'a> {
                 max_rounds: input.tool_result_max_rounds,
             },
         );
-        if let Some(block) = input.working_state.filter(|block| !block.trim().is_empty()) {
+        let tool_result_tokens = estimate_tool_result_tokens(&rounds);
+        let working_state = input
+            .working_state
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| truncate_to_tokens(block, MAX_WORKING_TOKENS));
+        let working_tokens = working_state
+            .as_deref()
+            .map(estimate_text_tokens)
+            .unwrap_or(0);
+
+        let mut messages = ConversationService::new(self.repo)
+            .recent_context(input.conversation_id, CONTEXT_MESSAGE_LIMIT)
+            .await?;
+        // 重试纠偏属于本轮指令：先写入 user 段，再前置记忆，得到「记忆 → 纠偏 → 原文」。
+        // 不进入 system，避免同一 run 内两次调用的 system 前缀不一致。
+        if input.retry {
+            prepend_to_last_user(&mut messages, RETRY_DIRECTIVE);
+        }
+
+        if input.token_budget > 0 {
+            let reserved = system_tokens + tools_tokens + tool_result_tokens + working_tokens;
+            let history_budget = input.token_budget.saturating_sub(reserved);
+            if history_budget <= 0 {
+                anyhow::bail!(
+                    "上下文预算不足：system / 工具 / 工作记忆占用 {reserved} token，预算 {}",
+                    input.token_budget
+                );
+            }
+            let keep = MIN_RECENT_MESSAGES.min(messages.len());
+            let recent_tokens = estimate_tokens(&messages[messages.len().saturating_sub(keep)..]);
+            if recent_tokens > history_budget {
+                anyhow::bail!(
+                    "上下文预算不足：最近 {keep} 条消息需要 {recent_tokens} token，可用 {history_budget}"
+                );
+            }
+            let compaction = compact(
+                &mut messages,
+                history_budget,
+                MIN_RECENT_MESSAGES,
+                MAX_SUMMARY_TOKENS,
+            );
+            if compaction.is_compacted() {
+                tracing::debug!(
+                    conversation_id = input.conversation_id,
+                    dropped = compaction.dropped,
+                    estimated_tokens = compaction.estimated_tokens,
+                    "上下文超出预算，已折叠为摘要"
+                );
+            }
+            trim_history_to_budget(&mut messages, history_budget);
+        }
+
+        // memory 是最后一级预算：放不下时整块放弃，不挤占 recent 与工具结果
+        let mut memory_used = input.memory_block.filter(|block| !block.trim().is_empty());
+        if input.token_budget > 0 {
+            let base = system_tokens
+                + tools_tokens
+                + tool_result_tokens
+                + working_tokens
+                + estimate_tokens(&messages);
+            if base > input.token_budget {
+                anyhow::bail!(
+                    "上下文预算不足：基础段占用 {base} token，预算 {}",
+                    input.token_budget
+                );
+            }
+            if let Some(block) = memory_used {
+                if estimate_text_tokens(block) > input.token_budget.saturating_sub(base) {
+                    memory_used = None;
+                }
+            }
+        }
+
+        if let Some(block) = memory_used {
+            prepend_to_last_user(&mut messages, block);
+        }
+        if let Some(block) = working_state.as_deref() {
             append_working_state(&mut messages, &mut rounds.rounds, block);
         }
+        let memory_ids: &[i64] = if memory_used.is_some() {
+            input.memory_ids
+        } else {
+            &[]
+        };
+        let memory_hash = if memory_used.is_some() {
+            input.memory_hash
+        } else {
+            None
+        };
         let meta = context_meta(
             &system,
             &messages,
             input.tools,
             &rounds,
             MemoryMeta {
-                block: input.memory_block,
-                ids: input.memory_ids,
-                hash: input.memory_hash,
+                block: memory_used,
+                ids: memory_ids,
+                hash: memory_hash,
             },
             input.prompt_version,
-            input.working_state,
+            working_state.as_deref(),
         );
         Ok(BuiltContext {
             system: (!system.is_empty()).then_some(system),
@@ -129,6 +212,74 @@ impl<'a> ContextBuilder<'a> {
             rounds: rounds.rounds,
             meta,
         })
+    }
+}
+
+/// 估算 pinned 之外的固定段（工具 schema）token。
+fn estimate_tools_tokens(tools: &[ToolDef]) -> i64 {
+    tools
+        .iter()
+        .map(|tool| {
+            estimate_text_tokens(&tool.name)
+                + estimate_text_tokens(&tool.description)
+                + estimate_text_tokens(&tool.input_schema.to_string())
+        })
+        .sum()
+}
+
+/// 估算工具结果段 token（剪枝后的副本）。
+fn estimate_tool_result_tokens(pruned: &ToolRoundPrune) -> i64 {
+    pruned
+        .rounds
+        .iter()
+        .flat_map(|round| round.results.iter())
+        .map(|result| estimate_text_tokens(&result.output))
+        .sum()
+}
+
+/// 按 token 上限截断文本；用于工作记忆的硬上限。
+fn truncate_to_tokens(text: &str, max_tokens: i64) -> String {
+    if max_tokens <= 0 {
+        return String::new();
+    }
+    if estimate_text_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    // 省略号本身也占 token：正文按 max_tokens - 1 截断，保证加上标记后不超限
+    let body_limit = max_tokens.saturating_sub(1);
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if estimate_text_tokens(&out) > body_limit {
+            out.pop();
+            out.push('…');
+            break;
+        }
+    }
+    out
+}
+
+/// 压缩后仍超预算时，从最早的非摘要消息开始丢弃；必要时再丢弃摘要。
+fn trim_history_to_budget(messages: &mut Vec<ChatMessage>, budget: i64) {
+    while estimate_tokens(messages) > budget {
+        let keep = MIN_RECENT_MESSAGES.min(messages.len());
+        let removable = messages.len().saturating_sub(keep);
+        let start = usize::from(
+            messages
+                .first()
+                .is_some_and(|message| message.content.starts_with("<conversation_summary>")),
+        );
+        if start >= removable {
+            break;
+        }
+        messages.remove(start);
+    }
+    if estimate_tokens(messages) > budget
+        && messages
+            .first()
+            .is_some_and(|message| message.content.starts_with("<conversation_summary>"))
+    {
+        messages.remove(0);
     }
 }
 
@@ -212,20 +363,8 @@ fn context_meta(
     let message_tokens = estimate_tokens(messages);
     let history_tokens = message_tokens.saturating_sub(memory_tokens);
     let working_tokens = working_state.map(estimate_text_tokens).unwrap_or(0);
-    let tools_tokens: i64 = tools
-        .iter()
-        .map(|tool| {
-            estimate_text_tokens(&tool.name)
-                + estimate_text_tokens(&tool.description)
-                + estimate_text_tokens(&tool.input_schema.to_string())
-        })
-        .sum();
-    let tool_result_tokens: i64 = pruned
-        .rounds
-        .iter()
-        .flat_map(|round| round.results.iter())
-        .map(|result| estimate_text_tokens(&result.output))
-        .sum();
+    let tools_tokens = estimate_tools_tokens(tools);
+    let tool_result_tokens = estimate_tool_result_tokens(pruned);
     json!({
         "sectionOrder": ["pinned", "summary", "recent", "memory", "working", "tool"],
         "systemTokens": system_tokens,
@@ -530,10 +669,15 @@ mod tests {
 
     #[tokio::test]
     async fn p0_2_injection_location_and_role_are_stable() {
-        let mut history = Vec::new();
+        let mut history = vec![ConversationMessage {
+            id: 1,
+            role: Role::User,
+            content: "<conversation_summary>较早对话的摘要</conversation_summary>".to_string(),
+            created_at: Utc::now(),
+        }];
         for index in 0..10 {
             history.push(ConversationMessage {
-                id: i64::from(index) + 1,
+                id: i64::from(index) + 2,
                 role: if index % 2 == 0 {
                     Role::User
                 } else {
@@ -544,7 +688,7 @@ mod tests {
             });
         }
         history.push(ConversationMessage {
-            id: 11,
+            id: 12,
             role: Role::User,
             content: "当前问题".to_string(),
             created_at: Utc::now(),
@@ -563,7 +707,7 @@ mod tests {
         let built = builder
             .build(ContextInput {
                 conversation_id: 1,
-                token_budget: 120,
+                token_budget: 0,
                 system_prompt: "你是助手",
                 prompt_version: None,
                 retry: false,
@@ -616,7 +760,7 @@ mod tests {
         let other = builder
             .build(ContextInput {
                 conversation_id: 1,
-                token_budget: 120,
+                token_budget: 0,
                 system_prompt: "你是助手",
                 prompt_version: None,
                 retry: false,
@@ -633,5 +777,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(built.system, other.system, "记忆变化不能改变 system 前缀");
+    }
+
+    #[tokio::test]
+    async fn pinned_over_limit_is_rejected_instead_of_truncated() {
+        let repo = StubRepo {
+            history: Vec::new(),
+        };
+        let system = "字".repeat(4001);
+        let builder = ContextBuilder::new(&repo);
+        let error = builder
+            .build(ContextInput {
+                conversation_id: 1,
+                token_budget: 0,
+                system_prompt: &system,
+                prompt_version: None,
+                retry: false,
+                memory_block: None,
+                memory_ids: &[],
+                memory_hash: None,
+                working_state: None,
+                tools: &[],
+                rounds: &[],
+                tool_result_max_tokens: 4000,
+                tool_result_total_tokens: 8000,
+                tool_result_max_rounds: 4,
+            })
+            .await
+            .err()
+            .expect("系统提示超限应失败")
+            .to_string();
+        assert!(error.contains("pinned"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn memory_yields_before_budget_failure() {
+        let repo = StubRepo {
+            history: vec![ConversationMessage {
+                id: 1,
+                role: Role::User,
+                content: "问题".to_string(),
+                created_at: Utc::now(),
+            }],
+        };
+        let memory = format!("<memory_context>{}</memory_context>", "记忆".repeat(100));
+        let builder = ContextBuilder::new(&repo);
+        let built = builder
+            .build(ContextInput {
+                conversation_id: 1,
+                token_budget: 200,
+                system_prompt: "你是助手",
+                prompt_version: None,
+                retry: false,
+                memory_block: Some(&memory),
+                memory_ids: &[1],
+                memory_hash: Some("hash"),
+                working_state: None,
+                tools: &[],
+                rounds: &[],
+                tool_result_max_tokens: 4000,
+                tool_result_total_tokens: 8000,
+                tool_result_max_rounds: 4,
+            })
+            .await
+            .expect("放不下时应丢弃记忆而不是失败");
+        assert_eq!(built.meta["memoryPresent"], false);
+        assert_eq!(built.meta["memoryIds"], json!([]));
+        assert!(
+            built
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("<memory_context>"))
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_minimum_over_budget_is_rejected() {
+        let history = (0..12)
+            .map(|index| ConversationMessage {
+                id: i64::from(index) + 1,
+                role: if index % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: "内容".repeat(50),
+                created_at: Utc::now(),
+            })
+            .collect();
+        let repo = StubRepo { history };
+        let builder = ContextBuilder::new(&repo);
+        let error = builder
+            .build(ContextInput {
+                conversation_id: 1,
+                token_budget: 300,
+                system_prompt: "你是助手",
+                prompt_version: None,
+                retry: false,
+                memory_block: None,
+                memory_ids: &[],
+                memory_hash: None,
+                working_state: None,
+                tools: &[],
+                rounds: &[],
+                tool_result_max_tokens: 4000,
+                tool_result_total_tokens: 8000,
+                tool_result_max_rounds: 4,
+            })
+            .await
+            .err()
+            .expect("最近消息超预算应失败")
+            .to_string();
+        assert!(error.contains("最近"), "{error}");
+    }
+
+    #[test]
+    fn working_state_truncation_respects_token_cap() {
+        let truncated = truncate_to_tokens(&"目".repeat(1000), MAX_WORKING_TOKENS);
+        assert!(estimate_text_tokens(&truncated) <= MAX_WORKING_TOKENS);
+        assert!(truncated.ends_with('…'));
     }
 }

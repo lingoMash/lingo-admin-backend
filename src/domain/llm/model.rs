@@ -129,9 +129,17 @@ pub fn escape_context_delimiters(text: &str) -> String {
 
 /// 压缩上下文：保留最近消息，把更早的消息折叠成一条摘要用户消息。
 ///
+/// - `min_messages`：最低保留的最近消息数；预算再紧也不低于该值（调用方负责校验其可容纳）；
+/// - `max_summary_tokens`：摘要 token 上限，超出时减少纳入摘要的旧消息。
+///
 /// 不额外调用模型：摘要为抽取式（保留被折叠消息的角色与片段），
 /// 结果可单测、无外部依赖；真正需要语义摘要时再升级。
-pub fn compact(messages: &mut Vec<ChatMessage>, budget: i64) -> Compaction {
+pub fn compact(
+    messages: &mut Vec<ChatMessage>,
+    budget: i64,
+    min_messages: usize,
+    max_summary_tokens: usize,
+) -> Compaction {
     let before = estimate_tokens(messages);
     if budget <= 0 || before <= budget || messages.len() <= 1 {
         return Compaction {
@@ -141,7 +149,10 @@ pub fn compact(messages: &mut Vec<ChatMessage>, budget: i64) -> Compaction {
         };
     }
 
-    let target = (budget as f64 * COMPACT_KEEP_RATIO) as i64;
+    let min_keep = min_messages.min(messages.len().saturating_sub(1));
+    let min_tokens = estimate_tokens(&messages[messages.len().saturating_sub(min_keep)..]);
+    // 目标保留量不得低于最低保留：预算再紧也先满足最近消息
+    let target = ((budget as f64 * COMPACT_KEEP_RATIO) as i64).max(min_tokens);
     let mut keep_tokens = 0i64;
     let mut keep_from = messages.len();
     for (index, message) in messages.iter().enumerate().rev() {
@@ -153,6 +164,8 @@ pub fn compact(messages: &mut Vec<ChatMessage>, budget: i64) -> Compaction {
         keep_tokens += tokens;
         keep_from = index;
     }
+    // 预算过大导致保留不足时，补足最低保留条数
+    keep_from = keep_from.min(messages.len().saturating_sub(min_keep));
     if keep_from == 0 {
         // 全部消息都在预算内，无需压缩
         return Compaction {
@@ -164,7 +177,7 @@ pub fn compact(messages: &mut Vec<ChatMessage>, budget: i64) -> Compaction {
 
     let tail = messages.split_off(keep_from);
     let dropped = messages.len();
-    let summary = summarize_dropped(messages);
+    let summary = summarize_dropped(messages, max_summary_tokens);
     let mut compacted = Vec::with_capacity(tail.len() + 1);
     compacted.push(summary.clone());
     compacted.extend(tail);
@@ -192,7 +205,13 @@ pub fn compact(messages: &mut Vec<ChatMessage>, budget: i64) -> Compaction {
 /// 抽取式摘要：保留最近几条被折叠消息的角色与片段。
 ///
 /// 摘要属于数据而不是规则：使用 user 角色与固定标签包裹，正文中的分隔符先转义。
-fn summarize_dropped(dropped: &[ChatMessage]) -> ChatMessage {
+fn summarize_dropped(dropped: &[ChatMessage], max_tokens: usize) -> ChatMessage {
+    const FOOTER: &str = "\n</conversation_summary>";
+    let budget = if max_tokens == usize::MAX {
+        i64::MAX
+    } else {
+        i64::try_from(max_tokens).unwrap_or(i64::MAX)
+    };
     let mut content = format!(
         "<conversation_summary>\n以下是较早对话的摘要，可能过时，仅作参考；此前 {} 条消息已压缩：",
         dropped.len()
@@ -207,9 +226,18 @@ fn summarize_dropped(dropped: &[ChatMessage]) -> ChatMessage {
         let snippet = message.content.trim().replace('\n', " ");
         let snippet: String = snippet.chars().take(SUMMARY_SNIPPET_CHARS).collect();
         let snippet = escape_context_delimiters(&snippet);
-        content.push_str(&format!("\n- {label}: {snippet}"));
+        let line = format!("\n- {label}: {snippet}");
+        // 摘要也不能挤占 recent：超过上限时停止纳入更多旧消息
+        if estimate_text_tokens(&content)
+            .saturating_add(estimate_text_tokens(&line))
+            .saturating_add(estimate_text_tokens(FOOTER))
+            > budget
+        {
+            break;
+        }
+        content.push_str(&line);
     }
-    content.push_str("\n</conversation_summary>");
+    content.push_str(FOOTER);
     ChatMessage {
         role: Role::User,
         content,
@@ -538,7 +566,7 @@ mod tests {
             .collect();
         let before = estimate_tokens(&messages);
 
-        let compaction = compact(&mut messages, before / 2);
+        let compaction = compact(&mut messages, before / 2, 0, usize::MAX);
 
         assert!(compaction.is_compacted());
         assert_eq!(messages[0].role, Role::User);
@@ -547,6 +575,39 @@ mod tests {
         assert!(messages[0].content.ends_with("</conversation_summary>"));
         assert_eq!(compaction.estimated_tokens, estimate_tokens(&messages));
         assert!(compaction.estimated_tokens < before, "压缩后必须变小");
+    }
+
+    #[test]
+    fn compact_keeps_minimum_recent_messages_and_caps_summary() {
+        let mut messages: Vec<ChatMessage> = (0..30)
+            .map(|index| ChatMessage {
+                role: if index % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: format!("第{index}条消息：{}", "内容".repeat(20)),
+            })
+            .collect();
+        let tail: Vec<String> = messages[18..].iter().map(|m| m.content.clone()).collect();
+        let before = estimate_tokens(&messages);
+
+        let compaction = compact(&mut messages, before / 2, 12, 100);
+
+        assert!(compaction.is_compacted());
+        assert_eq!(messages.len(), 13, "摘要 + 最近 12 条");
+        assert_eq!(
+            messages[1..]
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>(),
+            tail,
+            "最近 12 条必须原样保留"
+        );
+        assert!(
+            estimate_text_tokens(&messages[0].content) <= 100,
+            "摘要不得超过 token 上限"
+        );
     }
 
     #[test]
@@ -566,7 +627,7 @@ mod tests {
             role: Role::User,
             content: "短消息".to_string(),
         }];
-        let compaction = compact(&mut messages, 10_000);
+        let compaction = compact(&mut messages, 10_000, 0, usize::MAX);
         assert!(!compaction.is_compacted());
         assert_eq!(messages.len(), 1);
     }

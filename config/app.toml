@@ -162,8 +162,8 @@ enabled = true
 # 检索方式：keyword（关键词 + 重要度 + 时间衰减）
 # vector / hybrid 尚未实现，配置为这两种值会在启动期报错
 retrieval = "keyword"
-# 每次注入模型的最大记忆条数（硬上限；软默认 5 条由 token 预算约束）
-max_inject = 8
+# 每次注入模型的记忆条数：默认 5 条，硬上限 8
+max_inject = 5
 # 单次注入的记忆 token 上限
 max_inject_tokens = 800
 # 相关性阈值：低于该得分的记忆不注入
