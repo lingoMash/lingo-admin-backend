@@ -371,6 +371,11 @@ fn context_meta(
     let working_tokens = working_state.map(estimate_text_tokens).unwrap_or(0);
     let tools_tokens = estimate_tools_tokens(tools);
     let tool_result_tokens = estimate_tool_result_tokens(pruned);
+    // 快照先脱敏再入库；哈希按脱敏后的正文计算，供回放校验
+    let snapshot = memory.block.map(crate::domain::llm::redact_snapshot_text);
+    let snapshot_hash = snapshot
+        .as_deref()
+        .map(crate::infra::observability::stable_content_hash);
     json!({
         "sectionOrder": ["pinned", "summary", "recent", "memory", "working", "tool"],
         "systemTokens": system_tokens,
@@ -384,8 +389,9 @@ fn context_meta(
         "toolResultsTruncated": pruned.truncated_results,
         "memoryIds": memory.ids,
         "memoryHash": memory.hash,
-        // 回放用快照：记忆块已按预算裁剪且本身是用户数据，保留正文才能在被删除后复现
-        "memorySnapshot": memory.block,
+        // 回放用快照：记忆块已按预算裁剪；正文脱敏后保存，避免长期留存凭据
+        "memorySnapshot": snapshot,
+        "memorySnapshotHash": snapshot_hash,
         "promptVersion": prompt_version,
         "estimatedTokens": system_tokens + message_tokens + tools_tokens + tool_result_tokens,
         "messageCount": messages.len(),
@@ -660,6 +666,11 @@ mod tests {
         assert_eq!(meta["memoryIds"], json!([3, 9]));
         assert_eq!(meta["memoryHash"], "fp");
         assert_eq!(meta["memorySnapshot"], memory, "回放快照保留渲染块正文");
+        assert_eq!(
+            meta["memorySnapshotHash"],
+            crate::infra::observability::stable_content_hash(memory),
+            "快照哈希按入库正文计算"
+        );
         assert_eq!(meta["promptVersion"], 12);
         assert_eq!(meta["memoryPresent"], true);
         assert_eq!(meta["summaryPresent"], true);
@@ -672,6 +683,34 @@ mod tests {
         assert!(meta["historyTokens"].as_i64().unwrap() > 0);
         assert!(meta["workingTokens"].as_i64().unwrap() > 0);
         assert!(meta["estimatedTokens"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn context_meta_redacts_sensitive_memory_snapshot() {
+        let memory = "<memory_context>邮箱 a@b.com 手机 13800138000</memory_context>";
+        let meta = context_meta(
+            "你是助手",
+            &[],
+            &[],
+            &ToolRoundPrune::default(),
+            MemoryMeta {
+                block: Some(memory),
+                ids: &[],
+                hash: Some("fp"),
+            },
+            None,
+            None,
+        );
+        let snapshot = meta["memorySnapshot"].as_str().unwrap();
+        assert!(!snapshot.contains("a@b.com"), "邮箱必须脱敏");
+        assert!(!snapshot.contains("13800138000"), "手机号必须脱敏");
+        assert!(snapshot.contains("[邮箱已脱敏]"));
+        assert_eq!(
+            meta["memorySnapshotHash"],
+            crate::infra::observability::stable_content_hash(snapshot),
+            "回放校验使用脱敏后的快照哈希"
+        );
+        assert_eq!(meta["memoryHash"], "fp", "原始哈希保留用于归因");
     }
 
     #[tokio::test]

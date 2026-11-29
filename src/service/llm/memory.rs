@@ -2,7 +2,9 @@
 //!
 //! 边界：
 //! - 检索评分与筛选是 `domain::llm::memory` 的纯函数，本模块只做作用域合并与 I/O；
-//! - 记忆写入只经显式工具 `memory.save`，不从对话里静默抽取，避免把噪声当事实；
+//! - 写入只经内置工具 `memory.save`，不从对话里静默抽取；
+//! - 来源由服务端校正：本轮用户消息明确要求「记住」时提升为 explicit，
+//!   其余保留模型声明的 tool / inferred，避免模型自行提升优先级；
 //! - 召回失败不阻断 run：注入是增强，模型仍可基于当前对话回答。
 
 use std::sync::Arc;
@@ -14,8 +16,8 @@ use serde_json::json;
 use crate::config::LlmMemoryConfig;
 use crate::domain::llm::{
     MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, MemorySource, NewMemory, ToolDef,
-    extract_keywords, normalize_dedupe_key, render_memory_block, screen_memory_content,
-    select_memories, take_within_token_budget,
+    extract_keywords, is_explicit_memory_request, normalize_dedupe_key, render_memory_block,
+    screen_memory_content, select_memories, take_within_token_budget,
 };
 use crate::infra::observability;
 
@@ -193,21 +195,25 @@ pub struct SessionMemory {
     user_id: i64,
     conversation_id: i64,
     source_message_id: Option<i64>,
+    /// 触发本轮的用户消息：用于判定是否显式要求记住
+    user_text: String,
 }
 
 impl SessionMemory {
-    /// 绑定用户、会话与触发本轮的用户消息。
+    /// 绑定用户、会话、触发本轮的用户消息与来源消息 id。
     pub fn new(
         service: Arc<MemoryService>,
         user_id: i64,
         conversation_id: i64,
         source_message_id: Option<i64>,
+        user_text: &str,
     ) -> Self {
         Self {
             service,
             user_id,
             conversation_id,
             source_message_id,
+            user_text: user_text.to_string(),
         }
     }
 }
@@ -239,12 +245,21 @@ impl MemoryPort for SessionMemory {
 #[async_trait]
 impl MemoryWriter for SessionMemory {
     async fn save(&self, input: MemoryInput) -> anyhow::Result<MemoryRecord> {
+        // 服务端校正来源：用户明确要求记住时提升为 explicit；
+        // 模型不能自行声明 explicit，未识别到显式要求时降级为 tool
+        let source = if is_explicit_memory_request(&self.user_text) {
+            MemorySource::Explicit
+        } else if input.source == MemorySource::Explicit {
+            MemorySource::Tool
+        } else {
+            input.source
+        };
         self.service
             .save(
                 self.user_id,
                 self.conversation_id,
                 self.source_message_id,
-                input,
+                MemoryInput { source, ..input },
             )
             .await
     }
@@ -279,6 +294,11 @@ pub fn save_tool_def() -> ToolDef {
                     "minimum": 1,
                     "maximum": 5,
                     "description": "重要度，默认 3"
+                },
+                "source": {
+                    "type": "string",
+                    "enum": ["tool", "inferred"],
+                    "description": "来源：tool 表示用户要求或一般记录（默认），inferred 表示你从上下文自行推断；explicit 由服务端识别，无需填写"
                 }
             },
             "required": ["content"],
@@ -482,5 +502,54 @@ mod tests {
         let def = save_tool_def();
         assert_eq!(def.name, MEMORY_SAVE_TOOL);
         assert_eq!(def.input_schema["required"][0], "content");
+        assert_eq!(
+            def.input_schema["properties"]["source"]["enum"][1],
+            "inferred"
+        );
+    }
+
+    fn memory_input(source: MemorySource) -> MemoryInput {
+        MemoryInput {
+            content: "用户偏好中文".to_string(),
+            kind: MemoryKind::Preference,
+            scope: MemoryScopeKind::User,
+            importance: 3,
+            source,
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_request_promotes_source_and_rejects_forged_explicit() {
+        let repo = Arc::new(StubMemoryRepo::default());
+        let service = Arc::new(service(repo.clone()));
+
+        let explicit = SessionMemory::new(service.clone(), 7, 21, Some(1), "请记住我喜欢中文");
+        let saved = explicit
+            .save(memory_input(MemorySource::Tool))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.source,
+            MemorySource::Explicit,
+            "用户明确要求应升级为显式"
+        );
+
+        let inferred = SessionMemory::new(service.clone(), 7, 21, Some(2), "今天天气不错");
+        let saved = inferred
+            .save(memory_input(MemorySource::Inferred))
+            .await
+            .unwrap();
+        assert_eq!(saved.source, MemorySource::Inferred, "模型可声明推断来源");
+
+        let forged = SessionMemory::new(service, 7, 21, Some(3), "今天天气不错");
+        let saved = forged
+            .save(memory_input(MemorySource::Explicit))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.source,
+            MemorySource::Tool,
+            "用户未明确要求时，模型不能自行声明显式来源"
+        );
     }
 }

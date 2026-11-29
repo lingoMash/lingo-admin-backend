@@ -30,9 +30,9 @@ pub use intent::{
 };
 pub use memory::{
     MemoryKind, MemoryRecord, MemoryRejection, MemoryRepository, MemoryScopeKind, MemorySource,
-    MemoryStatus, NewMemory, extract_keywords, is_expired, normalize_dedupe_key,
-    render_memory_block, score_memory, screen_memory_content, select_memories,
-    take_within_token_budget,
+    MemoryStatus, NewMemory, conflict_slot, extract_keywords, is_expired,
+    is_explicit_memory_request, normalize_dedupe_key, redact_snapshot_text, render_memory_block,
+    score_memory, screen_memory_content, select_memories, take_within_token_budget,
 };
 pub use model::{
     ChatEvent, ChatEventStream, ChatMessage, ChatModel, ChatRequest, Compaction, Completion,

@@ -244,12 +244,17 @@ impl ToolBridge {
             .and_then(Value::as_u64)
             .map(|value| value.clamp(1, 5) as u8)
             .unwrap_or(3);
+        // explicit 只能由服务端按用户消息识别；模型只可声明推断
+        let source = match arguments.get("source").and_then(Value::as_str) {
+            Some("inferred") => MemorySource::Inferred,
+            _ => MemorySource::Tool,
+        };
         let input = MemoryInput {
             content: content.to_string(),
             kind,
             scope,
             importance,
-            source: MemorySource::Tool,
+            source,
         };
 
         let _guard = self.write_guard(MEMORY_SAVE_TOOL).await;
@@ -770,8 +775,10 @@ mod tests {
     /// 记忆写入桩：记录入参并回填固定 id。
     #[derive(Default)]
     struct StubMemory {
-        saved: Mutex<Vec<(String, MemoryKind, MemoryScopeKind, u8)>>,
+        saved: Mutex<Vec<SavedMemory>>,
     }
+
+    type SavedMemory = (String, MemoryKind, MemoryScopeKind, u8, MemorySource);
 
     #[async_trait]
     impl MemoryWriter for StubMemory {
@@ -781,6 +788,7 @@ mod tests {
                 input.kind,
                 input.scope,
                 input.importance,
+                input.source,
             ));
             let now = chrono::Utc::now();
             Ok(MemoryRecord {
@@ -839,6 +847,7 @@ mod tests {
         assert_eq!(saved[0].1, MemoryKind::Preference);
         assert_eq!(saved[0].2, MemoryScopeKind::User, "缺省写入用户级");
         assert_eq!(saved[0].3, 5, "重要度收敛到 1-5");
+        assert_eq!(saved[0].4, MemorySource::Tool, "缺省来源为工具");
     }
 
     #[tokio::test]
@@ -865,6 +874,41 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].2, MemoryScopeKind::Conversation);
         assert_eq!(saved[0].3, 3, "重要度缺省为 3");
+    }
+
+    #[tokio::test]
+    async fn memory_tool_marks_inferred_and_never_accepts_explicit() {
+        let invoker = Arc::new(StubInvoker::default());
+        let memory = Arc::new(StubMemory::default());
+        let bridge = bridge(
+            Vec::new(),
+            Vec::new(),
+            invoker,
+            false,
+            ToolLimits::default(),
+        )
+        .with_memory(memory.clone());
+
+        let results = bridge
+            .execute(&[
+                call(
+                    MEMORY_SAVE_TOOL,
+                    json!({ "content": "用户可能偏好简洁回答", "source": "inferred" }),
+                ),
+                call(
+                    MEMORY_SAVE_TOOL,
+                    json!({ "content": "用户偏好中文", "source": "explicit" }),
+                ),
+            ])
+            .await;
+        assert_eq!(results.len(), 2);
+        let saved = memory.saved.lock().unwrap();
+        assert_eq!(saved[0].4, MemorySource::Inferred);
+        assert_eq!(
+            saved[1].4,
+            MemorySource::Tool,
+            "explicit 只能由服务端按用户消息识别，模型传入时降级"
+        );
     }
 
     #[tokio::test]

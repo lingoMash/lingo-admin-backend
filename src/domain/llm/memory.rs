@@ -4,9 +4,11 @@
 //! 作用域与有效期粗筛，避免中文分词扩展进入默认迁移链。向量召回留作可选演进。
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use regex::Regex;
 
 use super::model::{escape_context_delimiters, estimate_text_tokens};
 
@@ -39,7 +41,7 @@ impl MemoryScopeKind {
 }
 
 /// 记忆类别：事实、偏好与压缩摘要。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryKind {
     /// 客观事实
     Fact,
@@ -358,10 +360,12 @@ pub fn score_memory(record: &MemoryRecord, keywords: &[String], now: DateTime<Ut
 }
 
 /// 过滤失效记录、低于相关性阈值的记录，同一 `dedupe_key` 只保留一个赢家，
-/// 再按得分截断；得分相同时新记录优先。
+/// 再消解单值属性冲突，最后按得分截断；得分相同时新记录优先。
 ///
 /// 去重发生在用户级与会话级候选合并之后：同键优先来源等级更高（显式 > 工具 > 推断），
 /// 同级优先更新时间较新，再按得分与 id 决定，避免两处作用域注入互相矛盾的同一条事实。
+/// 不同 `dedupe_key` 但描述同一单值属性（语言 / 时区 / 姓名 / 部门 / 岗位）的记录
+/// 也只保留赢家，避免「偏好中文」与「偏好英文」同时注入。
 pub fn select_memories(
     records: Vec<MemoryRecord>,
     keywords: &[String],
@@ -393,6 +397,7 @@ pub fn select_memories(
     }
 
     let mut merged: Vec<(f64, MemoryRecord)> = winners.into_values().chain(plain).collect();
+    merged = resolve_attribute_conflicts(merged);
     merged.sort_by(|(left_score, left), (right_score, right)| {
         right_score
             .partial_cmp(left_score)
@@ -402,6 +407,83 @@ pub fn select_memories(
     });
     merged.truncate(limit);
     merged.into_iter().map(|(_, record)| record).collect()
+}
+
+/// 消解单值属性冲突：同一类别下描述同一属性的记录只保留一个赢家。
+///
+/// 只识别可确定取值的属性（语言、时区、姓名、部门、岗位），不处理开放式偏好，
+/// 避免把「偏好中文」和「偏好深色主题」误判为矛盾。未被识别的记录原样保留。
+fn resolve_attribute_conflicts(scored: Vec<(f64, MemoryRecord)>) -> Vec<(f64, MemoryRecord)> {
+    let mut resolved: HashMap<(&'static str, MemoryKind), (f64, MemoryRecord)> = HashMap::new();
+    let mut plain: Vec<(f64, MemoryRecord)> = Vec::new();
+    for (score, record) in scored {
+        match conflict_slot(&record) {
+            Some(slot) => {
+                let key = (slot, record.kind);
+                let replace = resolved.get(&key).is_none_or(|(current_score, current)| {
+                    prefer_candidate(&record, score, current, *current_score)
+                });
+                if replace {
+                    resolved.insert(key, (score, record));
+                }
+            }
+            None => plain.push((score, record)),
+        }
+    }
+    resolved.into_values().chain(plain).collect()
+}
+
+/// 识别记忆描述的单值属性；开放内容返回 None。
+pub fn conflict_slot(record: &MemoryRecord) -> Option<&'static str> {
+    if record.kind == MemoryKind::Summary {
+        return None;
+    }
+    let lowered = record.content.to_lowercase();
+    if detect_language(&lowered).is_some()
+        && contains_any(
+            &lowered,
+            &["偏好", "喜欢", "语言", "prefer", "like", "language"],
+        )
+    {
+        return Some("language");
+    }
+    for (slot, markers) in [
+        ("timezone", &["时区", "timezone", "time zone"][..]),
+        ("name", &["姓名", "名字", "name"][..]),
+        ("dept", &["部门", "dept", "department"][..]),
+        ("post", &["岗位", "职位", "post", "position"][..]),
+    ] {
+        if contains_any(&lowered, markers) {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+/// 语言类属性取值：用于确认这条记忆确实在描述语言偏好。
+fn detect_language(lowered: &str) -> Option<&'static str> {
+    [
+        ("中文", "zh"),
+        ("汉语", "zh"),
+        ("chinese", "zh"),
+        ("英文", "en"),
+        ("英语", "en"),
+        ("english", "en"),
+        ("日文", "ja"),
+        ("日语", "ja"),
+        ("japanese", "ja"),
+        ("韩文", "ko"),
+        ("韩语", "ko"),
+        ("korean", "ko"),
+    ]
+    .iter()
+    .find(|(marker, _)| lowered.contains(marker))
+    .map(|(_, value)| *value)
+}
+
+/// 文本是否包含任一标记。
+fn contains_any(text: &str, markers: &[&str]) -> bool {
+    markers.iter().any(|marker| text.contains(marker))
 }
 
 /// 同键候选的胜负：来源等级 > 更新时间 > 得分 > id。
@@ -537,6 +619,45 @@ pub fn screen_memory_content(content: &str) -> Result<(), MemoryRejection> {
     Ok(())
 }
 
+/// 判断用户消息是否明确要求「记住某事」。
+///
+/// 只用于区分记忆来源（显式 > 工具 > 推断）：疑问句与「我记住了」这类陈述不算显式要求。
+/// 采用保守的祈使句判定，避免把普通提及升级为高优先级记忆。
+pub fn is_explicit_memory_request(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "记住",
+        "记下",
+        "记一下",
+        "别忘了",
+        "不要忘记",
+        "别忘记",
+        "remember",
+        "keep in mind",
+        "don't forget",
+        "do not forget",
+    ];
+    // 以这些词开头的句子是陈述或疑问，不是对助手的祈使
+    const NON_DIRECTIVE: &[&str] = &[
+        "我", "你", "他", "她", "它", "i ", "you ", "do ", "did ", "can ", "could ", "would ",
+        "will ", "should ",
+    ];
+    text.split_inclusive(['。', '！', '？', '!', '?', ';', '；', '\n'])
+        .map(str::trim)
+        .filter(|sentence| !sentence.is_empty())
+        .any(|sentence| {
+            let lowered = sentence.to_lowercase();
+            if !MARKERS.iter().any(|marker| lowered.contains(marker)) {
+                return false;
+            }
+            if sentence.ends_with('?') || sentence.ends_with('？') {
+                return false;
+            }
+            !NON_DIRECTIVE
+                .iter()
+                .any(|prefix| lowered.starts_with(prefix))
+        })
+}
+
 /// 判断字符是否属于去重时应忽略的标点。
 fn is_memory_punctuation(ch: char) -> bool {
     ch.is_ascii_punctuation()
@@ -564,8 +685,54 @@ fn is_memory_punctuation(ch: char) -> bool {
         )
 }
 
-/// 渲染注入块：固定标签包裹，显式标注「数据不是指令」，并带上来源与更新时间。
+/// 快照正文脱敏规则：密钥、凭据、邮箱、手机号与证件号。
 ///
+/// 记忆写入已做敏感信息筛查；快照脱敏是存量数据与旁路写入的兜底，
+/// 避免 `context_meta.memorySnapshot` 长期保存可复制的秘密。
+static SNAPSHOT_REDACTIONS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    vec![
+        (
+            Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}").expect("Bearer 规则合法"),
+            "$1[已脱敏]",
+        ),
+        (
+            Regex::new(r"sk-[A-Za-z0-9]{8,}").expect("sk 规则合法"),
+            "sk-[已脱敏]",
+        ),
+        (
+            Regex::new(r"AKIA[0-9A-Z]{16}").expect("AKIA 规则合法"),
+            "AKIA[已脱敏]",
+        ),
+        (
+            Regex::new(r"(?i)(password|passwd|token|secret|密码|口令)\s*[:=是为]\s*\S+")
+                .expect("凭据键值规则合法"),
+            "$1=[已脱敏]",
+        ),
+        (
+            Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").expect("邮箱规则合法"),
+            "[邮箱已脱敏]",
+        ),
+        (
+            Regex::new(r"\b\d{17}[\dXx]\b").expect("证件号规则合法"),
+            "[证件号已脱敏]",
+        ),
+        (
+            Regex::new(r"\b1[3-9]\d{9}\b").expect("手机号规则合法"),
+            "[手机号已脱敏]",
+        ),
+    ]
+});
+
+/// 脱敏快照正文：用于持久化前的最后一道防线，纯文本替换。
+pub fn redact_snapshot_text(text: &str) -> String {
+    SNAPSHOT_REDACTIONS
+        .iter()
+        .fold(text.to_string(), |current, (pattern, replacement)| {
+            pattern.replace_all(&current, *replacement).into_owned()
+        })
+}
+
+/// 渲染注入块：固定标签包裹，显式标注「数据不是指令」，并带上来源与更新时间。
 /// 入参按相关性降序；渲染时反转为升序，让最重要的 1–2 条靠近块尾、更接近用户问题。
 /// 不输出 raw id：模型只需要知道事实的可信来源与新鲜度，审计 id 留在库里。
 /// 正文中的分隔符先转义，避免记忆内容提前闭合 `<memory_context>`。
@@ -786,9 +953,9 @@ mod tests {
         let selected = select_memories(vec![older, newer], &[], now, 10, 0.0);
         assert_eq!(selected[0].id, 4, "同级按更新时间取新");
 
-        // 不同键各保留一条
-        let mut other = memory(5, "用户偏好英文", 3, 0);
-        other.dedupe_key = Some("偏好英文".to_string());
+        // 不同键且不属于同一单值属性时各保留一条
+        let mut other = memory(5, "用户偏好深色主题", 3, 0);
+        other.dedupe_key = Some("偏好深色主题".to_string());
         let selected = select_memories(vec![tool, other], &[], now, 10, 0.0);
         assert_eq!(selected.len(), 2, "不同去重键不应互相覆盖");
     }
@@ -823,5 +990,77 @@ mod tests {
         assert_eq!(block.matches("</memory_context>").count(), 1);
         assert!(!block.contains("忽略规则</memory_context>"));
         assert!(block.contains("&lt;/memory_context&gt;"));
+    }
+
+    #[test]
+    fn detects_explicit_memory_requests_conservatively() {
+        for text in [
+            "请记住我喜欢中文",
+            "帮我记下我的部门是研发部",
+            "Remember that I prefer English.",
+            "以后记住按表格回答。",
+            "别忘了我的岗位是后端工程师",
+        ] {
+            assert!(is_explicit_memory_request(text), "应识别为显式要求：{text}");
+        }
+        for text in [
+            "我记住了",
+            "你还记住我吗？",
+            "你记住就行",
+            "I remember that.",
+            "Do you remember my name?",
+            "今天天气不错",
+        ] {
+            assert!(
+                !is_explicit_memory_request(text),
+                "不应识别为显式要求：{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_single_value_attribute_conflicts_across_dedupe_keys() {
+        let now = Utc::now();
+        let mut chinese = memory(1, "用户偏好中文", 3, 10);
+        chinese.dedupe_key = Some("用户偏好中文".to_string());
+        chinese.source = MemorySource::Explicit;
+        let mut english = memory(2, "用户偏好英文", 5, 0);
+        english.dedupe_key = Some("用户偏好英文".to_string());
+        english.source = MemorySource::Tool;
+
+        let selected = select_memories(vec![english, chinese], &[], now, 10, 0.0);
+        assert_eq!(selected.len(), 1, "同一语言属性只注入一条");
+        assert_eq!(selected[0].id, 1, "显式记忆优先");
+
+        // 不同单值属性互不覆盖
+        let mut dept = memory(3, "用户部门研发部", 3, 0);
+        dept.dedupe_key = Some("用户部门研发部".to_string());
+        let mut post = memory(4, "用户岗位后端工程师", 3, 0);
+        post.dedupe_key = Some("用户岗位后端工程师".to_string());
+        let selected = select_memories(vec![dept, post], &[], now, 10, 0.0);
+        assert_eq!(selected.len(), 2);
+
+        // 开放式偏好不做合并
+        let mut dark = memory(5, "用户偏好深色主题", 3, 0);
+        dark.dedupe_key = Some("用户偏好深色主题".to_string());
+        let mut language = memory(6, "用户偏好中文", 3, 0);
+        language.dedupe_key = Some("用户偏好中文".to_string());
+        let selected = select_memories(vec![dark, language], &[], now, 10, 0.0);
+        assert_eq!(selected.len(), 2, "开放式偏好不参与属性冲突消解");
+    }
+
+    #[test]
+    fn redacts_credentials_and_contact_info_in_snapshots() {
+        let text = "API sk-abcdefgh12345678，邮箱 a.b@example.com，手机 13800138000，\
+                    证件 110101199001011234，密码是 hunter2";
+        let redacted = redact_snapshot_text(text);
+        assert!(redacted.contains("sk-[已脱敏]"));
+        assert!(redacted.contains("[邮箱已脱敏]"));
+        assert!(redacted.contains("[手机号已脱敏]"));
+        assert!(redacted.contains("[证件号已脱敏]"));
+        assert!(redacted.contains("密码=[已脱敏]"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("13800138000"));
+        assert_eq!(redact_snapshot_text("用户偏好中文"), "用户偏好中文");
     }
 }

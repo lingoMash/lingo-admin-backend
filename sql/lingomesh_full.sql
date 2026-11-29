@@ -61,6 +61,7 @@ DROP INDEX IF EXISTS public.idx_menu_pid;
 DROP INDEX IF EXISTS public.idx_login_log_time;
 DROP INDEX IF EXISTS public.idx_login_log_dept;
 DROP INDEX IF EXISTS public.idx_llm_usage_daily_dept;
+DROP INDEX IF EXISTS public.idx_llm_run_step_kind_created;
 DROP INDEX IF EXISTS public.idx_llm_run_user;
 DROP INDEX IF EXISTS public.idx_llm_run_trace;
 DROP INDEX IF EXISTS public.idx_llm_run_claim;
@@ -4385,6 +4386,13 @@ CREATE INDEX idx_llm_run_trace ON public.llm_run USING btree (trace_id);
 --
 
 CREATE INDEX idx_llm_run_user ON public.llm_run USING btree (user_id, created_at DESC);
+
+
+--
+-- Name: idx_llm_run_step_kind_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_llm_run_step_kind_created ON public.llm_run_step USING btree (kind, created_at);
 
 
 --

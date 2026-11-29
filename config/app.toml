@@ -213,6 +213,8 @@ price_input_micros = 500000
 price_output_micros = 2000000
 # 队列指标日志间隔（秒）：状态计数、重试 / 死信、领取延迟
 queue_metrics_interval_secs = 60
+# 记忆快照保留天数：超期清理 context_meta.memorySnapshot（哈希一并清理）；0 表示永久保留
+memory_snapshot_retention_days = 7
 
 [llm.eval]
 # 提示词评测门禁：切换默认提示词时校验最近一次归档报告

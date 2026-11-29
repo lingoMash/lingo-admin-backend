@@ -316,6 +316,11 @@ pub trait RunRepository: Send + Sync {
     /// 按序号读取已完成步骤。
     async fn steps(&self, run_id: i64) -> anyhow::Result<Vec<StoredStep>>;
 
+    /// 清理早于 `before` 的记忆快照正文；返回处理条数。默认实现不处理。
+    async fn purge_memory_snapshots(&self, _before: DateTime<Utc>) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+
     /// 队列健康度：按状态计数、重试与死信数、领取延迟均值。
     async fn queue_metrics(&self) -> anyhow::Result<QueueMetrics>;
 }

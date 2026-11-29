@@ -535,6 +535,22 @@ impl RunRepository for PgStore {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    async fn purge_memory_snapshots(&self, before: DateTime<Utc>) -> anyhow::Result<u64> {
+        // 只清快照正文与哈希，保留段落 token / 记忆 id 等结构元数据
+        let result = sqlx::query(
+            "UPDATE llm_run_step
+             SET context_meta = (context_meta - 'memorySnapshot' - 'memorySnapshotHash')
+                 || jsonb_build_object('memorySnapshotPurged', true)
+             WHERE kind = 'model_call'
+               AND created_at < $1
+               AND context_meta ? 'memorySnapshot'",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     async fn queue_metrics(&self) -> anyhow::Result<QueueMetrics> {
         let row = sqlx::query_as::<_, QueueMetricRow>(
             "SELECT
@@ -890,6 +906,84 @@ mod pg_tests {
 
         assert!(store.request_cancel(run_id).await.unwrap());
         assert!(store.load(run_id).await.unwrap().unwrap().cancel_requested);
+    }
+
+    #[tokio::test]
+    async fn purges_memory_snapshots_but_keeps_structure() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let user = ids.next_id().unwrap();
+        let conversation = crate::domain::llm::ConversationRepository::create(
+            &store,
+            user,
+            DEFAULT_CONVERSATION_TITLE,
+        )
+        .await
+        .unwrap();
+        let run_id = store
+            .create_running(
+                NewRun {
+                    conversation_id: conversation.id,
+                    user_id: user,
+                    dept_id: None,
+                    max_steps: 24,
+                    max_tool_calls: 48,
+                    max_attempts: 3,
+                    deadline_at: None,
+                    prompt_version_id: None,
+                },
+                "snapshot-test",
+                60,
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let completion = Completion {
+            content: "已记录".to_string(),
+            ..Completion::default()
+        };
+        store
+            .append_step(
+                run_id,
+                &StepInput::model_call(&completion, "stub", 1).with_context_meta(json!({
+                    "memoryIds": [1, 2],
+                    "memoryHash": "fingerprint",
+                    "memorySnapshot": "<memory_context>偏好中文</memory_context>",
+                    "memorySnapshotHash": "snapshot-fingerprint",
+                    "memoryPresent": true
+                })),
+            )
+            .await
+            .unwrap();
+
+        let purged = store
+            .purge_memory_snapshots(Utc::now() + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(purged >= 1);
+
+        let meta: Option<Value> = sqlx::query_scalar(
+            "SELECT context_meta FROM llm_run_step
+             WHERE run_id = $1 AND kind = 'model_call'
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let meta = meta.unwrap();
+        assert!(meta.get("memorySnapshot").is_none(), "快照正文应被清理");
+        assert!(
+            meta.get("memorySnapshotHash").is_none(),
+            "快照哈希应一并清理"
+        );
+        assert_eq!(meta["memorySnapshotPurged"], true);
+        assert_eq!(meta["memoryIds"], json!([1, 2]), "结构元数据保留");
+        assert_eq!(meta["memoryHash"], "fingerprint");
     }
 
     #[tokio::test]

@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
     println!("run {run_id}: {} 次模型调用", rows.len());
     let mut mismatched = 0usize;
     let mut missing = 0usize;
+    let mut purged = 0usize;
     for (seq, model, meta) in rows {
         println!("\n[step {seq}] model={}", model.as_deref().unwrap_or("-"));
         let Some(meta) = meta else {
@@ -48,6 +49,10 @@ async fn main() -> Result<()> {
         };
         let memory_present = meta
             .get("memoryPresent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let snapshot_purged = meta
+            .get("memorySnapshotPurged")
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
@@ -63,7 +68,11 @@ async fn main() -> Result<()> {
                     .join(", ")
             })
             .unwrap_or_default();
-        let hash = meta.get("memoryHash").and_then(Value::as_str);
+        // 快照按脱敏后正文入库：优先用 memorySnapshotHash 校验，兼容旧数据回退 memoryHash
+        let hash = meta
+            .get("memorySnapshotHash")
+            .and_then(Value::as_str)
+            .or_else(|| meta.get("memoryHash").and_then(Value::as_str));
         let snapshot = meta.get("memorySnapshot").and_then(Value::as_str);
         let prompt_version = meta
             .get("promptVersion")
@@ -101,6 +110,10 @@ async fn main() -> Result<()> {
                 println!("  快照缺少 memoryHash，无法校验：\n{block}");
                 missing = missing.saturating_add(1);
             }
+            (None, _) if snapshot_purged => {
+                println!("  快照已按保留策略清理，无法回放");
+                purged = purged.saturating_add(1);
+            }
             (None, _) if memory_present => {
                 println!("  本轮声明注入记忆，但缺少 memorySnapshot");
                 missing = missing.saturating_add(1);
@@ -114,7 +127,11 @@ async fn main() -> Result<()> {
     if mismatched > 0 || missing > 0 {
         bail!("回放未通过：{mismatched} 个步骤哈希不一致，{missing} 个步骤缺少快照");
     }
-    println!("\n回放校验通过");
+    if purged > 0 {
+        println!("\n回放校验通过；{purged} 个步骤的快照已按保留策略清理");
+    } else {
+        println!("\n回放校验通过");
+    }
     Ok(())
 }
 

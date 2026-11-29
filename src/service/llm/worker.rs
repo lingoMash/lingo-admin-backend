@@ -91,6 +91,13 @@ impl Worker {
         let mut tasks = JoinSet::new();
         let mut next_recover = Instant::now();
         let mut next_metrics = Instant::now() + metrics_every;
+        let snapshot_retention = self
+            .state
+            .config
+            .llm
+            .observability
+            .memory_snapshot_retention_days;
+        let mut next_snapshot_purge = Instant::now();
         let mut idle = base_poll;
         // 启动期先清空遗留排队 run，之后只领取重试
         let mut startup = true;
@@ -101,6 +108,11 @@ impl Worker {
             if Instant::now() >= next_recover {
                 self.recover_sweep(&config).await;
                 next_recover = Instant::now() + recover_every;
+            }
+
+            if snapshot_retention > 0 && Instant::now() >= next_snapshot_purge {
+                self.purge_memory_snapshots(snapshot_retention).await;
+                next_snapshot_purge = Instant::now() + Duration::from_secs(3600);
             }
 
             if Instant::now() >= next_metrics {
@@ -158,6 +170,16 @@ impl Worker {
             }
 
             sleep(idle).await;
+        }
+    }
+
+    /// 记忆快照保留策略：清理超期的回放正文，保留 token / 记忆 id 等结构元数据。
+    async fn purge_memory_snapshots(&self, retention_days: u32) {
+        let before = chrono::Utc::now() - chrono::Duration::days(i64::from(retention_days));
+        match self.state.repos.runs.purge_memory_snapshots(before).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, retention_days, "记忆快照已按保留策略清理"),
+            Err(error) => tracing::warn!(error = %error, "记忆快照清理失败"),
         }
     }
 

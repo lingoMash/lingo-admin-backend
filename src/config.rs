@@ -599,6 +599,8 @@ pub struct LlmObservabilityConfig {
     pub price_output_micros: i64,
     /// 队列指标日志间隔（秒）
     pub queue_metrics_interval_secs: u64,
+    /// 记忆快照保留天数：超期清理 `context_meta.memorySnapshot`；0 表示永久保留
+    pub memory_snapshot_retention_days: u32,
 }
 
 impl Default for LlmObservabilityConfig {
@@ -608,6 +610,7 @@ impl Default for LlmObservabilityConfig {
             price_input_micros: 0,
             price_output_micros: 0,
             queue_metrics_interval_secs: 60,
+            memory_snapshot_retention_days: 7,
         }
     }
 }

@@ -122,6 +122,7 @@ impl RunAssembler {
                 record.user_id,
                 conversation.id,
                 source_message_id,
+                &user_text,
             ))
         });
         let memory_port: Option<Arc<dyn MemoryPort>> =
