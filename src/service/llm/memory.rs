@@ -13,8 +13,9 @@ use serde_json::json;
 
 use crate::config::LlmMemoryConfig;
 use crate::domain::llm::{
-    MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, NewMemory, ToolDef,
-    extract_keywords, render_memory_block, select_memories,
+    MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, MemorySource, NewMemory, ToolDef,
+    extract_keywords, normalize_dedupe_key, render_memory_block, screen_memory_content,
+    select_memories, take_within_token_budget,
 };
 
 /// 显式记忆工具名：由工具桥作为内置工具暴露，不经过业务网关。
@@ -31,6 +32,8 @@ pub struct MemoryInput {
     pub scope: MemoryScopeKind,
     /// 重要度 1-5
     pub importance: u8,
+    /// 记忆来源：显式 > 工具 > 推断
+    pub source: MemorySource,
 }
 
 /// 记忆服务：读取与写入共用一份配置。
@@ -77,11 +80,10 @@ impl MemoryService {
                 .await?;
             candidates.extend(conversation_memories);
         }
-        Ok(select_memories(
-            candidates,
-            &keywords,
-            Utc::now(),
-            self.config.max_inject,
+        let selected = select_memories(candidates, &keywords, Utc::now(), self.config.max_inject);
+        Ok(take_within_token_budget(
+            selected,
+            self.config.max_inject_tokens,
         ))
     }
 
@@ -98,6 +100,9 @@ impl MemoryService {
         source_message_id: Option<i64>,
         input: MemoryInput,
     ) -> anyhow::Result<MemoryRecord> {
+        if let Err(reason) = screen_memory_content(&input.content) {
+            anyhow::bail!("{}", reason.message());
+        }
         let scope_id = match input.scope {
             MemoryScopeKind::User => user_id,
             MemoryScopeKind::Conversation => {
@@ -109,14 +114,18 @@ impl MemoryService {
         };
         let expires_at = (self.config.default_ttl_days > 0)
             .then(|| Utc::now() + chrono::Duration::days(i64::from(self.config.default_ttl_days)));
+        let dedupe_key = normalize_dedupe_key(input.kind, &input.content);
         let record = self
             .repo
-            .insert(NewMemory {
+            .upsert(NewMemory {
                 scope_kind: input.scope,
                 scope_id,
                 kind: input.kind,
                 content: input.content,
                 source_message_id,
+                source: input.source,
+                confidence: input.source.default_confidence(),
+                dedupe_key,
                 importance: input.importance.clamp(1, 5),
                 expires_at,
             })
@@ -221,7 +230,7 @@ pub fn save_tool_def() -> ToolDef {
     ToolDef {
         name: MEMORY_SAVE_TOOL.to_string(),
         description:
-            "保存值得长期记住的用户事实或偏好（跨会话生效）。仅在用户明确表达偏好或关键事实时调用。"
+            "保存值得长期记住的用户事实或偏好（跨会话生效）。同一事实重复保存会更新旧记忆；仅在用户明确表达偏好或关键事实时调用。"
                 .to_string(),
         input_schema: json!({
             "type": "object",
@@ -282,6 +291,10 @@ mod tests {
                 kind: input.kind,
                 content: input.content,
                 source_message_id: input.source_message_id,
+                source: input.source,
+                confidence: input.confidence,
+                dedupe_key: input.dedupe_key,
+                superseded_by: None,
                 importance: input.importance,
                 status: MemoryStatus::Active,
                 expires_at: input.expires_at,
@@ -347,6 +360,7 @@ mod tests {
                     kind: MemoryKind::Preference,
                     scope: MemoryScopeKind::User,
                     importance: 4,
+                    source: MemorySource::Tool,
                 },
             )
             .await
@@ -372,6 +386,7 @@ mod tests {
                     kind: MemoryKind::Fact,
                     scope: MemoryScopeKind::Conversation,
                     importance: 3,
+                    source: MemorySource::Tool,
                 },
             )
             .await
@@ -407,6 +422,7 @@ mod tests {
                     kind: MemoryKind::Fact,
                     scope: MemoryScopeKind::Conversation,
                     importance: 3,
+                    source: MemorySource::Tool,
                 },
             )
             .await;

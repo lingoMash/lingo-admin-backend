@@ -450,8 +450,9 @@ impl RunRepository for PgStore {
         sqlx::query(
             "INSERT INTO llm_run_step
                  (id, run_id, seq, kind, status, request, response, error, model,
-                  input_tokens, output_tokens, cost_micros, latency_ms, first_token_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                  input_tokens, output_tokens, cost_micros, latency_ms, first_token_ms,
+                  context_meta)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(id)
         .bind(run_id)
@@ -477,6 +478,7 @@ impl RunRepository for PgStore {
             step.first_token_ms
                 .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX)),
         )
+        .bind(step.context_meta.as_ref())
         .execute(&mut *tx)
         .await?;
 

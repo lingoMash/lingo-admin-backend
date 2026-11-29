@@ -3,14 +3,16 @@ use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
 use crate::domain::llm::{
-    MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, MemoryStatus, NewMemory,
+    MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, MemorySource, MemoryStatus,
+    NewMemory,
 };
 
 use super::PgStore;
 
 /// 记忆行的读取投影：所有查询共用同一组列，避免遗漏字段。
 const MEMORY_COLUMNS: &str = "id, scope_kind, scope_id, kind, content, source_message_id, \
-     importance, status, expires_at, created_at, updated_at";
+     source, confidence, dedupe_key, superseded_by, importance, status, expires_at, created_at, \
+     updated_at";
 
 #[derive(Debug, FromRow)]
 struct MemoryRow {
@@ -20,6 +22,10 @@ struct MemoryRow {
     kind: String,
     content: String,
     source_message_id: Option<i64>,
+    source: String,
+    confidence: f32,
+    dedupe_key: Option<String>,
+    superseded_by: Option<i64>,
     importance: i16,
     status: String,
     expires_at: Option<DateTime<Utc>>,
@@ -40,6 +46,10 @@ impl TryFrom<MemoryRow> for MemoryRecord {
             kind: MemoryKind::from_db(&row.kind),
             content: row.content,
             source_message_id: row.source_message_id,
+            source: MemorySource::from_db(&row.source).unwrap_or(MemorySource::Tool),
+            confidence: row.confidence,
+            dedupe_key: row.dedupe_key,
+            superseded_by: row.superseded_by,
             importance: u8::try_from(row.importance.clamp(0, 255)).unwrap_or(3),
             status: MemoryStatus::from_db(&row.status),
             expires_at: row.expires_at,
@@ -55,8 +65,9 @@ impl MemoryRepository for PgStore {
         let id = self.ids.next_id()?;
         let row = sqlx::query_as::<_, MemoryRow>(&format!(
             "INSERT INTO llm_memory
-                 (id, scope_kind, scope_id, kind, content, source_message_id, importance, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 (id, scope_kind, scope_id, kind, content, source_message_id,
+                  source, confidence, dedupe_key, importance, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              RETURNING {MEMORY_COLUMNS}"
         ))
         .bind(id)
@@ -65,10 +76,89 @@ impl MemoryRepository for PgStore {
         .bind(input.kind.as_str())
         .bind(&input.content)
         .bind(input.source_message_id)
+        .bind(input.source.as_str())
+        .bind(input.confidence)
+        .bind(input.dedupe_key.as_deref())
         .bind(i16::from(input.importance))
         .bind(input.expires_at)
         .fetch_one(&self.pool)
         .await?;
+        row.try_into()
+    }
+
+    async fn upsert(&self, input: NewMemory) -> anyhow::Result<MemoryRecord> {
+        let mut tx = self.pool.begin().await?;
+        let mut superseded_id = None;
+        if let Some(key) = input.dedupe_key.as_deref() {
+            let existing = sqlx::query_as::<_, MemoryRow>(&format!(
+                "SELECT {MEMORY_COLUMNS}
+                 FROM llm_memory
+                 WHERE scope_kind = $1
+                   AND scope_id = $2
+                   AND kind = $3
+                   AND dedupe_key = $4
+                   AND status = 'active'
+                 FOR UPDATE"
+            ))
+            .bind(input.scope_kind.as_str())
+            .bind(input.scope_id)
+            .bind(input.kind.as_str())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(existing) = existing {
+                let existing_source =
+                    MemorySource::from_db(&existing.source).unwrap_or(MemorySource::Tool);
+                // 低优先级来源不能覆盖高优先级记忆：直接返回现有记录
+                if existing_source.rank() > input.source.rank() {
+                    return Ok(existing.try_into()?);
+                }
+                superseded_id = Some(existing.id);
+                sqlx::query(
+                    "UPDATE llm_memory
+                     SET status = 'superseded', updated_at = now()
+                     WHERE id = $1",
+                )
+                .bind(existing.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        let id = self.ids.next_id()?;
+        let row = sqlx::query_as::<_, MemoryRow>(&format!(
+            "INSERT INTO llm_memory
+                 (id, scope_kind, scope_id, kind, content, source_message_id,
+                  source, confidence, dedupe_key, importance, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING {MEMORY_COLUMNS}"
+        ))
+        .bind(id)
+        .bind(input.scope_kind.as_str())
+        .bind(input.scope_id)
+        .bind(input.kind.as_str())
+        .bind(&input.content)
+        .bind(input.source_message_id)
+        .bind(input.source.as_str())
+        .bind(input.confidence)
+        .bind(input.dedupe_key.as_deref())
+        .bind(i16::from(input.importance))
+        .bind(input.expires_at)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if let Some(old_id) = superseded_id {
+            sqlx::query(
+                "UPDATE llm_memory
+                 SET superseded_by = $1, updated_at = now()
+                 WHERE id = $2",
+            )
+            .bind(id)
+            .bind(old_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         row.try_into()
     }
 
@@ -157,6 +247,9 @@ mod pg_tests {
             kind: MemoryKind::Fact,
             content: content.to_string(),
             source_message_id: None,
+            source: MemorySource::Tool,
+            confidence: 1.0,
+            dedupe_key: None,
             importance,
             expires_at: None,
         }
@@ -195,6 +288,42 @@ mod pg_tests {
             .await
             .unwrap();
         assert_eq!(recent.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn upsert_supersedes_same_key_and_respects_source_priority() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool, ids.clone());
+        let scope_id = ids.next_id().unwrap();
+
+        let mut first = new_memory(scope_id, "用户偏好中文", 3);
+        first.source = MemorySource::Tool;
+        first.dedupe_key = Some("用户偏好中文".to_string());
+        let first = store.upsert(first).await.unwrap();
+
+        let mut second = new_memory(scope_id, "用户偏好中文", 4);
+        second.source = MemorySource::Explicit;
+        second.dedupe_key = Some("用户偏好中文".to_string());
+        let second = store.upsert(second).await.unwrap();
+        assert_ne!(first.id, second.id, "同 key 的新来源应生成新记录");
+
+        let active = store
+            .search(MemoryScopeKind::User, scope_id, &[], 10)
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1, "同 key 只保留一条活跃记录");
+        assert_eq!(active[0].id, second.id);
+        assert_eq!(active[0].source, MemorySource::Explicit);
+
+        // 低优先级推断不能覆盖显式记录
+        let mut third = new_memory(scope_id, "用户偏好中文", 5);
+        third.source = MemorySource::Inferred;
+        third.dedupe_key = Some("用户偏好中文".to_string());
+        let third = store.upsert(third).await.unwrap();
+        assert_eq!(third.id, second.id, "低优先级写入应返回现有记录");
     }
 
     #[tokio::test]

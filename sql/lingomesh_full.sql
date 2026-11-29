@@ -276,6 +276,10 @@ CREATE TABLE public.llm_memory (
     kind character varying(16) DEFAULT 'fact'::character varying NOT NULL,
     content text NOT NULL,
     source_message_id bigint,
+    source character varying(16) DEFAULT 'tool'::character varying NOT NULL,
+    confidence real DEFAULT 1.0 NOT NULL,
+    dedupe_key text,
+    superseded_by bigint,
     importance smallint DEFAULT 3 NOT NULL,
     status character varying(16) DEFAULT 'active'::character varying NOT NULL,
     expires_at timestamp with time zone,
@@ -839,7 +843,8 @@ CREATE TABLE public.llm_run_step (
     latency_ms integer,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     cost_micros bigint DEFAULT 0 NOT NULL,
-    first_token_ms integer
+    first_token_ms integer,
+    context_meta jsonb
 );
 
 
@@ -4160,6 +4165,13 @@ CREATE INDEX idx_llm_memory_embedding_hnsw ON public.llm_memory_embedding USING 
 --
 
 CREATE INDEX idx_llm_memory_expiry ON public.llm_memory USING btree (expires_at) WHERE (((status)::text = 'active'::text) AND (expires_at IS NOT NULL));
+
+
+--
+-- Name: uq_llm_memory_active_dedupe; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_llm_memory_active_dedupe ON public.llm_memory USING btree (scope_kind, scope_id, kind, dedupe_key) WHERE (((status)::text = 'active'::text) AND (dedupe_key IS NOT NULL));
 
 
 --

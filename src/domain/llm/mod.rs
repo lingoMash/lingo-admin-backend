@@ -25,23 +25,26 @@ pub use conversation::{
     MAX_TITLE_CHARS, MessageAttachment,
 };
 pub use intent::{
-    IntentHint, IntentKind, Relevance, TOOL_DATA_SAFETY_NOTICE, compose_system_prompt,
-    is_relevant_completion, understand_intent,
+    CONTEXT_DATA_POLICY, IntentHint, IntentKind, Relevance, TOOL_DATA_SAFETY_NOTICE,
+    compose_system_prompt, is_relevant_completion, understand_intent,
 };
 pub use memory::{
-    MemoryKind, MemoryRecord, MemoryRepository, MemoryScopeKind, MemoryStatus, NewMemory,
-    extract_keywords, is_expired, render_memory_block, score_memory, select_memories,
+    MemoryKind, MemoryRecord, MemoryRejection, MemoryRepository, MemoryScopeKind, MemorySource,
+    MemoryStatus, NewMemory, extract_keywords, is_expired, normalize_dedupe_key,
+    render_memory_block, score_memory, screen_memory_content, select_memories,
+    take_within_token_budget,
 };
 pub use model::{
     ChatEvent, ChatEventStream, ChatMessage, ChatModel, ChatRequest, Compaction, Completion,
-    ModelError, ModelErrorKind, Role, TokenUsage, ToolCall, collect, compact, estimate_text_tokens,
-    estimate_tokens,
+    ModelError, ModelErrorKind, RetryPolicy, Role, TokenUsage, ToolCall, collect, compact,
+    escape_context_delimiters, estimate_text_tokens, estimate_tokens,
 };
 pub use observability::{QueueMetrics, cost_micros};
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{
     NextAction, RunCounters, RunLimits, RunSnapshot, RunState, RunStatus, StepKind, StopReason,
-    ToolResult, ToolRound, decide_next, should_stop,
+    ToolResult, ToolResultBudget, ToolRound, ToolRoundPrune, decide_next, prune_tool_rounds,
+    should_stop,
 };
 pub use run_repo::{
     NewRun, RecoveredRun, RunRecord, RunRepository, StepInput, StoredStep, rebuild_from_steps,

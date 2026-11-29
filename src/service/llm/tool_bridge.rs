@@ -14,7 +14,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::cache::Cache;
 use crate::domain::llm::{
-    MemoryKind, MemoryScopeKind, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk,
+    MemoryKind, MemoryScopeKind, MemorySource, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk,
     classify_risk, exposed_tools,
 };
 use crate::domain::{
@@ -249,6 +249,7 @@ impl ToolBridge {
             kind,
             scope,
             importance,
+            source: MemorySource::Tool,
         };
 
         let _guard = self.write_guard(MEMORY_SAVE_TOOL).await;
@@ -358,20 +359,43 @@ fn render_value(value: Value) -> String {
     }
 }
 
-/// 按字节上限截断，落在字符边界上，并标注原始长度。
+/// 按字节上限保留首尾、省略中间，并标注原始长度。
+///
+/// 先做字节级安全截断，后续上下文层还会按 token 做 head + tail 剪枝；
+/// 这里保留尾部，避免长结果的关键结论在入库前就被丢掉。
 fn truncate_output(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }
     let original = text.len();
-    let mut end = max_bytes.min(original);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let head_bytes = (max_bytes * 2 / 3).max(1);
+    let tail_bytes = max_bytes.saturating_sub(head_bytes);
+    let head_end = floor_char_boundary(&text, head_bytes);
+    let tail_start = ceil_char_boundary(&text, original.saturating_sub(tail_bytes));
+    let omitted = tail_start.saturating_sub(head_end);
     format!(
-        "{}\n（结果过大，已截断：原始 {original} 字节）",
-        &text[..end]
+        "{}\n（结果过大，已省略中间 {omitted} 字节；原始 {original} 字节）\n{}",
+        &text[..head_end],
+        &text[tail_start..]
     )
+}
+
+/// 向下取最近的可切分字符边界。
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// 向上取最近的可切分字符边界。
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 /// 错误分类标签：回填给模型，便于其决定重试或改换路径。
@@ -651,7 +675,9 @@ mod tests {
         );
 
         let results = bridge.execute(&[call("user.list", json!({}))]).await;
-        assert!(results[0].output.contains("结果过大，已截断"));
+        assert!(results[0].output.contains("已省略中间"));
+        assert!(results[0].output.starts_with('中'), "必须保留头部");
+        assert!(results[0].output.ends_with('中'), "必须保留尾部");
         assert!(results[0].output.len() < 300, "必须真正截断");
     }
 
@@ -764,6 +790,10 @@ mod tests {
                 kind: input.kind,
                 content: input.content,
                 source_message_id: None,
+                source: input.source,
+                confidence: input.source.default_confidence(),
+                dedupe_key: None,
+                superseded_by: None,
                 importance: input.importance,
                 status: crate::domain::llm::MemoryStatus::Active,
                 expires_at: None,

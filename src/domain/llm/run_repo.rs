@@ -124,6 +124,8 @@ pub struct StepInput {
     pub latency_ms: Option<i64>,
     /// 流式首包耗时（毫秒）：模型调用专用
     pub first_token_ms: Option<i64>,
+    /// 上下文装配元数据：段 token、记忆/摘要/工作记忆标记
+    pub context_meta: Option<Value>,
 }
 
 impl StepInput {
@@ -149,6 +151,7 @@ impl StepInput {
             cost_micros: 0,
             latency_ms: Some(latency_ms),
             first_token_ms: None,
+            context_meta: None,
         }
     }
 
@@ -165,6 +168,7 @@ impl StepInput {
             cost_micros: 0,
             latency_ms: Some(latency_ms),
             first_token_ms: None,
+            context_meta: None,
         }
     }
 
@@ -190,6 +194,7 @@ impl StepInput {
             cost_micros: 0,
             latency_ms: None,
             first_token_ms: None,
+            context_meta: None,
         }
     }
 
@@ -197,6 +202,12 @@ impl StepInput {
     pub fn with_cost(mut self, cost_micros: i64, first_token_ms: Option<i64>) -> Self {
         self.cost_micros = cost_micros;
         self.first_token_ms = first_token_ms;
+        self
+    }
+
+    /// 附上上下文装配元数据：只记结构与估算，不记正文。
+    pub fn with_context_meta(mut self, meta: Value) -> Self {
+        self.context_meta = Some(meta);
         self
     }
 }

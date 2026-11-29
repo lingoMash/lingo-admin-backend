@@ -406,12 +406,20 @@ pub struct LlmConfig {
     pub tool_timeout_seconds: u64,
     /// 单个工具结果回填的字节上限，超出按字符边界截断
     pub tool_result_max_bytes: usize,
+    /// 单条工具结果回填的 token 上限
+    pub tool_result_max_tokens: usize,
+    /// 全部工具结果回填的 token 总上限
+    pub tool_result_total_tokens: usize,
+    /// 最多保留的完整工具轮次数
+    pub tool_result_max_rounds: usize,
     /// 一轮工具调用的最大并发数
     pub tool_concurrency: usize,
     /// 单次上下文装配的 token 预算；超出后压缩旧消息，0 表示不限制
     pub context_token_budget: i64,
     /// 长期记忆：检索注入、显式工具与保留策略
     pub memory: LlmMemoryConfig,
+    /// 文本嵌入：向量 / 混合记忆检索的前置
+    pub embedding: LlmEmbeddingConfig,
     /// 队列 worker：并发上限、轮询节奏、恢复与重试
     pub worker: LlmWorkerConfig,
     /// 可观测性：内容采集、单价与队列指标节奏
@@ -438,9 +446,13 @@ impl Default for LlmConfig {
             expose_high_risk: false,
             tool_timeout_seconds: 20,
             tool_result_max_bytes: 16 * 1024,
+            tool_result_max_tokens: 4000,
+            tool_result_total_tokens: 8000,
+            tool_result_max_rounds: 4,
             tool_concurrency: 4,
             context_token_budget: 24_000,
             memory: LlmMemoryConfig::default(),
+            embedding: LlmEmbeddingConfig::default(),
             worker: LlmWorkerConfig::default(),
             observability: LlmObservabilityConfig::default(),
         }
@@ -490,6 +502,15 @@ impl LlmConfig {
         if self.tool_result_max_bytes == 0 {
             anyhow::bail!("工具结果字节上限必须大于 0：llm.tool_result_max_bytes");
         }
+        if self.tool_result_max_tokens == 0 {
+            anyhow::bail!("工具结果 token 上限必须大于 0：llm.tool_result_max_tokens");
+        }
+        if self.tool_result_total_tokens == 0 {
+            anyhow::bail!("工具结果总 token 上限必须大于 0：llm.tool_result_total_tokens");
+        }
+        if self.tool_result_max_rounds == 0 {
+            anyhow::bail!("工具结果保留轮次数必须大于 0：llm.tool_result_max_rounds");
+        }
         if self.tool_concurrency == 0 {
             anyhow::bail!("工具并发数必须大于 0：llm.tool_concurrency");
         }
@@ -497,6 +518,7 @@ impl LlmConfig {
             anyhow::bail!("上下文 token 预算不得为负：llm.context_token_budget");
         }
         self.memory.validate()?;
+        self.embedding.validate()?;
         self.worker.validate()?;
         self.observability.validate()?;
         Ok(())
@@ -544,14 +566,34 @@ impl LlmObservabilityConfig {
     }
 }
 
+/// 记忆检索方式：关键词、向量与混合。
+///
+/// 当前代码只实现关键词检索；`vector` / `hybrid` 保留配置形态，
+/// 启用会在启动期被拒绝，避免配置声称了未接入的能力。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetrievalMode {
+    /// 关键词 + 重要度 + 时间衰减
+    #[default]
+    Keyword,
+    /// pgvector 语义召回（尚未实现）
+    Vector,
+    /// 关键词与向量两路融合（尚未实现）
+    Hybrid,
+}
+
 /// 长期记忆配置：默认启用关键词检索，向量召回作为可选演进。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LlmMemoryConfig {
     /// 是否启用：关闭时不注入、不暴露 `memory.save`、不执行保留策略
     pub enabled: bool,
+    /// 检索方式：当前仅支持 keyword
+    pub retrieval: RetrievalMode,
     /// 每次注入模型的最大记忆条数
     pub max_inject: usize,
+    /// 单次注入的记忆 token 上限；与条数上限共同约束
+    pub max_inject_tokens: usize,
     /// 每个作用域参与打分的候选上限
     pub candidate_limit: i64,
     /// 每个作用域保留的最大记忆条数，超出按更新时间淘汰
@@ -564,7 +606,9 @@ impl Default for LlmMemoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            retrieval: RetrievalMode::Keyword,
             max_inject: 8,
+            max_inject_tokens: 800,
             candidate_limit: 50,
             max_per_scope: 500,
             default_ttl_days: 90,
@@ -578,8 +622,14 @@ impl LlmMemoryConfig {
         if !self.enabled {
             return Ok(());
         }
+        if self.retrieval != RetrievalMode::Keyword {
+            anyhow::bail!("记忆检索方式尚未实现，当前仅支持 keyword：llm.memory.retrieval");
+        }
         if self.max_inject == 0 {
             anyhow::bail!("记忆注入条数必须大于 0：llm.memory.max_inject");
+        }
+        if self.max_inject_tokens == 0 {
+            anyhow::bail!("记忆注入 token 上限必须大于 0：llm.memory.max_inject_tokens");
         }
         if self.candidate_limit <= 0 {
             anyhow::bail!("记忆候选上限必须大于 0：llm.memory.candidate_limit");
@@ -589,6 +639,37 @@ impl LlmMemoryConfig {
         }
         if self.candidate_limit < i64::try_from(self.max_inject).unwrap_or(i64::MAX) {
             anyhow::bail!("记忆候选上限不得小于注入条数：llm.memory.candidate_limit");
+        }
+        Ok(())
+    }
+}
+
+/// 文本嵌入配置：向量 / 混合记忆检索的前置。
+///
+/// 代码尚未实现嵌入调用；字段先落结构，避免配置文件中的键被静默丢弃，
+/// 启用时启动期直接报错。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LlmEmbeddingConfig {
+    /// 是否启用；当前未实现，启用会在启动期报错
+    pub enabled: bool,
+    /// 提供方；留空复用 `[llm]` 的配置
+    pub provider: String,
+    /// 自定义端点；留空复用 `[llm]` 的配置
+    pub base_url: String,
+    /// API Key 所在环境变量名；留空复用 `[llm]` 的配置
+    pub api_key_env: String,
+    /// 嵌入模型名；写入与查询必须同一模型同一维度
+    pub model: String,
+    /// 向量维度：必须与初始化快照中 `vector(n)` 列定义一致
+    pub dimension: u32,
+}
+
+impl LlmEmbeddingConfig {
+    /// 启动期校验：未实现的能力不允许被配置为启用。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled {
+            anyhow::bail!("文本嵌入尚未实现，无法启用：llm.embedding.enabled");
         }
         Ok(())
     }
@@ -783,5 +864,43 @@ impl AppConfig {
     /// 监听地址：`host:port`
     pub fn listen_addr(&self) -> String {
         format!("{}:{}", self.server.host, self.server.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn llm_config(extra: &str) -> LlmConfig {
+        let content = format!(
+            r#"
+enabled = true
+provider = "openai"
+model = "test-model"
+api_key_env = "LLM_API_KEY"
+{extra}
+"#
+        );
+        toml::from_str(&content).expect("配置解析失败")
+    }
+
+    #[test]
+    fn rejects_unimplemented_memory_retrieval() {
+        let config = llm_config("[memory]\nretrieval = \"hybrid\"");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.memory.retrieval"), "{error}");
+    }
+
+    #[test]
+    fn accepts_keyword_retrieval() {
+        let config = llm_config("[memory]\nretrieval = \"keyword\"");
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_enabled_embedding() {
+        let config = llm_config("[embedding]\nenabled = true");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.embedding.enabled"), "{error}");
     }
 }

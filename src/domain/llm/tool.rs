@@ -55,7 +55,7 @@ pub fn classify_risk(name: &str) -> ToolRisk {
 /// 入参 `tools` 应为调用者已授权且已注册的工具；本函数再收敛到 LLM 暴露面、
 /// `super_only` 与风险策略。授权判定本身仍由调用方（`list_for_user`）完成。
 pub fn exposed_tools(tools: &[Tool], is_super: bool, policy: &RiskPolicy) -> Vec<ToolDef> {
-    tools
+    let mut exposed: Vec<ToolDef> = tools
         .iter()
         .filter(|tool| tool.status == "registered")
         .filter(|tool| matches!(tool.exposure.as_str(), "llm" | "both"))
@@ -68,7 +68,10 @@ pub fn exposed_tools(tools: &[Tool], is_super: bool, policy: &RiskPolicy) -> Vec
             description: tool.description.clone(),
             input_schema: tool.input_schema.clone(),
         })
-        .collect()
+        .collect();
+    // 工具 schema 参与 system 前缀缓存：固定按名称排序，避免库返回顺序变化
+    exposed.sort_by(|left, right| left.name.cmp(&right.name));
+    exposed
 }
 
 #[cfg(test)]
@@ -106,6 +109,9 @@ mod tests {
             ("message.push", ToolRisk::LowRisk),
             ("file.upload", ToolRisk::LowRisk),
             ("storage.test", ToolRisk::LowRisk),
+            ("file.read", ToolRisk::ReadOnly),
+            ("file.text.create", ToolRisk::LowRisk),
+            ("util.compute", ToolRisk::ReadOnly),
         ];
         for (name, expected) in cases {
             assert_eq!(classify_risk(name), expected, "工具：{name}");
@@ -122,7 +128,7 @@ mod tests {
         ];
         let exposed = exposed_tools(&tools, false, &RiskPolicy::default());
         let names: Vec<&str> = exposed.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(names, vec!["user.list", "user.create"]);
+        assert_eq!(names, vec!["user.create", "user.list"]);
     }
 
     #[test]
@@ -160,7 +166,10 @@ mod tests {
         ];
         let exposed = exposed_tools(&tools, true, &RiskPolicy::default());
         assert_eq!(exposed.len(), 2);
+        // 工具按名称排序，保证 system 前缀稳定
+        let names: Vec<&str> = exposed.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["system.reset", "user.delete"]);
         assert_eq!(exposed[0].input_schema, json!({ "type": "object" }));
-        assert_eq!(exposed[0].description, "user.delete 描述");
+        assert_eq!(exposed[0].description, "system.reset 描述");
     }
 }

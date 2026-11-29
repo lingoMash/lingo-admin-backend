@@ -1,4 +1,4 @@
-//! LLM 服务编排：run 装配（`assembly`）、上下文装配（`chat`）、会话编排（`conversation`）
+//! LLM 服务编排：run 装配（`assembly`）、上下文装配（`context`）、会话编排（`conversation`）
 //! 与 run 循环骨架（`runner`）。
 //!
 //! 依赖方向：`service::ws` → `service::llm` → `domain::llm`；
@@ -6,6 +6,7 @@
 
 pub mod assembly;
 pub mod chat;
+pub mod context;
 pub mod conversation;
 pub mod memory;
 pub mod policy;

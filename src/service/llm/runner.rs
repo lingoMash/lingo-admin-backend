@@ -16,21 +16,17 @@ use tracing::Instrument;
 use crate::config::LlmObservabilityConfig;
 use crate::domain::llm::{
     ChatEvent, ChatEventStream, ChatModel, ChatRequest, Completion, ConversationRepository,
-    ModelError, ModelErrorKind, NextAction, RecoveredRun, Role, RunCounters, RunLimits,
-    RunRepository, RunSnapshot, RunState, RunStatus, StepInput, StepKind, StopReason, TokenUsage,
-    ToolCall, ToolResult, compose_system_prompt, cost_micros, rebuild_from_steps,
+    ModelError, ModelErrorKind, NextAction, RecoveredRun, RetryPolicy, Role, RunCounters,
+    RunLimits, RunRepository, RunSnapshot, RunState, RunStatus, StepInput, StepKind, StopReason,
+    TokenUsage, ToolCall, ToolResult, cost_micros, escape_context_delimiters, rebuild_from_steps,
     understand_intent,
 };
 use crate::infra::observability;
 use crate::service::access::CallerContext;
-use crate::service::llm::chat;
+use crate::service::llm::context;
 use crate::service::llm::conversation::summarize_title;
 use crate::service::llm::memory::MemoryPort;
 use crate::service::llm::tool_bridge::ToolPort;
-
-/// 上一轮回复与用户意图不匹配时追加的系统提示。
-const RETRY_DIRECTIVE: &str =
-    "上一次回复没有直接给出用户要的结果。请直接回答或调用合适的工具，不要寒暄或改换话题。";
 
 /// 工具尚未接入时的回填文案：让模型知道本轮无法得到工具结果。
 const TOOL_UNAVAILABLE: &str = "工具执行尚未接入，本轮不可用。请直接说明当前无法完成该操作。";
@@ -107,6 +103,12 @@ pub struct RunJob {
     pub memory: Option<Arc<dyn MemoryPort>>,
     /// 上下文 token 预算；0 表示不压缩
     pub context_token_budget: i64,
+    /// 单条工具结果 token 上限
+    pub tool_result_max_tokens: usize,
+    /// 全部工具结果 token 总上限
+    pub tool_result_total_tokens: usize,
+    /// 最多保留的完整工具轮次数
+    pub tool_result_max_rounds: usize,
     /// 调用者上下文：工具桥已绑定，保留供日志与审计关联
     #[allow(dead_code)]
     pub caller: CallerContext,
@@ -194,17 +196,11 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
         state.restore(completion, tool_results, rounds);
     }
 
-    // 长期记忆注入：只在本轮起跑时召回一次，失败不阻断；记忆是数据而非指令
-    let mut system_prompt = job.system_prompt.clone();
-    if let Some(memory) = job.memory.as_ref()
-        && let Some(block) = memory.recall_block(&job.user_text).await
-    {
-        system_prompt = if system_prompt.trim().is_empty() {
-            block
-        } else {
-            format!("{}\n\n{block}", system_prompt.trim_end())
-        };
-    }
+    // 长期记忆：本轮起跑召回一次，作为用户消息前的参考数据；不进 system，也不落库
+    let memory_block = match job.memory.as_ref() {
+        Some(memory) => memory.recall_block(&job.user_text).await,
+        None => None,
+    };
 
     loop {
         state.tick(Utc::now());
@@ -263,14 +259,39 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 renew_lease(&job).await;
             }
             NextAction::CallModel => {
-                let messages = match chat::assemble_messages(
-                    job.repo.as_ref(),
-                    job.conversation_id,
-                    job.context_token_budget,
-                )
-                .await
+                // 工作记忆每轮重算；上下文装配统一走 ContextBuilder
+                let working_state = render_working_state(&job, &state);
+                let exposed = match job.bridge.as_ref() {
+                    Some(bridge) => match bridge.exposed().await {
+                        Ok(tools) => tools,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                run_id = job.run_id,
+                                "工具暴露集合读取失败，本轮按无工具继续"
+                            );
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                let built = match context::ContextBuilder::new(job.repo.as_ref())
+                    .build(context::ContextInput {
+                        conversation_id: job.conversation_id,
+                        token_budget: job.context_token_budget,
+                        system_prompt: &job.system_prompt,
+                        retry: state.retry_requested(),
+                        memory_block: memory_block.as_deref(),
+                        working_state: Some(&working_state),
+                        tools: &exposed,
+                        rounds: state.rounds(),
+                        tool_result_max_tokens: job.tool_result_max_tokens,
+                        tool_result_total_tokens: job.tool_result_total_tokens,
+                        tool_result_max_rounds: job.tool_result_max_rounds,
+                    })
+                    .await
                 {
-                    Ok(messages) => messages,
+                    Ok(built) => built,
                     Err(error) => {
                         tracing::warn!(
                             error = %error,
@@ -286,34 +307,13 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         .await);
                     }
                 };
-
-                let base = if state.retry_requested() {
-                    format!("{}\n\n{RETRY_DIRECTIVE}", system_prompt.trim())
-                } else {
-                    system_prompt.clone()
-                };
-                let exposed = match job.bridge.as_ref() {
-                    Some(bridge) => match bridge.exposed().await {
-                        Ok(tools) => tools,
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                run_id = job.run_id,
-                                "工具暴露集合读取失败，本轮按无工具继续"
-                            );
-                            Vec::new()
-                        }
-                    },
-                    None => Vec::new(),
-                };
-                let has_tools = !exposed.is_empty();
-                let system = compose_system_prompt(&base, has_tools);
+                let context_meta = built.meta;
                 let request = ChatRequest {
                     model: None,
-                    system: (!system.is_empty()).then_some(system),
-                    messages,
+                    system: built.system,
+                    messages: built.messages,
                     tools: exposed,
-                    rounds: state.rounds().to_vec(),
+                    rounds: built.rounds,
                     temperature: job.temperature,
                     max_tokens: job.max_tokens,
                 };
@@ -333,7 +333,8 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         let latency = elapsed_ms(started);
-                        let step = StepInput::model_failure(&error, job.model.model(), latency);
+                        let step = StepInput::model_failure(&error, job.model.model(), latency)
+                            .with_context_meta(context_meta.clone());
                         return Err(fail(&job, error, Some(step)).await);
                     }
                 };
@@ -375,7 +376,8 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 match persist_step(
                     &job,
                     StepInput::model_call(&completion, job.model.model(), latency)
-                        .with_cost(cost, first_token_ms),
+                        .with_cost(cost, first_token_ms)
+                        .with_context_meta(context_meta),
                 )
                 .await
                 {
@@ -389,6 +391,18 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
     }
 }
 
+/// 生成最小工作记忆：目标、进度、下一步；每轮从运行状态重算。
+fn render_working_state(job: &RunJob, state: &RunState) -> String {
+    let snapshot = state.snapshot();
+    let goal = job.user_text.trim().replace('\n', " ");
+    let goal: String = goal.chars().take(200).collect();
+    let goal = escape_context_delimiters(&goal);
+    format!(
+        "<working_state>\n目标：{goal}\n进度：已完成 {} 步，工具调用 {} 次\n下一步：继续完成当前任务\n</working_state>",
+        snapshot.step_count, snapshot.tool_call_count
+    )
+}
+
 /// 流式调用的聚合结果：正文与用量之外，记录首包耗时。
 #[derive(Debug, Clone)]
 pub struct StreamOutcome {
@@ -398,21 +412,76 @@ pub struct StreamOutcome {
     pub first_token_ms: Option<i64>,
 }
 
-/// 单次模型调用：一次总超时覆盖建连与整段流式读取。
+/// 单次模型调用：一次总超时覆盖建连、重试与整段流式读取。
+///
+/// 建连失败（含 429）按 `RetryPolicy` 做有界重试；流式读取期间不重试，
+/// 避免已下发的增量被重复投递。
 async fn call_model(
     job: &RunJob,
     request: ChatRequest,
     started: Instant,
 ) -> Result<StreamOutcome, ModelError> {
-    let stream = job.model.stream(request).await?;
-    match tokio::time::timeout(
-        job.timeout,
-        stream_with_tracking(stream, job.sink.as_ref(), started),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(ModelError::new(ModelErrorKind::Timeout, "模型回复超时")),
+    call_model_with_policy(job, request, started, RetryPolicy::default()).await
+}
+
+/// 带显式重试策略的模型调用；策略由测试注入，生产走默认值。
+async fn call_model_with_policy(
+    job: &RunJob,
+    request: ChatRequest,
+    started: Instant,
+    policy: RetryPolicy,
+) -> Result<StreamOutcome, ModelError> {
+    let deadline = started + job.timeout;
+    let mut retries = 0u32;
+
+    loop {
+        match job.model.stream(request.clone()).await {
+            Ok(stream) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return match tokio::time::timeout(
+                    remaining,
+                    stream_with_tracking(stream, job.sink.as_ref(), started),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(ModelError::new(ModelErrorKind::Timeout, "模型回复超时")),
+                };
+            }
+            Err(error) => {
+                let Some(delay) = policy.delay(&error, retries.saturating_add(1)) else {
+                    return Err(with_retries(error, retries));
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if delay >= remaining {
+                    return Err(with_retries(error, retries));
+                }
+                retries = retries.saturating_add(1);
+                tracing::warn!(
+                    run_id = job.run_id,
+                    provider = job.model.provider(),
+                    model = job.model.model(),
+                    kind = ?error.kind,
+                    retry = retries,
+                    wait_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    error = %error,
+                    "模型建连失败，按策略重试"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+/// 在最终错误上补充已重试次数，便于 last_error 与排障。
+fn with_retries(error: ModelError, retries: u32) -> ModelError {
+    if retries == 0 {
+        return error;
+    }
+    ModelError {
+        kind: error.kind,
+        message: format!("{}（已重试 {retries} 次）", error.message),
+        retry_after: error.retry_after,
     }
 }
 
@@ -673,9 +742,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::domain::llm::{
-        ChatMessage, ChatRequest, Conversation, ConversationMessage, ToolDef,
-    };
+    use crate::domain::llm::{ChatRequest, Conversation, ConversationMessage, ToolDef};
     use crate::domain::scope::ScopeCondition;
     use crate::service::access::CallerContext;
     use crate::service::llm::tool_bridge::ToolPort;
@@ -981,6 +1048,9 @@ mod tests {
             bridge: None,
             memory: None,
             context_token_budget: 0,
+            tool_result_max_tokens: 4000,
+            tool_result_total_tokens: 8000,
+            tool_result_max_rounds: 4,
             caller: caller(),
             limits,
             timeout: Duration::from_secs(1),
@@ -1301,27 +1371,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn chat_message_is_used_for_context() {
-        // 上下文装配经由仓储读取，确保 runner 不自行拼装历史
-        let message = ChatMessage {
-            role: Role::User,
-            content: "查一下用户".to_string(),
-        };
-        assert_eq!(message.role, Role::User);
+    /// 建连失败模型桩：按队列返回错误，耗尽后返回固定事件流。
+    struct FlakyModel {
+        calls: Mutex<usize>,
+        failures: Mutex<std::collections::VecDeque<ModelError>>,
+        events: Vec<Result<ChatEvent, ModelError>>,
+    }
+
+    impl FlakyModel {
+        fn new(failures: Vec<ModelError>, events: Vec<Result<ChatEvent, ModelError>>) -> Self {
+            Self {
+                calls: Mutex::new(0),
+                failures: Mutex::new(failures.into()),
+                events,
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ChatModel for FlakyModel {
+        async fn stream(&self, _request: ChatRequest) -> Result<ChatEventStream, ModelError> {
+            *self.calls.lock().unwrap() += 1;
+            if let Some(error) = self.failures.lock().unwrap().pop_front() {
+                return Err(error);
+            }
+            Ok(Box::pin(stream::iter(self.events.clone())))
+        }
+
+        fn provider(&self) -> &str {
+            "flaky"
+        }
+
+        fn model(&self) -> &str {
+            "flaky"
+        }
     }
 
     #[tokio::test]
-    async fn injects_recalled_memory_into_system_prompt() {
-        /// 记录 system 的模型桩
+    async fn injects_recalled_memory_into_user_message() {
+        /// 记录请求的模型桩
         struct MemoryModel {
-            systems: Mutex<Vec<Option<String>>>,
+            requests: Mutex<Vec<ChatRequest>>,
         }
 
         #[async_trait]
         impl ChatModel for MemoryModel {
             async fn stream(&self, request: ChatRequest) -> Result<ChatEventStream, ModelError> {
-                self.systems.lock().unwrap().push(request.system.clone());
+                self.requests.lock().unwrap().push(request);
                 Ok(Box::pin(stream::iter(vec![
                     Ok(ChatEvent::ContentDelta("好的".to_string())),
                     Ok(end("stop")),
@@ -1344,12 +1444,12 @@ mod tests {
         impl MemoryPort for StubMemory {
             async fn recall_block(&self, query: &str) -> Option<String> {
                 assert_eq!(query, "查一下用户");
-                Some("长期记忆：用户偏好中文".to_string())
+                Some("<memory_context>\n长期记忆：用户偏好中文\n</memory_context>".to_string())
             }
         }
 
         let model = Arc::new(MemoryModel {
-            systems: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
         });
         let repo = Arc::new(StubRepo::default());
         let sink = Arc::new(RecordingSink::default());
@@ -1357,10 +1457,133 @@ mod tests {
         job.memory = Some(Arc::new(StubMemory));
         run(job).await.unwrap();
 
-        let systems = model.systems.lock().unwrap();
-        assert_eq!(systems.len(), 1);
-        let system = systems[0].as_deref().unwrap_or_default();
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let system = request.system.as_deref().unwrap_or_default();
         assert!(system.contains("你是助手"), "静态提示保留");
-        assert!(system.contains("用户偏好中文"), "记忆块必须注入");
+        assert!(
+            system.contains(crate::domain::llm::CONTEXT_DATA_POLICY),
+            "稳定的数据边界策略必须进入 system"
+        );
+        assert!(!system.contains("用户偏好中文"), "记忆不能进入 system");
+
+        let last_user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .expect("本轮应有用户消息");
+        assert!(last_user.content.contains("<memory_context>"));
+        assert!(last_user.content.contains("用户偏好中文"));
+    }
+
+    fn fast_retry(max_retries: u32) -> RetryPolicy {
+        RetryPolicy {
+            max_retries,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_rate_limited_connect_then_streams_once() {
+        let model = Arc::new(FlakyModel::new(
+            vec![ModelError {
+                kind: ModelErrorKind::RateLimited,
+                message: "请求过于频繁".to_string(),
+                retry_after: Some(Duration::from_millis(1)),
+            }],
+            vec![
+                Ok(ChatEvent::ContentDelta("好的".to_string())),
+                Ok(end("stop")),
+            ],
+        ));
+        let sink = Arc::new(RecordingSink::default());
+        let job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            sink.clone(),
+            RunLimits::default(),
+        );
+
+        let outcome =
+            call_model_with_policy(&job, ChatRequest::default(), Instant::now(), fast_retry(1))
+                .await
+                .unwrap();
+
+        assert_eq!(outcome.completion.content, "好的");
+        assert_eq!(model.call_count(), 2);
+        assert_eq!(sink.contents.lock().unwrap().as_slice(), ["好的"]);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_terminal_connect_error() {
+        let model = Arc::new(FlakyModel::new(
+            vec![ModelError::new(ModelErrorKind::Auth, "密钥无效")],
+            Vec::new(),
+        ));
+        let job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+
+        let error =
+            call_model_with_policy(&job, ChatRequest::default(), Instant::now(), fast_retry(2))
+                .await
+                .unwrap_err();
+
+        assert_eq!(error.kind, ModelErrorKind::Auth);
+        assert!(!error.message.contains("已重试"));
+        assert_eq!(model.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn reports_retry_count_when_connect_retries_exhausted() {
+        let model = Arc::new(FlakyModel::new(
+            vec![
+                ModelError::new(ModelErrorKind::Upstream, "上游 502"),
+                ModelError::new(ModelErrorKind::Upstream, "上游 502"),
+            ],
+            Vec::new(),
+        ));
+        let job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+
+        let error =
+            call_model_with_policy(&job, ChatRequest::default(), Instant::now(), fast_retry(1))
+                .await
+                .unwrap_err();
+
+        assert_eq!(model.call_count(), 2);
+        assert!(error.message.contains("已重试 1 次"));
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_after_streaming_has_started() {
+        let model = Arc::new(StubModel::new(vec![
+            Ok(ChatEvent::ContentDelta("部分".to_string())),
+            Err(ModelError::new(ModelErrorKind::Upstream, "流中断")),
+        ]));
+        let job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+
+        let error =
+            call_model_with_policy(&job, ChatRequest::default(), Instant::now(), fast_retry(2))
+                .await
+                .unwrap_err();
+
+        assert_eq!(error.kind, ModelErrorKind::Upstream);
+        assert_eq!(model.call_count(), 1, "已下发增量后不得重放");
     }
 }

@@ -16,7 +16,7 @@ use crate::config::LlmWorkerConfig;
 use crate::domain::llm::{ChatModel, Role, RunRecord};
 use crate::service::access::{AccessService, CallerContext};
 use crate::service::llm::assembly::{RunAssembler, RunInput};
-use crate::service::llm::chat;
+use crate::service::llm::context;
 use crate::service::llm::memory::MemoryService;
 use crate::service::llm::runner::{self, RunEvent, RunJob, RunSink};
 use crate::state::AppState;
@@ -254,7 +254,7 @@ async fn build_job(
     let messages = state
         .repos
         .conversations
-        .recent_messages(record.conversation_id, chat::CONTEXT_MESSAGE_LIMIT)
+        .recent_messages(record.conversation_id, context::CONTEXT_MESSAGE_LIMIT)
         .await?;
     let user_message = messages
         .iter()

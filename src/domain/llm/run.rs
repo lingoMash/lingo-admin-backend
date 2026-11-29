@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 
 use super::intent::{IntentHint, Relevance, is_relevant_completion};
-use super::model::{Completion, TokenUsage, ToolCall};
+use super::model::{Completion, TokenUsage, ToolCall, estimate_text_tokens};
 
 /// 一次 run 的生命周期状态，与 `llm_run.status` 落库值一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -233,6 +233,141 @@ pub struct ToolResult {
 pub struct ToolRound {
     /// 本轮各调用的执行结果
     pub results: Vec<ToolResult>,
+}
+
+impl ToolResult {
+    /// 失败输出以固定标签开头；用于剪枝时保留错误信息。
+    pub fn is_error(&self) -> bool {
+        const ERROR_PREFIXES: &[&str] = &[
+            "参数错：",
+            "权限错：",
+            "下游错：",
+            "超时：",
+            "工具不可用：",
+            "工具执行失败：",
+        ];
+        ERROR_PREFIXES
+            .iter()
+            .any(|prefix| self.output.starts_with(prefix))
+    }
+}
+
+/// 工具结果剪枝预算：单条、总量与轮次数三重上限。
+#[derive(Debug, Clone, Copy)]
+pub struct ToolResultBudget {
+    /// 单条结果 token 上限
+    pub max_result_tokens: usize,
+    /// 全部工具结果 token 上限
+    pub total_tokens: usize,
+    /// 最多保留的完整轮次数
+    pub max_rounds: usize,
+}
+
+/// 剪枝结果：保留的轮次与丢弃 / 截断统计。
+#[derive(Debug, Clone, Default)]
+pub struct ToolRoundPrune {
+    /// 保留的工具轮次（按时间正序）
+    pub rounds: Vec<ToolRound>,
+    /// 被丢弃的轮次数
+    pub dropped_rounds: usize,
+    /// 被截断的结果条数
+    pub truncated_results: usize,
+}
+
+/// 剪枝工具轮次：保留最新轮次，单条 head + tail，错误信息优先保留。
+///
+/// - 最新轮次必定保留，即使超出总量；
+/// - 超出轮次数上限时，额外保留最多一轮最近的错误轮次；
+/// - 只剪裁发给模型的副本，不改 run 状态里已落库的结果。
+pub fn prune_tool_rounds(rounds: &[ToolRound], budget: ToolResultBudget) -> ToolRoundPrune {
+    let per_result = budget.max_result_tokens.max(1);
+    let total_cap = budget.total_tokens.max(1);
+    let max_rounds = budget.max_rounds.max(1);
+    let mut kept: Vec<ToolRound> = Vec::new();
+    let mut total = 0usize;
+    let mut dropped_rounds = 0usize;
+    let mut truncated_results = 0usize;
+    let mut error_kept = false;
+    for round in rounds.iter().rev() {
+        if round.results.is_empty() {
+            continue;
+        }
+        let mut truncated = 0usize;
+        let results: Vec<ToolResult> = round
+            .results
+            .iter()
+            .map(|result| {
+                // 错误信息给双倍预算，避免把排查线索截掉
+                let cap = if result.is_error() {
+                    per_result.saturating_mul(2)
+                } else {
+                    per_result
+                };
+                let output = truncate_head_tail(&result.output, cap);
+                if output != result.output {
+                    truncated += 1;
+                }
+                ToolResult {
+                    call: result.call.clone(),
+                    output,
+                }
+            })
+            .collect();
+        let has_error = round.results.iter().any(|result| result.is_error());
+        let round_tokens: usize = results
+            .iter()
+            .map(|result| {
+                usize::try_from(estimate_text_tokens(&result.output)).unwrap_or(usize::MAX)
+            })
+            .sum();
+        let over_count = kept.len() >= max_rounds;
+        let over_total = !kept.is_empty() && total.saturating_add(round_tokens) > total_cap;
+        // 轮次数已满但还未保留错误时，允许额外保留一轮最近的错误
+        let extra_error = over_count && !over_total && has_error && !error_kept;
+        if (over_count || over_total) && !extra_error {
+            dropped_rounds = dropped_rounds.saturating_add(1);
+            if over_total {
+                break;
+            }
+            continue;
+        }
+        total = total.saturating_add(round_tokens);
+        truncated_results = truncated_results.saturating_add(truncated);
+        if has_error {
+            error_kept = true;
+        }
+        kept.push(ToolRound { results });
+    }
+    kept.reverse();
+    ToolRoundPrune {
+        rounds: kept,
+        dropped_rounds,
+        truncated_results,
+    }
+}
+
+/// 保留首尾、省略中间，避免长工具结果占满上下文。
+fn truncate_head_tail(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if estimate_text_tokens(text) <= i64::try_from(max_tokens).unwrap_or(i64::MAX) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let marker_budget = 16usize.min(max_tokens.saturating_sub(1));
+    let available = max_tokens.saturating_sub(marker_budget);
+    let head_chars = (available * 3 / 4).max(1).min(chars.len());
+    let tail_chars = available
+        .saturating_sub(head_chars)
+        .min(chars.len().saturating_sub(head_chars));
+    let omitted = chars.len().saturating_sub(head_chars + tail_chars);
+    if omitted == 0 {
+        return text.to_string();
+    }
+    let head: String = chars.iter().take(head_chars).collect();
+    let tail: String = chars.iter().skip(chars.len() - tail_chars).collect();
+    format!("{head}\n（工具结果过长，已省略中间 {omitted} 字符）\n{tail}")
 }
 
 /// 决策层四选一结果。
@@ -851,5 +986,116 @@ mod tests {
             decide_next(&snap, Some(&completion), &[], &limits, 0),
             NextAction::Finish(StopReason::MaxToolCalls)
         );
+    }
+
+    fn tool_round(id: &str, output: &str) -> ToolRound {
+        ToolRound {
+            results: vec![ToolResult {
+                call: tool_call(id, "user.list"),
+                output: output.to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn prunes_old_tool_rounds_when_total_exceeded() {
+        let rounds = vec![
+            tool_round("old", &"旧".repeat(100)),
+            tool_round("new", &"新".repeat(100)),
+        ];
+        let pruned = prune_tool_rounds(
+            &rounds,
+            ToolResultBudget {
+                max_result_tokens: 200,
+                total_tokens: 120,
+                max_rounds: 8,
+            },
+        );
+        assert_eq!(pruned.rounds.len(), 1);
+        assert_eq!(pruned.rounds[0].results[0].call.id, "new");
+        assert_eq!(pruned.dropped_rounds, 1);
+    }
+
+    #[test]
+    fn keeps_only_latest_rounds_by_count() {
+        let rounds: Vec<ToolRound> = (0..5)
+            .map(|index| tool_round(&format!("r{index}"), "[]"))
+            .collect();
+        let pruned = prune_tool_rounds(
+            &rounds,
+            ToolResultBudget {
+                max_result_tokens: 100,
+                total_tokens: 1000,
+                max_rounds: 2,
+            },
+        );
+        assert_eq!(pruned.rounds.len(), 2);
+        assert_eq!(pruned.rounds[0].results[0].call.id, "r3");
+        assert_eq!(pruned.rounds[1].results[0].call.id, "r4");
+        assert_eq!(pruned.dropped_rounds, 3);
+    }
+
+    #[test]
+    fn keeps_one_recent_error_beyond_round_limit() {
+        let rounds = vec![
+            tool_round("err", "下游错：权限不足"),
+            tool_round("ok1", "[]"),
+            tool_round("ok2", "[]"),
+        ];
+        let pruned = prune_tool_rounds(
+            &rounds,
+            ToolResultBudget {
+                max_result_tokens: 100,
+                total_tokens: 1000,
+                max_rounds: 1,
+            },
+        );
+        assert_eq!(pruned.rounds.len(), 2, "最近错误额外保留一轮");
+        assert_eq!(pruned.rounds[0].results[0].call.id, "err");
+        assert_eq!(pruned.rounds[1].results[0].call.id, "ok2");
+        assert_eq!(pruned.dropped_rounds, 1);
+    }
+
+    #[test]
+    fn truncates_long_tool_result_head_and_tail() {
+        let rounds = vec![tool_round("a", &"中".repeat(200))];
+        let pruned = prune_tool_rounds(
+            &rounds,
+            ToolResultBudget {
+                max_result_tokens: 40,
+                total_tokens: 1000,
+                max_rounds: 8,
+            },
+        );
+        let output = &pruned.rounds[0].results[0].output;
+        assert!(output.contains("工具结果过长"));
+        assert!(output.starts_with('中'));
+        assert!(output.ends_with('中'));
+        assert!(estimate_text_tokens(output) < 80, "应显著小于原文");
+        assert_eq!(pruned.truncated_results, 1);
+    }
+
+    #[test]
+    fn recognizes_error_output_and_keeps_newest_over_budget() {
+        let error = ToolResult {
+            call: tool_call("a", "user.list"),
+            output: "下游错：权限不足".to_string(),
+        };
+        assert!(error.is_error());
+        let ok = ToolResult {
+            call: tool_call("b", "user.list"),
+            output: "[]".to_string(),
+        };
+        assert!(!ok.is_error());
+
+        let pruned = prune_tool_rounds(
+            &[tool_round("a", &"中".repeat(200))],
+            ToolResultBudget {
+                max_result_tokens: 400,
+                total_tokens: 10,
+                max_rounds: 8,
+            },
+        );
+        assert_eq!(pruned.rounds.len(), 1, "最新一轮即使超总量也必须保留");
     }
 }

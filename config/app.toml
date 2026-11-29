@@ -143,6 +143,12 @@ expose_high_risk = false
 tool_timeout_seconds = 20
 # 单个工具结果回填的字节上限，超出按字符边界截断
 tool_result_max_bytes = 16384
+# 单条工具结果回填的 token 上限；超出保留首尾
+tool_result_max_tokens = 4000
+# 全部工具结果回填的 token 总上限；超出优先丢弃较旧轮次
+tool_result_total_tokens = 8000
+# 最多保留的完整工具轮次数；超出时额外保留一轮最近的错误
+tool_result_max_rounds = 4
 # 一轮工具调用的最大并发数
 tool_concurrency = 4
 # 单次上下文装配的 token 预算；超出后压缩旧消息，0 表示不限制
@@ -151,11 +157,13 @@ context_token_budget = 24000
 [llm.memory]
 # 是否启用长期记忆：检索注入 + memory.save 工具 + 保留策略
 enabled = true
-# 检索方式：keyword（关键词 + 重要度 + 时间衰减）| vector（pgvector 语义召回）| hybrid（两路 RRF 融合）
-# vector / hybrid 需同时启用 llm.embedding，并已执行 backend/sql-optional/llm_memory_vector.sql
-retrieval = "hybrid"
-# 每次注入模型的最大记忆条数
+# 检索方式：keyword（关键词 + 重要度 + 时间衰减）
+# vector / hybrid 尚未实现，配置为这两种值会在启动期报错
+retrieval = "keyword"
+# 每次注入模型的最大记忆条数（硬上限；软默认 5 条由 token 预算约束）
 max_inject = 8
+# 单次注入的记忆 token 上限
+max_inject_tokens = 800
 # 每个作用域参与打分的候选上限
 candidate_limit = 50
 # 每个作用域保留的最大记忆条数，超出按更新时间淘汰
@@ -164,15 +172,16 @@ max_per_scope = 500
 default_ttl_days = 90
 
 [llm.embedding]
-# 是否启用文本嵌入：向量 / 混合记忆检索的前置；未启用时只能使用 keyword
-enabled = true
+# 文本嵌入：向量 / 混合记忆检索的前置，代码尚未实现
+# 保留配置形态以便后续接入；enabled = true 会在启动期报错
+enabled = false
 # 提供方、端点与 Key 变量名留空时复用 [llm] 的配置
 provider = ""
 base_url = ""
 api_key_env = ""
 # 嵌入模型名（如 BAAI/bge-m3）；写入与查询必须同一模型同一维度
 model = "BAAI/bge-m3"
-# 向量维度：必须与 sql-optional 中 vector(n) 列定义一致
+# 向量维度：必须与初始化快照中 vector(1024) 列定义一致
 dimension = 1024
 
 [llm.worker]
