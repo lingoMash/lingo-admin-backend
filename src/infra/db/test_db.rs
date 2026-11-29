@@ -8,6 +8,9 @@ use crate::utils::id::Snowflake;
 /// 测试用雪花节点分配：并行用例各取不同工作节点，避免同一毫秒生成相同 id。
 static NEXT_WORKER: AtomicU8 = AtomicU8::new(0);
 
+/// 默认提示词唯一索引属于全局资源：涉及默认项的用例用同一把锁串行。
+pub static DEFAULT_PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 连接测试库并执行迁移；缺少连接串或数据库不可达时返回 None（用例自行跳过）。
 ///
 /// 连接串优先级：`TEST_DATABASE_URL` > 由 `DATABASE_URL` 派生的独立测试库。

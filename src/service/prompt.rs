@@ -213,6 +213,12 @@ impl<'a> PromptService<'a> {
             .tool_whitelist
             .unwrap_or_else(|| existing.tool_whitelist.clone());
         let draft = normalize(&draft, false)?;
+        // 全局默认与岗位绑定互斥：默认项一旦绑定岗位，find_default 将不再返回它
+        if existing.is_default && draft.post_id.is_some() && draft.status == 1 {
+            return Err(AppError::BadRequest(
+                "全局默认提示词不能绑定岗位，请先取消默认".into(),
+            ));
+        }
         self.validate_post_and_whitelist(&draft).await?;
         self.ensure_post_slot(draft.post_id, draft.status, Some(id))
             .await?;
@@ -1109,12 +1115,101 @@ mod pg_tests {
     }
 
     #[tokio::test]
+    async fn rejects_binding_default_prompt_to_post() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let _guard = test_db::DEFAULT_PROMPT_LOCK.lock().await;
+        sqlx::query("UPDATE sys_prompt SET is_default = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let post_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_post (id, name, description, sort, status)
+             VALUES ($1, $2, $3, 0, 1)",
+        )
+        .bind(post_id)
+        .bind(format!("默认绑定岗位{post_id}"))
+        .bind("测试岗位说明")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let code = format!("pg_default_bind_{post_id}");
+        let created = PromptRepository::create(&store, &draft(&code), Some(1))
+            .await
+            .unwrap();
+        let default = store
+            .set_default(created.id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(default.is_default);
+
+        let caller = CallerContext {
+            user_id: 1,
+            dept_id: None,
+            is_super: true,
+            scope: crate::domain::ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let service = PromptService::new(
+            &store,
+            &store,
+            &store,
+            &store,
+            &store,
+            crate::config::LlmEvalConfig::default(),
+        );
+
+        let mut next = draft(&code);
+        next.post_id = Some(post_id);
+        let patch = PromptPatch {
+            draft: next,
+            post_id: Some(Some(post_id)),
+            tool_whitelist: None,
+        };
+        let error = service
+            .update(&caller, created.id, default.version_no, patch)
+            .await
+            .unwrap_err();
+        match error {
+            AppError::BadRequest(message) => {
+                assert!(message.contains("不能绑定岗位"), "错误信息：{message}");
+            }
+            _ => panic!("期望参数错误"),
+        }
+
+        let after = PromptRepository::find(&store, created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.is_default, "拒绝后默认状态必须保持");
+        assert_eq!(after.post_id, None, "岗位绑定不得落库");
+
+        PromptRepository::delete(&store, created.id, Some(1))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sys_post WHERE id = $1")
+            .bind(post_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn resolves_post_prompt_before_global_default_and_keeps_anchor() {
         let Some(pool) = test_db::connect().await else {
             return;
         };
         let ids = test_db::snowflake();
         let store = PgStore::new(pool.clone(), ids.clone());
+        let _guard = test_db::DEFAULT_PROMPT_LOCK.lock().await;
         let user_id = test_db::user_with_tools(&pool, &ids, &["user.list"]).await;
 
         // 清空默认项，避免部分唯一索引冲突

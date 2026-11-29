@@ -300,7 +300,7 @@ impl PromptRepository for PgStore {
             "UPDATE sys_prompt SET
                 name = $2, description = $3, system_content = $4, user_content = $5,
                 custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
-                is_default = CASE WHEN $9 = 1 THEN is_default ELSE false END,
+                is_default = CASE WHEN $9 = 1 AND $7 IS NULL THEN is_default ELSE false END,
                 version_no = version_no + 1, updated_by = $10, updated_at = now()
              WHERE id = $1 AND version_no = $11
              RETURNING ",
@@ -410,7 +410,7 @@ impl PromptRepository for PgStore {
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "UPDATE sys_prompt SET
                 status = $2,
-                is_default = CASE WHEN $2 = 1 THEN is_default ELSE false END,
+                is_default = CASE WHEN $2 = 1 AND post_id IS NULL THEN is_default ELSE false END,
                 updated_by = $3, updated_at = now()
              WHERE id = $1
              RETURNING ",
@@ -473,7 +473,7 @@ impl PromptRepository for PgStore {
             "UPDATE sys_prompt SET
                 name = $2, description = $3, system_content = $4, user_content = $5,
                 custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
-                is_default = CASE WHEN $9 = 1 THEN is_default ELSE false END,
+                is_default = CASE WHEN $9 = 1 AND $7 IS NULL THEN is_default ELSE false END,
                 version_no = version_no + 1, updated_by = $10, updated_at = now()
              WHERE id = $1
              RETURNING ",
@@ -671,6 +671,7 @@ mod pg_tests {
         };
         let ids = test_db::snowflake();
         let store = PgStore::new(pool.clone(), ids.clone());
+        let _guard = test_db::DEFAULT_PROMPT_LOCK.lock().await;
 
         // 清理可能存在的默认项，避免部分唯一索引冲突
         sqlx::query("UPDATE sys_prompt SET is_default = false")
@@ -754,6 +755,73 @@ mod pg_tests {
         second.post_id = Some(post_id);
         second.status = 1;
         assert!(store.create(&second, Some(1)).await.is_err());
+
+        store.delete(created.id, Some(1)).await.unwrap();
+        sqlx::query("DELETE FROM sys_post WHERE id = $1")
+            .bind(post_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn binding_post_clears_default_and_status_cannot_restore_it() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let _guard = test_db::DEFAULT_PROMPT_LOCK.lock().await;
+        sqlx::query("UPDATE sys_prompt SET is_default = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let post_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_post (id, name, description, sort, status)
+             VALUES ($1, $2, $3, 0, 1)",
+        )
+        .bind(post_id)
+        .bind(format!("默认清理岗位{post_id}"))
+        .bind("测试岗位说明")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let code = format!("pg_default_clear_{post_id}");
+        let created = store.create(&draft(&code), Some(1)).await.unwrap();
+        let default = store
+            .set_default(created.id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(default.is_default);
+
+        // 仓储层防御：直接更新为岗位绑定时必须清空默认
+        let mut bound = draft(&code);
+        bound.post_id = Some(post_id);
+        bound.status = 1;
+        let updated = store
+            .update(created.id, &bound, default.version_no, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.post_id, Some(post_id));
+        assert!(!updated.is_default, "岗位绑定后必须清空默认");
+
+        // 模拟历史脏数据：岗位提示词被错误标成默认，启用时也必须清空
+        sqlx::query("UPDATE sys_prompt SET is_default = true WHERE id = $1")
+            .bind(created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let enabled = store
+            .set_status(created.id, 1, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!enabled.is_default, "岗位提示词启用时不得保留默认标记");
 
         store.delete(created.id, Some(1)).await.unwrap();
         sqlx::query("DELETE FROM sys_post WHERE id = $1")
