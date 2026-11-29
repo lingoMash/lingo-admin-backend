@@ -1275,7 +1275,19 @@ mod tests {
         assert_eq!(requests[0].tools.len(), 1, "首轮就应向模型暴露工具");
         assert!(requests[0].rounds.is_empty());
         assert_eq!(requests[1].rounds.len(), 1, "工具轮次需在下一轮回填");
-        assert_eq!(requests[1].rounds[0].results[0].output, "{\"total\":2}");
+        let tool_output = &requests[1].rounds[0].results[0].output;
+        assert!(tool_output.starts_with("{\"total\":2}"));
+        assert!(
+            tool_output.ends_with("</working_state>"),
+            "工作记忆应挂在最后一个工具结果尾部"
+        );
+        assert!(
+            !requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("<working_state>")),
+            "有工具轮次时工作记忆不重复挂到消息上"
+        );
     }
 
     #[tokio::test]

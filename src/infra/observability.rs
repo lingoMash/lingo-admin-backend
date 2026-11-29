@@ -71,6 +71,15 @@ pub fn content_fingerprint(text: &str) -> (usize, u64) {
     (text.chars().count(), hasher.finish())
 }
 
+/// 稳定内容哈希：SHA-256 前 16 位十六进制，跨进程与 Rust 版本可复现。
+///
+/// 记忆快照回放依赖该哈希校验渲染块，不能使用 `DefaultHasher`（其算法不保证长期稳定）。
+pub fn stable_content_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
 /// 正文预览：仅显式开启采集时返回原文，否则返回 None。
 pub fn content_preview(text: &str, capture_content: bool) -> Option<&str> {
     capture_content.then_some(text)
@@ -86,6 +95,21 @@ mod tests {
         assert_eq!(len, 2, "长度按字符而不是字节");
         assert_eq!(hash, content_fingerprint("你好").1);
         assert_ne!(hash, content_fingerprint("你好！").1);
+    }
+
+    #[test]
+    fn stable_content_hash_is_hex_and_deterministic() {
+        let hash = stable_content_hash("<memory_context>偏好中文</memory_context>");
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(
+            hash,
+            stable_content_hash("<memory_context>偏好中文</memory_context>")
+        );
+        assert_ne!(
+            hash,
+            stable_content_hash("<memory_context>偏好英文</memory_context>")
+        );
     }
 
     #[test]

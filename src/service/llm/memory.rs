@@ -222,13 +222,10 @@ impl MemoryPort for SessionMemory {
         {
             Ok(memories) => {
                 let ids = memories.iter().map(|memory| memory.id).collect();
-                self.service.render(&memories).map(|block| {
-                    let (_, hash) = observability::content_fingerprint(&block);
-                    MemoryInjection {
-                        block,
-                        ids,
-                        hash: format!("{hash:016x}"),
-                    }
+                self.service.render(&memories).map(|block| MemoryInjection {
+                    hash: observability::stable_content_hash(&block),
+                    block,
+                    ids,
                 })
             }
             Err(error) => {

@@ -26,6 +26,18 @@ cargo run --features nats-bus,llm-genai
 
 首次启动会执行 `sql/lingomesh_full.sql` 完成建库，并创建管理员 `admin / admin123`，登录后请立即修改密码。
 
+## 记忆快照回放
+
+每次模型调用会把渲染后的记忆段写入 `llm_run_step.context_meta.memorySnapshot`，并用稳定 SHA-256 指纹校验。记忆被删除或替代后，仍可从运行步骤复现当轮注入内容。
+
+```powershell
+cargo run --bin llm-replay -- --run-id 123
+```
+
+- `DATABASE_URL` 可由 `backend/.env` 提供。
+- 输出每次模型调用的 `memoryIds`、`memoryHash` 校验结果与记忆段正文。
+- 任一步骤哈希不一致时以退出码 1 结束。
+
 ## 分层
 
 `api → service → domain ← infra`：业务模块不依赖数据库驱动与方言，仓储实现集中在 `infra/`。

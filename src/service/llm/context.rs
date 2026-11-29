@@ -90,19 +90,16 @@ impl<'a> ContextBuilder<'a> {
                 "上下文超出预算，已折叠为摘要"
             );
         }
+        // 重试纠偏属于本轮指令：先写入 user 段，再前置记忆，得到「记忆 → 纠偏 → 原文」。
+        // 不进入 system，避免同一 run 内两次调用的 system 前缀不一致。
+        if input.retry {
+            prepend_to_last_user(&mut messages, RETRY_DIRECTIVE);
+        }
         if let Some(block) = input.memory_block.filter(|block| !block.trim().is_empty()) {
             prepend_to_last_user(&mut messages, block);
         }
-        if let Some(block) = input.working_state.filter(|block| !block.trim().is_empty()) {
-            append_to_last_message(&mut messages, block);
-        }
-        let base = if input.retry {
-            format!("{}\n\n{RETRY_DIRECTIVE}", input.system_prompt.trim())
-        } else {
-            input.system_prompt.to_string()
-        };
-        let system = compose_system_prompt(&base, !input.tools.is_empty());
-        let rounds = prune_tool_rounds(
+        let system = compose_system_prompt(input.system_prompt, !input.tools.is_empty());
+        let mut rounds = prune_tool_rounds(
             input.rounds,
             ToolResultBudget {
                 max_result_tokens: input.tool_result_max_tokens,
@@ -110,6 +107,9 @@ impl<'a> ContextBuilder<'a> {
                 max_rounds: input.tool_result_max_rounds,
             },
         );
+        if let Some(block) = input.working_state.filter(|block| !block.trim().is_empty()) {
+            append_working_state(&mut messages, &mut rounds.rounds, block);
+        }
         let meta = context_meta(
             &system,
             &messages,
@@ -153,6 +153,22 @@ fn prepend_to_last_user(messages: &mut Vec<ChatMessage>, block: &str) {
         role: Role::User,
         content: block.to_string(),
     });
+}
+
+/// 把工作记忆附到最靠近生成点的位置：有工具轮次时挂在最后一个工具结果尾部，
+/// 否则挂在最后一条消息尾部。
+///
+/// 工作记忆是数据，角色不变；用独立分隔段附加，不覆盖原正文。
+fn append_working_state(messages: &mut Vec<ChatMessage>, rounds: &mut [ToolRound], block: &str) {
+    let block = block.trim();
+    if block.is_empty() {
+        return;
+    }
+    if let Some(result) = rounds.last_mut().and_then(|round| round.results.last_mut()) {
+        result.output = format!("{}\n\n{block}", result.output.trim_end());
+        return;
+    }
+    append_to_last_message(messages, block);
 }
 
 /// 把工作记忆附加到本轮最后一条消息尾部。
@@ -223,6 +239,8 @@ fn context_meta(
         "toolResultsTruncated": pruned.truncated_results,
         "memoryIds": memory.ids,
         "memoryHash": memory.hash,
+        // 回放用快照：记忆块已按预算裁剪且本身是用户数据，保留正文才能在被删除后复现
+        "memorySnapshot": memory.block,
         "promptVersion": prompt_version,
         "estimatedTokens": system_tokens + message_tokens + tools_tokens + tool_result_tokens,
         "messageCount": messages.len(),
@@ -243,7 +261,7 @@ mod tests {
     use super::*;
     use crate::domain::llm::{
         AttachmentInput, Conversation, ConversationMessage, MemoryKind, MemoryRecord,
-        MemoryScopeKind, MemorySource, MemoryStatus, render_memory_block,
+        MemoryScopeKind, MemorySource, MemoryStatus, ToolCall, ToolResult, render_memory_block,
     };
 
     fn message(role: Role, content: &str) -> ChatMessage {
@@ -382,6 +400,86 @@ mod tests {
     }
 
     #[test]
+    fn working_state_appends_to_last_tool_result_when_rounds_exist() {
+        let mut messages = vec![message(Role::User, "查一下用户")];
+        let mut rounds = vec![ToolRound {
+            results: vec![ToolResult {
+                call: ToolCall {
+                    id: "call-1".to_string(),
+                    name: "user.list".to_string(),
+                    arguments: json!({}),
+                },
+                output: "工具结果".to_string(),
+            }],
+        }];
+        append_working_state(
+            &mut messages,
+            &mut rounds,
+            "<working_state>进度</working_state>",
+        );
+        assert_eq!(
+            messages[0].content, "查一下用户",
+            "有工具轮次时不挂 user 消息"
+        );
+        assert!(rounds[0].results[0].output.starts_with("工具结果"));
+        assert!(
+            rounds[0].results[0]
+                .output
+                .ends_with("<working_state>进度</working_state>")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_directive_moves_to_user_and_keeps_system_stable() {
+        let repo = StubRepo {
+            history: vec![ConversationMessage {
+                id: 1,
+                role: Role::User,
+                content: "查一下用户".to_string(),
+                created_at: Utc::now(),
+            }],
+        };
+        let builder = ContextBuilder::new(&repo);
+        let ids = [1_i64];
+        let input = |retry: bool| ContextInput {
+            conversation_id: 1,
+            token_budget: 0,
+            system_prompt: "你是助手",
+            prompt_version: None,
+            retry,
+            memory_block: Some("<memory_context>偏好中文</memory_context>"),
+            memory_ids: &ids,
+            memory_hash: Some("hash"),
+            working_state: None,
+            tools: &[],
+            rounds: &[],
+            tool_result_max_tokens: 4000,
+            tool_result_total_tokens: 8000,
+            tool_result_max_rounds: 4,
+        };
+        let normal = builder.build(input(false)).await.unwrap();
+        let retried = builder.build(input(true)).await.unwrap();
+
+        assert_eq!(normal.system, retried.system, "重试不得改变 system 前缀");
+        assert!(
+            !retried
+                .system
+                .as_deref()
+                .unwrap_or_default()
+                .contains(RETRY_DIRECTIVE)
+        );
+        let last_user = retried
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .expect("本轮应有用户消息");
+        assert!(last_user.content.starts_with("<memory_context>"));
+        assert!(last_user.content.contains(RETRY_DIRECTIVE));
+        assert!(last_user.content.ends_with("查一下用户"));
+    }
+
+    #[test]
     fn context_meta_records_sections_and_flags() {
         let messages = vec![
             message(
@@ -415,6 +513,7 @@ mod tests {
         );
         assert_eq!(meta["memoryIds"], json!([3, 9]));
         assert_eq!(meta["memoryHash"], "fp");
+        assert_eq!(meta["memorySnapshot"], memory, "回放快照保留渲染块正文");
         assert_eq!(meta["promptVersion"], 12);
         assert_eq!(meta["memoryPresent"], true);
         assert_eq!(meta["summaryPresent"], true);
