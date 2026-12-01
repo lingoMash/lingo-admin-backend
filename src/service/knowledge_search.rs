@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::domain::llm::estimate_text_tokens;
 use crate::domain::{
-    KbFolder, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KnowledgeRepository, RoleRepository,
-    ToolRepository,
+    KbEmbedder, KbFolder, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbVectorQuery,
+    KnowledgeRepository, RoleRepository, ToolRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
@@ -74,6 +74,8 @@ pub struct KnowledgeSearchService<'a> {
     knowledge: &'a dyn KnowledgeRepository,
     roles: &'a dyn RoleRepository,
     tools: &'a dyn ToolRepository,
+    /// 文本嵌入；None 时只做关键词检索
+    embedder: Option<&'a dyn KbEmbedder>,
 }
 
 impl<'a> KnowledgeSearchService<'a> {
@@ -87,7 +89,14 @@ impl<'a> KnowledgeSearchService<'a> {
             knowledge,
             roles,
             tools,
+            embedder: None,
         }
+    }
+
+    /// 注入文本嵌入：启用后关键词与向量混合召回。
+    pub fn with_embedder(mut self, embedder: Option<&'a dyn KbEmbedder>) -> Self {
+        self.embedder = embedder;
+        self
     }
 
     /// 执行检索：工具授权 → 分词 → SQL 过滤 → 引用与日志。
@@ -120,7 +129,7 @@ impl<'a> KnowledgeSearchService<'a> {
         let access = build_kb_access(self.roles, caller).await?;
         let started = Instant::now();
         let escaped: Vec<String> = terms.iter().map(|term| escape_like(term)).collect();
-        let hits = self
+        let keyword_hits = self
             .knowledge
             .search_chunks(
                 &access,
@@ -131,6 +140,8 @@ impl<'a> KnowledgeSearchService<'a> {
                 },
             )
             .await?;
+        let vector_hits = self.vector_hits(&access, query, &space_ids, limit).await;
+        let hits = merge_hits(keyword_hits, vector_hits, limit);
         let citations = self.build_citations(&hits, &terms).await?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
 
@@ -167,6 +178,57 @@ impl<'a> KnowledgeSearchService<'a> {
         })
     }
 
+    /// 向量召回：嵌入或向量查询失败时降级为空，不影响关键词结果。
+    async fn vector_hits(
+        &self,
+        access: &crate::domain::KbAccess,
+        query: &str,
+        space_ids: &Option<Vec<i64>>,
+        limit: i64,
+    ) -> Vec<KbSearchHit> {
+        let Some(embedder) = self.embedder else {
+            return Vec::new();
+        };
+        let mut vectors = match embedder.embed(&[query.to_string()]).await {
+            Ok(vectors) => vectors,
+            Err(error) => {
+                tracing::warn!(%error, "查询嵌入失败，降级为关键词检索");
+                return Vec::new();
+            }
+        };
+        if vectors.len() != 1 {
+            tracing::warn!(actual = vectors.len(), "查询嵌入条数异常，降级为关键词检索");
+            return Vec::new();
+        }
+        let Some(embedding) = vectors.pop() else {
+            return Vec::new();
+        };
+        let Ok(dimension) = i32::try_from(embedder.dimension()) else {
+            tracing::warn!("嵌入维度超出 i32 范围，降级为关键词检索");
+            return Vec::new();
+        };
+        match self
+            .knowledge
+            .search_chunks_vector(
+                access,
+                &KbVectorQuery {
+                    embedding,
+                    model: embedder.model().to_string(),
+                    dimension,
+                    space_ids: space_ids.clone(),
+                    limit: (limit.saturating_mul(2)).clamp(1, 50),
+                },
+            )
+            .await
+        {
+            Ok(hits) => hits,
+            Err(error) => {
+                tracing::warn!(%error, "向量检索失败，降级为关键词检索");
+                Vec::new()
+            }
+        }
+    }
+
     /// 生成引用：补目录路径与命中片段。
     async fn build_citations(
         &self,
@@ -199,6 +261,38 @@ impl<'a> KnowledgeSearchService<'a> {
             })
             .collect())
     }
+}
+
+/// 向量相似度折算为关键词分的权重：语义命中可进入结果，但精确词命中优先。
+const VECTOR_SCORE_WEIGHT: f64 = 4.0;
+
+/// 合并关键词与向量召回：按 `chunk_id` 去重，得分相加后取前 `limit` 条。
+fn merge_hits(keyword: Vec<KbSearchHit>, vector: Vec<KbSearchHit>, limit: i64) -> Vec<KbSearchHit> {
+    let mut merged: HashMap<i64, KbSearchHit> = HashMap::new();
+    for hit in keyword {
+        merged.insert(hit.chunk_id, hit);
+    }
+    for hit in vector {
+        let similarity = hit.similarity.clamp(0.0, 1.0);
+        if let Some(existing) = merged.get_mut(&hit.chunk_id) {
+            existing.similarity = similarity;
+            existing.score += similarity * VECTOR_SCORE_WEIGHT;
+        } else {
+            let mut hit = hit;
+            hit.score = similarity * VECTOR_SCORE_WEIGHT;
+            hit.similarity = similarity;
+            merged.insert(hit.chunk_id, hit);
+        }
+    }
+    let mut hits: Vec<KbSearchHit> = merged.into_values().collect();
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| right.chunk_id.cmp(&left.chunk_id))
+    });
+    hits.truncate(usize::try_from(limit.max(0)).unwrap_or(usize::MAX));
+    hits
 }
 
 /// 分词：CJK 连续串生成二元组，拉丁串按整词并转小写。
@@ -412,6 +506,36 @@ mod tests {
         assert_eq!(escape_like("100%_ok\\"), "100\\%\\_ok\\\\");
     }
 
+    fn hit(chunk_id: i64, score: f64, similarity: f64) -> KbSearchHit {
+        KbSearchHit {
+            space_id: 1,
+            folder_id: 1,
+            doc_id: 1,
+            chunk_id,
+            title: format!("文档{chunk_id}"),
+            content: "内容".to_string(),
+            seq: 1,
+            score,
+            similarity,
+        }
+    }
+
+    #[test]
+    fn merges_keyword_and_vector_hits_by_chunk() {
+        let keyword = vec![hit(1, 5.0, 0.0), hit(2, 2.0, 0.0)];
+        let vector = vec![hit(1, 0.0, 0.5), hit(3, 0.0, 1.0)];
+        let merged = merge_hits(keyword, vector, 10);
+        assert_eq!(merged.len(), 3, "同一 chunk 不重复");
+        assert_eq!(merged[0].chunk_id, 1);
+        assert!((merged[0].score - 7.0).abs() < 1e-6);
+        assert_eq!(merged[1].chunk_id, 3);
+        assert!((merged[1].score - VECTOR_SCORE_WEIGHT).abs() < 1e-6);
+
+        let limited = merge_hits(vec![hit(1, 5.0, 0.0)], vec![hit(2, 0.0, 1.0)], 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].chunk_id, 1);
+    }
+
     #[test]
     fn snippet_centers_on_first_hit() {
         let content = format!("{}主板维修{}", "前".repeat(300), "后".repeat(300));
@@ -602,6 +726,9 @@ mod pg_tests {
                 seq: i32::try_from(index + 1).unwrap_or(i32::MAX),
                 content: content.to_string(),
                 token_count: i32::try_from(estimate_text_tokens(content)).unwrap_or(i32::MAX),
+                embedding: None,
+                embedding_model: None,
+                embedding_dimension: None,
             })
             .collect();
         store
@@ -850,5 +977,229 @@ mod pg_tests {
 
         assert!(store.delete_space(company.id, user_id).await.unwrap());
         assert!(store.delete_space(personal.id, other_id).await.unwrap());
+    }
+
+    /// 黄金集评测：召回率、引用准确率、无答案正确率与 P95 延迟。
+    ///
+    /// 需要真实数据库；报告写入 `eval/reports`，可重复运行。
+    #[tokio::test]
+    #[ignore = "知识库评测基线：cargo test kb_search_baseline -- --ignored --nocapture"]
+    async fn kb_search_baseline() {
+        #[derive(serde::Deserialize)]
+        struct GoldenDocument {
+            title: String,
+            chunks: Vec<String>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct GoldenCase {
+            query: String,
+            expected_doc: Option<String>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Golden {
+            name: String,
+            top_k: i64,
+            min_recall: f64,
+            min_citation_accuracy: f64,
+            documents: Vec<GoldenDocument>,
+            cases: Vec<GoldenCase>,
+        }
+
+        #[derive(serde::Serialize)]
+        struct CaseResult {
+            query: String,
+            expected: Option<String>,
+            top_title: Option<String>,
+            hit: bool,
+            citations: usize,
+            no_answer: bool,
+            latency_ms: i64,
+        }
+
+        #[derive(serde::Serialize)]
+        struct Report {
+            name: String,
+            recall: f64,
+            citation_accuracy: f64,
+            no_answer_accuracy: f64,
+            p95_latency_ms: i64,
+            total_cases: usize,
+            passed: bool,
+            generated_at: String,
+            cases: Vec<CaseResult>,
+        }
+
+        let golden: Golden =
+            serde_json::from_str(include_str!("../../eval/kb_golden.json")).unwrap();
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        register_tools(&pool, &ids).await;
+        let user_id = test_db::user_with_tools(&pool, &ids, TOOLS).await;
+        let dept_id = dept_of(&pool, user_id).await;
+        let suffix = ids.next_id().unwrap();
+
+        let caller = CallerContext {
+            user_id,
+            dept_id: Some(dept_id),
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let space = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("评测知识库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Company,
+                    dept_id: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let folder = store
+            .create_folder(
+                space.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "评测目录".to_string(),
+                    sort: 0,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let mut doc_ids = HashMap::new();
+        for document in &golden.documents {
+            let chunks: Vec<&str> = document.chunks.iter().map(String::as_str).collect();
+            let doc_id = seed_document(
+                &store,
+                space.id,
+                folder.id,
+                &document.title,
+                &chunks,
+                user_id,
+            )
+            .await;
+            doc_ids.insert(document.title.clone(), doc_id);
+        }
+
+        let service = KnowledgeSearchService::new(&store, &store, &store);
+        let mut recall_hits = 0usize;
+        let mut citation_hits = 0usize;
+        let mut expected_cases = 0usize;
+        let mut no_answer_hits = 0usize;
+        let mut no_answer_cases = 0usize;
+        let mut latencies = Vec::new();
+        let mut results = Vec::new();
+
+        for case in &golden.cases {
+            // 限定评测空间：避免其它用例或开发库数据影响黄金集结果
+            let result = service
+                .search(
+                    &caller,
+                    &case.query,
+                    Some(vec![space.id]),
+                    golden.top_k,
+                    None,
+                    "kb.ask",
+                )
+                .await
+                .unwrap();
+            latencies.push(result.elapsed_ms);
+            let top_title = result.citations.first().map(|item| item.title.clone());
+            let hit = match &case.expected_doc {
+                Some(title) => {
+                    expected_cases += 1;
+                    let expected_id = doc_ids.get(title).copied();
+                    let matched = expected_id
+                        .is_some_and(|id| result.citations.iter().any(|item| item.doc_id == id));
+                    if matched {
+                        recall_hits += 1;
+                    }
+                    if top_title.as_deref() == Some(title.as_str()) {
+                        citation_hits += 1;
+                    }
+                    matched
+                }
+                None => {
+                    no_answer_cases += 1;
+                    if result.no_answer {
+                        no_answer_hits += 1;
+                    }
+                    result.no_answer
+                }
+            };
+            results.push(CaseResult {
+                query: case.query.clone(),
+                expected: case.expected_doc.clone(),
+                top_title,
+                hit,
+                citations: result.citations.len(),
+                no_answer: result.no_answer,
+                latency_ms: result.elapsed_ms,
+            });
+        }
+
+        let recall = if expected_cases == 0 {
+            1.0
+        } else {
+            recall_hits as f64 / expected_cases as f64
+        };
+        let citation_accuracy = if expected_cases == 0 {
+            1.0
+        } else {
+            citation_hits as f64 / expected_cases as f64
+        };
+        let no_answer_accuracy = if no_answer_cases == 0 {
+            1.0
+        } else {
+            no_answer_hits as f64 / no_answer_cases as f64
+        };
+        latencies.sort_unstable();
+        let p95_index = (latencies.len() * 95 / 100).min(latencies.len().saturating_sub(1));
+        let p95_latency_ms = latencies.get(p95_index).copied().unwrap_or(0);
+        let passed = recall >= golden.min_recall
+            && citation_accuracy >= golden.min_citation_accuracy
+            && no_answer_accuracy >= 1.0;
+        let report = Report {
+            name: golden.name,
+            recall,
+            citation_accuracy,
+            no_answer_accuracy,
+            p95_latency_ms,
+            total_cases: golden.cases.len(),
+            passed,
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            cases: results,
+        };
+
+        let dir = std::path::Path::new("eval/reports");
+        std::fs::create_dir_all(dir).unwrap();
+        let body = serde_json::to_string_pretty(&report).unwrap();
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        std::fs::write(dir.join(format!("kb-baseline-{stamp}.json")), &body).unwrap();
+        std::fs::write(dir.join("kb-baseline-latest.json"), &body).unwrap();
+        println!(
+            "KB baseline: recall={recall:.3} citation={citation_accuracy:.3} no_answer={no_answer_accuracy:.3} p95={p95_latency_ms}ms passed={passed}"
+        );
+
+        assert!(recall >= golden.min_recall, "召回率不足: {recall}");
+        assert!(
+            citation_accuracy >= golden.min_citation_accuracy,
+            "引用准确率不足: {citation_accuracy}"
+        );
+        assert!(
+            no_answer_accuracy >= 1.0,
+            "无答案判定不足: {no_answer_accuracy}"
+        );
+
+        assert!(store.delete_space(space.id, user_id).await.unwrap());
     }
 }

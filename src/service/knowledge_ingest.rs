@@ -1,14 +1,15 @@
 //! 知识摄取：Markdown/TXT 解析、稳定切片与文档处理。
 //!
 //! 边界：
-//! - 解析与切片是纯函数端口，便于单测与后续替换为 PDF / DOCX 解析器；
+//! - 解析与切片是纯函数端口；PDF / DOCX / XLSX 由解析器注册表扩展；
 //! - 任务只处理已关联 `sys_file` 的文档；外部来源在 v1 不支持；
 //! - 切片按字符上限切分并保留段落边界，重复摄取得到相同序号与内容。
 
 use async_trait::async_trait;
 
+use crate::config::KbQuotaConfig;
 use crate::domain::KnowledgeRepository;
-use crate::domain::knowledge::{KbChunkDraft, KbChunker, KbParser};
+use crate::domain::knowledge::{KbChunkDraft, KbChunker, KbEmbedder, KbParser};
 use crate::domain::llm::estimate_text_tokens;
 use crate::service::file::{FileService, decode_text};
 
@@ -31,7 +32,7 @@ impl KbParser for MarkdownTextParser {
     fn parse(&self, doc_type: &str, bytes: &[u8]) -> Result<String, String> {
         if !self.supports(doc_type) {
             return Err(format!(
-                "暂不支持文档类型 {doc_type}，v1 仅支持 Markdown / TXT"
+                "Markdown 解析器仅支持 Markdown / TXT，收到 {doc_type}"
             ));
         }
         let (text, _) = decode_text(bytes).map_err(|error| error.message().to_string())?;
@@ -105,12 +106,23 @@ impl KbChunker for ParagraphChunker {
                 seq: i32::try_from(index + 1).unwrap_or(i32::MAX),
                 token_count: i32::try_from(estimate_text_tokens(&content)).unwrap_or(i32::MAX),
                 content,
+                embedding: None,
+                embedding_model: None,
+                embedding_dimension: None,
             })
             .collect()
     }
 }
 
-/// 由文件名 / MIME 推断 v1 支持的文档类型。
+/// 是否属于已注册的解析器类型。
+pub fn is_supported_doc_type(doc_type: &str) -> bool {
+    matches!(
+        doc_type.trim().to_ascii_lowercase().as_str(),
+        "markdown" | "md" | "text" | "txt" | "pdf" | "docx" | "xlsx"
+    )
+}
+
+/// 由文件名 / MIME 推断支持的文档类型。
 pub fn infer_doc_type(name: &str, mime: Option<&str>) -> Option<&'static str> {
     let ext = name
         .rsplit_once('.')
@@ -118,6 +130,9 @@ pub fn infer_doc_type(name: &str, mime: Option<&str>) -> Option<&'static str> {
     match ext.as_deref() {
         Some("md" | "markdown") => return Some("markdown"),
         Some("txt" | "text" | "log") => return Some("text"),
+        Some("pdf") => return Some("pdf"),
+        Some("docx") => return Some("docx"),
+        Some("xlsx") => return Some("xlsx"),
         _ => {}
     }
     let mime = mime?.split(';').next().unwrap_or_default().trim();
@@ -126,6 +141,12 @@ pub fn infer_doc_type(name: &str, mime: Option<&str>) -> Option<&'static str> {
         Some("markdown")
     } else if mime.starts_with("text/") {
         Some("text")
+    } else if mime == "application/pdf" {
+        Some("pdf")
+    } else if mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" {
+        Some("docx")
+    } else if mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" {
+        Some("xlsx")
     } else {
         None
     }
@@ -167,21 +188,74 @@ pub struct KnowledgeIngestService<'a> {
     content: &'a dyn KbFileContent,
     parser: &'a dyn KbParser,
     chunker: &'a dyn KbChunker,
+    /// 文本嵌入；未启用时为 None，只写关键词索引
+    embedder: Option<&'a dyn KbEmbedder>,
+    /// 空间资源配额：0 表示不限
+    quota: KbQuotaConfig,
 }
 
 impl<'a> KnowledgeIngestService<'a> {
-    /// 绑定仓储、内容读取与解析切片端口。
+    /// 绑定仓储、内容读取、解析切片与可选嵌入端口。
     pub fn new(
         knowledge: &'a dyn KnowledgeRepository,
         content: &'a dyn KbFileContent,
         parser: &'a dyn KbParser,
         chunker: &'a dyn KbChunker,
+        embedder: Option<&'a dyn KbEmbedder>,
+        quota: KbQuotaConfig,
     ) -> Self {
         Self {
             knowledge,
             content,
             parser,
             chunker,
+            embedder,
+            quota,
+        }
+    }
+
+    /// 为切片附加向量：失败只告警，文档仍以关键词可检索。
+    async fn attach_embeddings(&self, doc_id: i64, chunks: &mut [KbChunkDraft]) {
+        let Some(embedder) = self.embedder else {
+            return;
+        };
+        if chunks.is_empty() {
+            return;
+        }
+        let texts: Vec<String> = chunks.iter().map(|chunk| chunk.content.clone()).collect();
+        let vectors = match embedder.embed(&texts).await {
+            Ok(vectors) => vectors,
+            Err(error) => {
+                tracing::warn!(doc_id, %error, "文档嵌入失败，降级为关键词检索");
+                return;
+            }
+        };
+        if vectors.len() != chunks.len() {
+            tracing::warn!(
+                doc_id,
+                expected = chunks.len(),
+                actual = vectors.len(),
+                "嵌入条数与切片数不一致，降级为关键词检索"
+            );
+            return;
+        }
+        let dimension = embedder.dimension();
+        let model = embedder.model().to_string();
+        let dimension = i32::try_from(dimension).ok();
+        for (chunk, vector) in chunks.iter_mut().zip(vectors) {
+            if dimension.is_none() || vector.len() != embedder.dimension() {
+                tracing::warn!(
+                    doc_id,
+                    chunk_seq = chunk.seq,
+                    expected = embedder.dimension(),
+                    actual = vector.len(),
+                    "嵌入维度不一致，降级为关键词检索"
+                );
+                return;
+            }
+            chunk.embedding = Some(vector);
+            chunk.embedding_model = Some(model.clone());
+            chunk.embedding_dimension = dimension;
         }
     }
 
@@ -204,10 +278,24 @@ impl<'a> KnowledgeIngestService<'a> {
             .parser
             .parse(&document.doc_type, &data.bytes)
             .map_err(anyhow::Error::msg)?;
-        let chunks = self.chunker.chunk(&text);
+        let mut chunks = self.chunker.chunk(&text);
         if chunks.len() > MAX_CHUNKS_PER_DOC {
             anyhow::bail!("文档切片数超过上限 {}，请拆分后再上传", MAX_CHUNKS_PER_DOC);
         }
+        if self.quota.max_chunks_per_space > 0 {
+            let existing = self
+                .knowledge
+                .count_chunks_in_space(document.space_id, Some(doc_id))
+                .await?;
+            let total = existing.saturating_add(i64::try_from(chunks.len()).unwrap_or(i64::MAX));
+            if total > self.quota.max_chunks_per_space {
+                anyhow::bail!(
+                    "空间切片数量达到上限 {}，请删除旧文档后重试",
+                    self.quota.max_chunks_per_space
+                );
+            }
+        }
+        self.attach_embeddings(doc_id, &mut chunks).await;
         self.knowledge
             .replace_chunks(document.space_id, doc_id, &chunks)
             .await?;
@@ -244,7 +332,16 @@ mod tests {
         assert_eq!(infer_doc_type("notes.MARKDOWN", None), Some("markdown"));
         assert_eq!(infer_doc_type("日志.log", None), Some("text"));
         assert_eq!(infer_doc_type("无扩展名", Some("text/plain")), Some("text"));
+        assert_eq!(infer_doc_type("说明.pdf", None), Some("pdf"));
+        assert_eq!(infer_doc_type("规范.DOCX", None), Some("docx"));
+        assert_eq!(infer_doc_type("台账.xlsx", None), Some("xlsx"));
+        assert_eq!(
+            infer_doc_type("无扩展名", Some("application/pdf")),
+            Some("pdf")
+        );
         assert_eq!(infer_doc_type("数据.json", Some("application/json")), None);
+        assert!(is_supported_doc_type("PDF"));
+        assert!(!is_supported_doc_type("png"));
     }
 
     #[test]

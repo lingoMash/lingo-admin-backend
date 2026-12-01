@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use async_trait::async_trait;
 use axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
@@ -14,6 +15,13 @@ use crate::domain::audit::{LoginLogEntry, OperLogEntry};
 use crate::domain::user::User;
 use crate::infra::db::SystemChannel;
 use crate::state::AppState;
+
+/// 审计接收端：业务与工具实现只依赖写入能力，测试可替换为内存实现。
+#[async_trait]
+pub trait AuditSink: Send + Sync {
+    /// 写入一条操作审计。
+    async fn record(&self, entry: OperLogEntry) -> anyhow::Result<()>;
+}
 
 /// 审计服务：只暴露写入能力，业务接口与工具实现无法读取日志或改写范围条件。
 pub struct AuditService {
@@ -34,6 +42,13 @@ impl AuditService {
     /// 写入操作日志；部门与操作人取写入时快照。
     pub async fn oper(&self, entry: &OperLogEntry) -> anyhow::Result<()> {
         self.channel.write_oper_log(entry).await
+    }
+}
+
+#[async_trait]
+impl AuditSink for AuditService {
+    async fn record(&self, entry: OperLogEntry) -> anyhow::Result<()> {
+        self.oper(&entry).await
     }
 }
 

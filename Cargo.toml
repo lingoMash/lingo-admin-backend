@@ -13,6 +13,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.23"
 cbc = { version = "0.2", features = ["alloc"] }
+calamine = "0.39"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 encoding_rs = "0.8"
@@ -24,6 +25,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 jsonschema = { version = "0.63.1", default-features = false }
 jsonwebtoken = "9"
 log = "0.4"
+pdf-extract = "0.8"
+quick-xml = "0.38"
 rand = "0.9"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
 regex = "1"
@@ -41,6 +44,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # 开发构建：只保留行号表，Windows MSVC 默认的完整 PDB 体积可达数 GB
 [profile.dev]

@@ -9,8 +9,9 @@ use crate::domain::llm::{
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    FinanceRepository, KnowledgeRepository, LogRepository, MenuRepository, PostRepository,
-    PromptRepository, RoleRepository, StorageRepository, ToolRepository, UserRepository,
+    FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
+    PostRepository, PromptRepository, RoleRepository, StorageRepository, ToolRepository,
+    UserRepository,
 };
 use crate::service::audit::AuditService;
 use crate::service::captcha::CaptchaBackgrounds;
@@ -83,6 +84,8 @@ pub struct AppState {
     pub ws: Arc<Hub>,
     /// 模型调用入口；未启用或未编译 llm-genai 时为 None
     pub llm: Option<Arc<dyn ChatModel>>,
+    /// 知识库文本嵌入入口；未启用时为 None，检索降级为关键词
+    pub kb_embedder: Option<Arc<dyn KbEmbedder>>,
     /// 加密通信上下文；未启用时为 None
     pub crypto: Option<Arc<Crypto>>,
     /// run 并发闸门：在线请求与 worker 共用，超出的 run 排队等待
@@ -101,6 +104,7 @@ impl AppState {
         captcha_backgrounds: Arc<CaptchaBackgrounds>,
         ws: Arc<Hub>,
         llm: Option<Arc<dyn ChatModel>>,
+        kb_embedder: Option<Arc<dyn KbEmbedder>>,
         crypto: Option<Arc<Crypto>>,
     ) -> Self {
         let llm_semaphore = Arc::new(tokio::sync::Semaphore::new(
@@ -116,6 +120,7 @@ impl AppState {
             captcha_backgrounds,
             ws,
             llm,
+            kb_embedder,
             crypto,
             llm_semaphore,
         }

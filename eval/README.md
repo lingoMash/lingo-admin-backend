@@ -51,3 +51,14 @@ cargo test finance_report_baseline --features llm-genai -- --ignored --nocapture
 - 报告写入 `eval/reports/finance-reports-YYYYMMDD-HHMMSS.json` 与 `finance-reports-latest.json`。
 - 只重跑部分用例：`$env:FINANCE_EVAL_ONLY="cfo_company_report"; cargo test ...`。
 - 种子用户密码均为 `admin123`；`sales_rep` 无财务工具授权，用于验证默认拒绝。
+
+## 知识库检索评测
+
+```powershell
+cargo test kb_search_baseline --features nats-bus,llm-genai -- --ignored --nocapture
+```
+
+- 用例定义在 `eval/kb_golden.json`：固定文档、问题、期望命中文档与无答案问题。
+- 每次运行在测试库创建独立公司空间并写入固定文档，检索限定该空间，避免历史数据干扰。
+- 指标：召回率、Top-1 引用准确率、无答案正确率、P95 延迟；低于阈值直接失败。
+- 报告写入 `eval/reports/kb-baseline-YYYYMMDD-HHMMSS.json` 与 `kb-baseline-latest.json`（已被 `.gitignore` 忽略）。

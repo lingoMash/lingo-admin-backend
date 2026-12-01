@@ -38,6 +38,55 @@ pub struct AppConfig {
     /// LLM 模型调用配置：整段缺省时视为未启用，兼容既有配置文件
     #[serde(default)]
     pub llm: LlmConfig,
+    /// 知识库配额配置：整段缺省时使用默认上限
+    #[serde(default)]
+    pub kb: KbConfig,
+}
+
+/// 知识库配置。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct KbConfig {
+    /// 配额上限；0 表示不限
+    pub quota: KbQuotaConfig,
+}
+
+/// 知识库配额：按用户 / 空间维度限制资源增长。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct KbQuotaConfig {
+    /// 单个用户可拥有的空间数
+    pub max_spaces_per_user: i64,
+    /// 单个空间可容纳的文档数
+    pub max_documents_per_space: i64,
+    /// 单个空间可容纳的切片数
+    pub max_chunks_per_space: i64,
+}
+
+impl Default for KbQuotaConfig {
+    fn default() -> Self {
+        Self {
+            max_spaces_per_user: 20,
+            max_documents_per_space: 2000,
+            max_chunks_per_space: 200_000,
+        }
+    }
+}
+
+impl KbQuotaConfig {
+    /// 启动期校验：配额不得为负。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.max_spaces_per_user < 0 {
+            anyhow::bail!("空间配额不得为负：kb.quota.max_spaces_per_user");
+        }
+        if self.max_documents_per_space < 0 {
+            anyhow::bail!("文档配额不得为负：kb.quota.max_documents_per_space");
+        }
+        if self.max_chunks_per_space < 0 {
+            anyhow::bail!("切片配额不得为负：kb.quota.max_chunks_per_space");
+        }
+        Ok(())
+    }
 }
 
 /// HTTP 服务监听配置。
@@ -721,14 +770,16 @@ impl LlmMemoryConfig {
     }
 }
 
-/// 文本嵌入配置：向量 / 混合记忆检索的前置。
+/// 知识库向量列固定维度：`kb_chunk.embedding vector(1024)`。
+pub const KB_EMBEDDING_DIMENSION: u32 = 1024;
+
+/// 文本嵌入配置：知识库向量写入与检索的前置。
 ///
-/// 代码尚未实现嵌入调用；字段先落结构，避免配置文件中的键被静默丢弃，
-/// 启用时启动期直接报错。
+/// 启用后由装配根构造 OpenAI 兼容嵌入客户端；写入与查询必须同一模型同一维度。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LlmEmbeddingConfig {
-    /// 是否启用；当前未实现，启用会在启动期报错
+    /// 是否启用嵌入；未启用时知识库只做关键词检索
     pub enabled: bool,
     /// 提供方；留空复用 `[llm]` 的配置
     pub provider: String,
@@ -743,10 +794,18 @@ pub struct LlmEmbeddingConfig {
 }
 
 impl LlmEmbeddingConfig {
-    /// 启动期校验：未实现的能力不允许被配置为启用。
+    /// 启动期校验：启用时必须固定模型与向量维度。
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.enabled {
-            anyhow::bail!("文本嵌入尚未实现，无法启用：llm.embedding.enabled");
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.model.trim().is_empty() {
+            anyhow::bail!("启用文本嵌入时必须配置模型：llm.embedding.model");
+        }
+        if self.dimension != KB_EMBEDDING_DIMENSION {
+            anyhow::bail!(
+                "文本嵌入维度必须为 {KB_EMBEDDING_DIMENSION}（与 kb_chunk 向量列一致）：llm.embedding.dimension"
+            );
         }
         Ok(())
     }
@@ -935,6 +994,7 @@ impl AppConfig {
         self.captcha.validate()?;
         self.crypto.validate()?;
         self.llm.validate()?;
+        self.kb.quota.validate()?;
         Ok(())
     }
 
@@ -1009,9 +1069,18 @@ api_key_env = "LLM_API_KEY"
     }
 
     #[test]
-    fn rejects_enabled_embedding() {
-        let config = llm_config("[embedding]\nenabled = true");
+    fn validates_enabled_embedding_model_and_dimension() {
+        let config =
+            llm_config("[embedding]\nenabled = true\nmodel = \"BAAI/bge-m3\"\ndimension = 1024");
+        config.validate().unwrap();
+
+        let config =
+            llm_config("[embedding]\nenabled = true\nmodel = \"BAAI/bge-m3\"\ndimension = 768");
         let error = config.validate().unwrap_err().to_string();
-        assert!(error.contains("llm.embedding.enabled"), "{error}");
+        assert!(error.contains("llm.embedding.dimension"), "{error}");
+
+        let config = llm_config("[embedding]\nenabled = true\ndimension = 1024");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.embedding.model"), "{error}");
     }
 }

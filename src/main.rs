@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use cache::Cache;
 use config::AppConfig;
+use domain::KbEmbedder;
 use domain::llm::ChatModel;
 use infra::db::SystemChannel;
 use service::audit::AuditService;
@@ -93,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));
     let ws_hub = Arc::new(service::ws::Hub::new(config.ws.max_connections_per_user));
     let llm = build_llm(&config)?;
+    let kb_embedder = build_embedder(&config)?;
     // 加密通信：只持有 SM2 私钥，未启用时为 None
     let sm_crypto = crypto::Crypto::from_config(&config.crypto)?.map(Arc::new);
     if sm_crypto.is_some() {
@@ -110,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         captcha_backgrounds,
         ws_hub,
         llm,
+        kb_embedder,
         sm_crypto,
     );
     // 队列 worker：启动期接管遗留 run，此后周期恢复、退避重试与并发闸门
@@ -220,6 +223,22 @@ fn build_llm(config: &AppConfig) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
             "配置 llm.enabled=true，但当前编译未启用 llm-genai feature（cargo run --features llm-genai）"
         )
     }
+}
+
+/// 装配根：按配置构造知识库文本嵌入入口。
+///
+/// 未启用时返回 None；启用但缺少模型 / 维度配置时启动失败，避免静默降级。
+fn build_embedder(config: &AppConfig) -> anyhow::Result<Option<Arc<dyn KbEmbedder>>> {
+    if !config.llm.embedding.enabled {
+        return Ok(None);
+    }
+    let embedder = infra::llm::OpenAiEmbedder::from_config(config)?;
+    tracing::info!(
+        model = %config.llm.embedding.model,
+        dimension = config.llm.embedding.dimension,
+        "知识库文本嵌入已启用"
+    );
+    Ok(Some(Arc::new(embedder)))
 }
 
 /// 等待 Ctrl+C 或进程终止信号，触发优雅停机。

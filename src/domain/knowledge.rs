@@ -445,7 +445,7 @@ pub struct KbIngestJob {
 }
 
 /// 待写入切片。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KbChunkDraft {
     /// 文档内序号，从 1 开始
     pub seq: i32,
@@ -453,6 +453,12 @@ pub struct KbChunkDraft {
     pub content: String,
     /// 估算 token 数
     pub token_count: i32,
+    /// 文本嵌入；未启用嵌入时为空
+    pub embedding: Option<Vec<f32>>,
+    /// 嵌入模型标识；写入与查询必须同一模型
+    pub embedding_model: Option<String>,
+    /// 嵌入维度
+    pub embedding_dimension: Option<i32>,
 }
 
 /// 编译用的文档摘要条目。
@@ -513,6 +519,69 @@ pub struct KbSearchHit {
     pub seq: i32,
     /// 关键词得分
     pub score: f64,
+    /// 向量余弦相似度（0..1）；关键词检索为 0
+    pub similarity: f64,
+}
+
+/// 向量检索请求：模型与维度固定，避免跨模型召回。
+#[derive(Debug, Clone)]
+pub struct KbVectorQuery {
+    /// 查询向量
+    pub embedding: Vec<f32>,
+    /// 写入时使用的嵌入模型
+    pub model: String,
+    /// 向量维度
+    pub dimension: i32,
+    /// 限定空间；None 表示调用者全部可见空间
+    pub space_ids: Option<Vec<i64>>,
+    /// 返回条数上限
+    pub limit: i64,
+}
+
+/// 文本嵌入端口：写入与查询共用同一实现，测试可注入确定性向量。
+#[async_trait]
+pub trait KbEmbedder: Send + Sync {
+    /// 写入与查询必须一致的模型标识。
+    fn model(&self) -> &str;
+
+    /// 向量维度，必须与 `kb_chunk.embedding` 列定义一致。
+    fn dimension(&self) -> usize;
+
+    /// 批量嵌入；返回顺序必须与输入一致。
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
+}
+
+/// 知识库运行指标：全局聚合，仅供超级管理员查看。
+#[derive(Debug, Clone, Default)]
+pub struct KbMetrics {
+    /// 未删除空间数
+    pub spaces: i64,
+    /// 归档空间数
+    pub archived_spaces: i64,
+    /// 未删除目录数
+    pub folders: i64,
+    /// 未删除文档数
+    pub documents: i64,
+    /// 已索引文档数
+    pub indexed_documents: i64,
+    /// 失败文档数
+    pub failed_documents: i64,
+    /// 切片总数
+    pub chunks: i64,
+    /// 已写入向量的切片数
+    pub embedded_chunks: i64,
+    /// 排队 / 执行中的任务数
+    pub pending_jobs: i64,
+    /// 死信任务数
+    pub dead_jobs: i64,
+    /// 近 24 小时检索次数
+    pub queries_24h: i64,
+    /// 近 24 小时无命中次数
+    pub no_answer_24h: i64,
+    /// 近 24 小时平均耗时（毫秒）
+    pub avg_latency_ms_24h: f64,
+    /// 近 24 小时 P95 耗时（毫秒）
+    pub p95_latency_ms_24h: i64,
 }
 
 /// 检索日志条目。
@@ -599,8 +668,18 @@ pub trait KnowledgeRepository: Send + Sync {
         query: &KbSearchQuery,
     ) -> anyhow::Result<Vec<KbSearchHit>>;
 
+    /// 向量检索切片：按余弦距离召回，权限与模型过滤在 SQL 内下推。
+    async fn search_chunks_vector(
+        &self,
+        access: &KbAccess,
+        query: &KbVectorQuery,
+    ) -> anyhow::Result<Vec<KbSearchHit>>;
+
     /// 写入检索日志；失败不阻断检索。
     async fn log_query(&self, entry: &KbQueryLogEntry) -> anyhow::Result<()>;
+
+    /// 全局运行指标：空间 / 文档 / 切片 / 任务 / 近 24 小时检索。
+    async fn kb_metrics(&self) -> anyhow::Result<KbMetrics>;
 
     /// 同父目录下名称是否已存在。
     async fn folder_name_exists(
@@ -616,6 +695,19 @@ pub trait KnowledgeRepository: Send + Sync {
 
     /// 目录内未删除文档数量。
     async fn count_documents_in_folder(&self, space_id: i64, id: i64) -> anyhow::Result<i64>;
+
+    /// 用户拥有的未删除空间数量：配额判定使用。
+    async fn count_spaces_by_owner(&self, user_id: i64) -> anyhow::Result<i64>;
+
+    /// 空间内未删除文档数量：配额判定使用。
+    async fn count_documents_in_space(&self, space_id: i64) -> anyhow::Result<i64>;
+
+    /// 空间内切片数量；可排除指定文档，用于重建前校验配额。
+    async fn count_chunks_in_space(
+        &self,
+        space_id: i64,
+        exclude_doc_id: Option<i64>,
+    ) -> anyhow::Result<i64>;
 
     /// 创建目录；父目录由服务层校验。
     async fn create_folder(

@@ -2,6 +2,10 @@
 //!
 //! 提供方差异只出现在本模块；业务层只依赖 `domain::llm::ChatModel`。
 
+mod embedding;
+
+pub use embedding::OpenAiEmbedder;
+
 #[cfg(feature = "llm-genai")]
 mod genai_adapter;
 

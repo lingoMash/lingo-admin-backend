@@ -180,6 +180,8 @@ fn service(state: &AppState) -> KnowledgeService<'_> {
         state.repos.roles.as_ref(),
         state.repos.tools.as_ref(),
         state.repos.files.as_ref(),
+        Some(state.audit.as_ref()),
+        state.config.kb.quota.clone(),
     )
 }
 
@@ -510,7 +512,8 @@ pub async fn search(
         state.repos.knowledge.as_ref(),
         state.repos.roles.as_ref(),
         state.repos.tools.as_ref(),
-    );
+    )
+    .with_embedder(state.kb_embedder.as_deref());
     let space_ids = (!req.space_ids.is_empty()).then_some(req.space_ids);
     let result = service
         .search(
@@ -523,6 +526,36 @@ pub async fn search(
         )
         .await?;
     Ok(Json(ApiResponse::ok(search_result_json(&result))))
+}
+
+/// 全局运行指标：GET /api/v1/kb/metrics
+///
+/// 聚合全库数据，仅超级管理员可见；调用者无空间范围裁剪。
+pub async fn metrics(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    if !caller.is_super {
+        return Err(AppError::Forbidden("仅超级管理员可查看知识库指标".into()));
+    }
+    let metrics = state.repos.knowledge.kb_metrics().await?;
+    Ok(Json(ApiResponse::ok(json!({
+        "spaces": metrics.spaces,
+        "archivedSpaces": metrics.archived_spaces,
+        "folders": metrics.folders,
+        "documents": metrics.documents,
+        "indexedDocuments": metrics.indexed_documents,
+        "failedDocuments": metrics.failed_documents,
+        "chunks": metrics.chunks,
+        "embeddedChunks": metrics.embedded_chunks,
+        "pendingJobs": metrics.pending_jobs,
+        "deadJobs": metrics.dead_jobs,
+        "queries24h": metrics.queries_24h,
+        "noAnswer24h": metrics.no_answer_24h,
+        "avgLatencyMs24h": (metrics.avg_latency_ms_24h * 100.0).round() / 100.0,
+        "p95LatencyMs24h": metrics.p95_latency_ms_24h,
+    }))))
 }
 
 /// 授权列表：GET /api/v1/kb/spaces/{id}/grants

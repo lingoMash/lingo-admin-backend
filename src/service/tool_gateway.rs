@@ -1,13 +1,13 @@
 use std::time::Instant;
 
-use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::cache::Cache;
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    FinanceRepository, KnowledgeRepository, LogRepository, MenuRepository, OperLogEntry,
-    PostRepository, RoleRepository, StorageRepository, ToolRepository, UserRepository,
+    FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
+    OperLogEntry, PostRepository, RoleRepository, StorageRepository, ToolRepository,
+    UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
@@ -21,19 +21,7 @@ use crate::service::storage_admin::StorageDraft;
 
 mod dispatch;
 
-/// 审计接收端：网关只依赖写入能力，测试可替换为内存实现。
-#[async_trait]
-pub trait AuditSink: Send + Sync {
-    /// 写入一条操作审计。
-    async fn record(&self, entry: OperLogEntry) -> anyhow::Result<()>;
-}
-
-#[async_trait]
-impl AuditSink for AuditService {
-    async fn record(&self, entry: OperLogEntry) -> anyhow::Result<()> {
-        self.oper(&entry).await
-    }
-}
+pub use crate::service::audit::AuditSink;
 
 /// 统一工具网关。
 ///
@@ -68,6 +56,8 @@ pub struct ToolGateway<'a> {
     pub finance: &'a dyn FinanceRepository,
     /// 知识库仓储：检索与查询日志
     pub knowledge: &'a dyn KnowledgeRepository,
+    /// 知识库文本嵌入；None 时检索降级为关键词
+    pub kb_embedder: Option<&'a dyn KbEmbedder>,
     /// 缓存入口：参数读取走缓存，写后失效
     pub cache: &'a Cache,
     /// 存储策略：上传上限与预签名有效期
@@ -473,6 +463,7 @@ mod pg_tests {
             configs: &store,
             finance: &store,
             knowledge: &store,
+            kb_embedder: None,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -670,6 +661,7 @@ mod pg_tests {
             configs: &store,
             finance: &store,
             knowledge: &store,
+            kb_embedder: None,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -778,6 +770,7 @@ mod pg_tests {
             configs: &store,
             finance: &store,
             knowledge: &store,
+            kb_embedder: None,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,

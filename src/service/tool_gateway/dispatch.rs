@@ -928,7 +928,8 @@ impl ToolGateway<'_> {
                 let query = required_str(params, "query")?;
                 let space_ids = opt_ids(params, "spaceIds")?;
                 let limit = opt_i32(params, "limit")?.map(i64::from).unwrap_or(8);
-                let service = KnowledgeSearchService::new(self.knowledge, self.roles, self.tools);
+                let service = KnowledgeSearchService::new(self.knowledge, self.roles, self.tools)
+                    .with_embedder(self.kb_embedder);
                 let result = service
                     .search(
                         caller,

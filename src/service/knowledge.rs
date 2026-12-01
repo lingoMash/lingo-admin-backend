@@ -5,15 +5,17 @@
 //! - 空间可见性与等级由仓储层 SQL 下推，业务层只做动作门槛判断；
 //! - 个人空间禁止授权；写 / 管理永远不是部门或公司基线。
 
+use crate::config::KbQuotaConfig;
 use crate::domain::{
     FileRepository, KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbDocument,
     KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate, KbFolder, KbFolderDraft,
     KbFolderUpdate, KbGrantLevel, KbIngestJob, KbSpace, KbSpaceDraft, KbSpaceGrant, KbSpaceQuery,
-    KbSpaceType, KbSummarySave, KnowledgeRepository, RoleRepository, ToolRepository,
+    KbSpaceType, KbSummarySave, KnowledgeRepository, OperLogEntry, RoleRepository, ToolRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
-use crate::service::knowledge_ingest::infer_doc_type;
+use crate::service::audit::AuditSink;
+use crate::service::knowledge_ingest::{infer_doc_type, is_supported_doc_type};
 
 /// 空间名称长度上限。
 const SPACE_NAME_MAX_CHARS: usize = 128;
@@ -36,21 +38,58 @@ pub struct KnowledgeService<'a> {
     roles: &'a dyn RoleRepository,
     tools: &'a dyn ToolRepository,
     files: &'a dyn FileRepository,
+    /// 结构化审计：授权变更、重建等高风险操作写入参数与操作人
+    audit: Option<&'a dyn AuditSink>,
+    /// 配额上限：0 表示不限
+    quota: KbQuotaConfig,
 }
 
 impl<'a> KnowledgeService<'a> {
-    /// 绑定知识库、角色、工具与文件仓储。
+    /// 绑定知识库、角色、工具、文件仓储与可选审计。
     pub fn new(
         knowledge: &'a dyn KnowledgeRepository,
         roles: &'a dyn RoleRepository,
         tools: &'a dyn ToolRepository,
         files: &'a dyn FileRepository,
+        audit: Option<&'a dyn AuditSink>,
+        quota: KbQuotaConfig,
     ) -> Self {
         Self {
             knowledge,
             roles,
             tools,
             files,
+            audit,
+            quota,
+        }
+    }
+
+    /// 写入结构化审计：失败只告警，不影响主流程。
+    async fn record_audit(
+        &self,
+        caller: &CallerContext,
+        action: &str,
+        method: &str,
+        path: String,
+        params: serde_json::Value,
+        result: &str,
+    ) {
+        let Some(audit) = self.audit else {
+            return;
+        };
+        let entry = OperLogEntry {
+            user_id: Some(caller.user_id),
+            dept_id: caller.dept_id,
+            module: "kb".to_string(),
+            action: action.to_string(),
+            method: Some(method.to_string()),
+            path: Some(path),
+            params: Some(params),
+            result: Some(result.to_string()),
+            cost_ms: 0,
+        };
+        if let Err(error) = audit.record(entry).await {
+            tracing::warn!(%error, action, "知识库结构化审计写入失败");
         }
     }
 
@@ -116,6 +155,15 @@ impl<'a> KnowledgeService<'a> {
             "空间描述",
             SPACE_DESCRIPTION_MAX_CHARS,
         )?;
+        if self.quota.max_spaces_per_user > 0 {
+            let owned = self.knowledge.count_spaces_by_owner(caller.user_id).await?;
+            if owned >= self.quota.max_spaces_per_user {
+                return Err(AppError::BadRequest(format!(
+                    "已拥有的知识库数量达到上限 {}",
+                    self.quota.max_spaces_per_user
+                )));
+            }
+        }
         let (space_type, dept_id) = match draft.space_type {
             KbSpaceType::Personal => {
                 ensure_tool(caller, self.tools, "kb.read").await?;
@@ -514,6 +562,15 @@ impl<'a> KnowledgeService<'a> {
         {
             return Err(AppError::BadRequest("目录不存在".into()));
         }
+        if self.quota.max_documents_per_space > 0 {
+            let documents = self.knowledge.count_documents_in_space(space_id).await?;
+            if documents >= self.quota.max_documents_per_space {
+                return Err(AppError::BadRequest(format!(
+                    "空间文档数量达到上限 {}",
+                    self.quota.max_documents_per_space
+                )));
+            }
+        }
         let file = self
             .files
             .find_scoped(file_id, &caller.scope)
@@ -522,12 +579,16 @@ impl<'a> KnowledgeService<'a> {
         let doc_type = match doc_type.map(str::trim).filter(|value| !value.is_empty()) {
             Some(value) => normalize_name(value, "文档类型", DOCUMENT_TYPE_MAX_CHARS)?,
             None => infer_doc_type(&file.name, file.mime.as_deref())
-                .ok_or_else(|| AppError::BadRequest("仅支持 Markdown / TXT 文件入库".into()))?
+                .ok_or_else(|| {
+                    AppError::BadRequest(
+                        "仅支持 Markdown / TXT / PDF / DOCX / XLSX 文件入库".into(),
+                    )
+                })?
                 .to_string(),
         };
-        if !matches!(doc_type.as_str(), "markdown" | "md" | "text" | "txt") {
+        if !is_supported_doc_type(&doc_type) {
             return Err(AppError::BadRequest(format!(
-                "暂不支持文档类型 {doc_type}，v1 仅支持 Markdown / TXT"
+                "暂不支持文档类型 {doc_type}，当前支持 Markdown / TXT / PDF / DOCX / XLSX"
             )));
         }
         if let Some(existing) = self
@@ -563,6 +624,21 @@ impl<'a> KnowledgeService<'a> {
             .knowledge
             .enqueue_job(Some(document.id), None, KB_JOB_INGEST)
             .await?;
+        self.record_audit(
+            caller,
+            "kb.document.ingest",
+            "POST",
+            "/api/v1/kb/ingest".to_string(),
+            serde_json::json!({
+                "spaceId": space_id.to_string(),
+                "folderId": folder_id.to_string(),
+                "fileId": file_id.to_string(),
+                "documentId": document.id.to_string(),
+                "jobId": job.id.to_string(),
+            }),
+            "200",
+        )
+        .await;
         Ok((document, job))
     }
 
@@ -586,10 +662,24 @@ impl<'a> KnowledgeService<'a> {
         self.knowledge
             .set_document_status(document_id, 0, None)
             .await?;
-        Ok(self
+        let job = self
             .knowledge
             .enqueue_job(Some(document_id), None, KB_JOB_REINDEX)
-            .await?)
+            .await?;
+        self.record_audit(
+            caller,
+            "kb.document.reindex",
+            "POST",
+            format!("/api/v1/kb/spaces/{space_id}/documents/{document_id}/reindex"),
+            serde_json::json!({
+                "spaceId": space_id.to_string(),
+                "documentId": document_id.to_string(),
+                "jobId": job.id.to_string(),
+            }),
+            "200",
+        )
+        .await;
+        Ok(job)
     }
 
     /// 人工编辑目录概要：版本号乐观锁，编辑后标记为已编译。
@@ -642,10 +732,24 @@ impl<'a> KnowledgeService<'a> {
             .await?
             .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
         self.knowledge.set_summary_status(folder_id, 1).await?;
-        Ok(self
+        let job = self
             .knowledge
             .enqueue_job(None, Some(folder_id), KB_JOB_COMPILE)
-            .await?)
+            .await?;
+        self.record_audit(
+            caller,
+            "kb.summary.rebuild",
+            "POST",
+            format!("/api/v1/kb/spaces/{space_id}/folders/{folder_id}/summary/rebuild"),
+            serde_json::json!({
+                "spaceId": space_id.to_string(),
+                "folderId": folder_id.to_string(),
+                "jobId": job.id.to_string(),
+            }),
+            "200",
+        )
+        .await;
+        Ok(job)
     }
 
     /// 空间授权列表。
@@ -722,10 +826,30 @@ impl<'a> KnowledgeService<'a> {
             }
             normalized.push((*role_id, level.as_i16()));
         }
-        Ok(self
+        let saved = self
             .knowledge
             .replace_grants(space_id, &normalized, caller.user_id)
-            .await?)
+            .await?;
+        self.record_audit(
+            caller,
+            "kb.grant.replace",
+            "PUT",
+            format!("/api/v1/kb/spaces/{space_id}/grants"),
+            serde_json::json!({
+                "spaceId": space_id.to_string(),
+                "operatorId": caller.user_id.to_string(),
+                "grants": normalized
+                    .iter()
+                    .map(|(role_id, grant_level)| serde_json::json!({
+                        "roleId": role_id.to_string(),
+                        "grantLevel": grant_level,
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+            "200",
+        )
+        .await;
+        Ok(saved)
     }
 
     /// 同父目录下名称唯一。

@@ -5,8 +5,8 @@ use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use crate::domain::{
     KbAccess, KbChunkDraft, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery,
     KbDocumentSnippet, KbDocumentUpdate, KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel,
-    KbIngestJob, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbSpace, KbSpaceDraft, KbSpaceGrant,
-    KbSpaceQuery, KbSpaceType, KbSummarySave, KnowledgeRepository,
+    KbIngestJob, KbMetrics, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbSpace, KbSpaceDraft,
+    KbSpaceGrant, KbSpaceQuery, KbSpaceType, KbSummarySave, KbVectorQuery, KnowledgeRepository,
 };
 
 use super::PgStore;
@@ -29,7 +29,10 @@ pub(crate) async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
                       AND column_name = 'summary_compiled_at')
             AND EXISTS (SELECT 1 FROM information_schema.columns
                         WHERE table_schema = 'public' AND table_name = 'kb_ingest_job'
-                          AND column_name = 'folder_id')",
+                          AND column_name = 'folder_id')
+            AND EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'kb_chunk'
+                          AND column_name = 'embedding')",
     )
     .fetch_one(pool)
     .await?;
@@ -265,6 +268,46 @@ struct SearchHitRow {
     content: String,
     seq: i32,
     score: f64,
+    similarity: f64,
+}
+
+#[derive(Debug, FromRow)]
+struct MetricsRow {
+    spaces: i64,
+    archived_spaces: i64,
+    folders: i64,
+    documents: i64,
+    indexed_documents: i64,
+    failed_documents: i64,
+    chunks: i64,
+    embedded_chunks: i64,
+    pending_jobs: i64,
+    dead_jobs: i64,
+    queries_24h: i64,
+    no_answer_24h: i64,
+    avg_latency_ms_24h: f64,
+    p95_latency_ms_24h: f64,
+}
+
+impl From<MetricsRow> for KbMetrics {
+    fn from(row: MetricsRow) -> Self {
+        Self {
+            spaces: row.spaces,
+            archived_spaces: row.archived_spaces,
+            folders: row.folders,
+            documents: row.documents,
+            indexed_documents: row.indexed_documents,
+            failed_documents: row.failed_documents,
+            chunks: row.chunks,
+            embedded_chunks: row.embedded_chunks,
+            pending_jobs: row.pending_jobs,
+            dead_jobs: row.dead_jobs,
+            queries_24h: row.queries_24h,
+            no_answer_24h: row.no_answer_24h,
+            avg_latency_ms_24h: row.avg_latency_ms_24h,
+            p95_latency_ms_24h: row.p95_latency_ms_24h.round() as i64,
+        }
+    }
 }
 
 impl From<SearchHitRow> for KbSearchHit {
@@ -278,6 +321,7 @@ impl From<SearchHitRow> for KbSearchHit {
             content: row.content,
             seq: row.seq,
             score: row.score,
+            similarity: row.similarity,
         }
     }
 }
@@ -290,6 +334,18 @@ fn child_ancestors(parent_ancestors: &str, parent_id: i64) -> String {
 /// 目录自身的路径：根目录为 `/id/`，子目录为 `祖先/id/`。
 fn folder_path(ancestors: &str, id: i64) -> String {
     child_ancestors(ancestors, id)
+}
+
+/// pgvector 文本字面量：`[0.1,0.2,...]`，由 SQL 侧 `::vector` 转换。
+fn vector_literal(values: &[f32]) -> String {
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 /// 空间查询的列与有效等级表达式：别名固定为 `s`。
@@ -556,6 +612,42 @@ impl KnowledgeRepository for PgStore {
         )
         .bind(space_id)
         .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    async fn count_spaces_by_owner(&self, user_id: i64) -> anyhow::Result<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM kb_space WHERE owner_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    async fn count_documents_in_space(&self, space_id: i64) -> anyhow::Result<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM kb_document WHERE space_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(space_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    async fn count_chunks_in_space(
+        &self,
+        space_id: i64,
+        exclude_doc_id: Option<i64>,
+    ) -> anyhow::Result<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM kb_chunk
+             WHERE space_id = $1 AND ($2::bigint IS NULL OR doc_id <> $2)",
+        )
+        .bind(space_id)
+        .bind(exclude_doc_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
@@ -843,10 +935,21 @@ impl KnowledgeRepository for PgStore {
             .execute(&mut *tx)
             .await?;
         for chunk in chunks {
+            let embedding = match &chunk.embedding {
+                Some(values) => {
+                    if values.iter().any(|value| !value.is_finite()) {
+                        anyhow::bail!("切片向量包含非法数值");
+                    }
+                    Some(vector_literal(values))
+                }
+                None => None,
+            };
+            let embedded_at = embedding.as_ref().map(|_| Utc::now());
             sqlx::query(
                 "INSERT INTO kb_chunk
-                    (id, space_id, doc_id, seq, content, token_count)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                    (id, space_id, doc_id, seq, content, token_count,
+                     embedding, embedding_model, embedding_dimension, embedded_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector, $8, $9, $10)",
             )
             .bind(self.ids.next_id()?)
             .bind(space_id)
@@ -854,6 +957,10 @@ impl KnowledgeRepository for PgStore {
             .bind(chunk.seq)
             .bind(&chunk.content)
             .bind(chunk.token_count)
+            .bind(embedding)
+            .bind(&chunk.embedding_model)
+            .bind(chunk.embedding_dimension)
+            .bind(embedded_at)
             .execute(&mut *tx)
             .await?;
         }
@@ -1098,7 +1205,7 @@ impl KnowledgeRepository for PgStore {
         }
         let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
             "SELECT s.id AS space_id, d.folder_id, d.id AS doc_id, c.id AS chunk_id,
-                    d.title, c.content, c.seq, sc.score
+                    d.title, c.content, c.seq, sc.score, 0.0::float8 AS similarity
              FROM kb_chunk c
              JOIN kb_document d ON d.id = c.doc_id
              JOIN kb_folder f ON f.id = d.folder_id AND f.deleted_at IS NULL
@@ -1134,6 +1241,59 @@ impl KnowledgeRepository for PgStore {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn search_chunks_vector(
+        &self,
+        access: &KbAccess,
+        query: &KbVectorQuery,
+    ) -> anyhow::Result<Vec<KbSearchHit>> {
+        if query.embedding.is_empty() || query.limit <= 0 {
+            return Ok(Vec::new());
+        }
+        if query.embedding.iter().any(|value| !value.is_finite()) {
+            anyhow::bail!("查询向量包含非法数值");
+        }
+        let literal = vector_literal(&query.embedding);
+        // 向量字面量只绑定一次：CTE 同时用于相似度计算与排序
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("WITH q AS (SELECT ");
+        qb.push_bind(literal)
+            .push(
+                "::vector AS v)
+             SELECT s.id AS space_id, d.folder_id, d.id AS doc_id, c.id AS chunk_id,
+                    d.title, c.content, c.seq, 0.0::float8 AS score,
+                    (1 - (c.embedding <=> q.v))::float8 AS similarity
+             FROM kb_chunk c
+             CROSS JOIN q
+             JOIN kb_document d ON d.id = c.doc_id
+             JOIN kb_folder f ON f.id = d.folder_id AND f.deleted_at IS NULL
+             JOIN kb_space s ON s.id = c.space_id
+             WHERE d.deleted_at IS NULL AND d.status = 2
+               AND s.deleted_at IS NULL
+               AND c.embedding IS NOT NULL
+               AND c.embedding_model = ",
+            )
+            .push_bind(query.model.clone())
+            .push(" AND c.embedding_dimension = ")
+            .push_bind(query.dimension)
+            .push(" AND (");
+        push_kb_scope(&mut qb, access, KbGrantLevel::Ask);
+        qb.push(")");
+        if let Some(space_ids) = &query.space_ids {
+            if space_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            qb.push(" AND s.id = ANY(")
+                .push_bind(space_ids.clone())
+                .push(")");
+        }
+        qb.push(" ORDER BY c.embedding <=> q.v LIMIT ")
+            .push_bind(query.limit.clamp(1, 50));
+        let rows = qb
+            .build_query_as::<SearchHitRow>()
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     async fn log_query(&self, entry: &KbQueryLogEntry) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO kb_query_log
@@ -1150,6 +1310,35 @@ impl KnowledgeRepository for PgStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn kb_metrics(&self) -> anyhow::Result<KbMetrics> {
+        let row = sqlx::query_as::<_, MetricsRow>(
+            "SELECT
+                (SELECT COUNT(*) FROM kb_space WHERE deleted_at IS NULL) AS spaces,
+                (SELECT COUNT(*) FROM kb_space WHERE deleted_at IS NULL AND status = 2) AS archived_spaces,
+                (SELECT COUNT(*) FROM kb_folder WHERE deleted_at IS NULL) AS folders,
+                (SELECT COUNT(*) FROM kb_document WHERE deleted_at IS NULL) AS documents,
+                (SELECT COUNT(*) FROM kb_document WHERE deleted_at IS NULL AND status = 2) AS indexed_documents,
+                (SELECT COUNT(*) FROM kb_document WHERE deleted_at IS NULL AND status = 3) AS failed_documents,
+                (SELECT COUNT(*) FROM kb_chunk) AS chunks,
+                (SELECT COUNT(*) FROM kb_chunk WHERE embedding IS NOT NULL) AS embedded_chunks,
+                (SELECT COUNT(*) FROM kb_ingest_job WHERE status IN (0, 1)) AS pending_jobs,
+                (SELECT COUNT(*) FROM kb_ingest_job WHERE status = 4) AS dead_jobs,
+                (SELECT COUNT(*) FROM kb_query_log
+                  WHERE created_at >= now() - interval '24 hours') AS queries_24h,
+                (SELECT COUNT(*) FROM kb_query_log
+                  WHERE created_at >= now() - interval '24 hours' AND hits = 0) AS no_answer_24h,
+                (SELECT COALESCE(AVG(latency_ms), 0)::float8 FROM kb_query_log
+                  WHERE created_at >= now() - interval '24 hours') AS avg_latency_ms_24h,
+                (SELECT COALESCE(
+                    percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms), 0
+                 )::float8 FROM kb_query_log
+                  WHERE created_at >= now() - interval '24 hours') AS p95_latency_ms_24h",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
     }
 
     async fn create_document(
@@ -2125,7 +2314,14 @@ mod pg_tests {
         };
         let parser = MarkdownTextParser;
         let chunker = ParagraphChunker::default();
-        let ingest = KnowledgeIngestService::new(&store, &content, &parser, &chunker);
+        let ingest = KnowledgeIngestService::new(
+            &store,
+            &content,
+            &parser,
+            &chunker,
+            None,
+            Default::default(),
+        );
         let (space_id, folder_id) = ingest.process_document(document.id).await.unwrap();
         assert_eq!(space_id, space.id);
         assert_eq!(folder_id, folder.id);
@@ -2245,6 +2441,9 @@ mod pg_tests {
                     seq: 1,
                     content: "先检查供电，再测量时钟。".to_string(),
                     token_count: 12,
+                    embedding: None,
+                    embedding_model: None,
+                    embedding_dimension: None,
                 }],
             )
             .await
@@ -2309,5 +2508,283 @@ mod pg_tests {
         assert!(conflict.is_none(), "过期版本号必须冲突");
 
         assert!(store.delete_space(space.id, user_id).await.unwrap());
+    }
+
+    fn unit_vector(index: usize) -> Vec<f32> {
+        let mut vector = vec![0.0f32; crate::config::KB_EMBEDDING_DIMENSION as usize];
+        vector[index] = 1.0;
+        vector
+    }
+
+    async fn seed_embedded_document(
+        store: &PgStore,
+        space_id: i64,
+        folder_id: i64,
+        title: &str,
+        model: &str,
+        vector: Vec<f32>,
+        user_id: i64,
+    ) -> i64 {
+        let document = store
+            .create_document(
+                space_id,
+                &KbDocumentDraft {
+                    folder_id,
+                    title: title.to_string(),
+                    doc_type: "markdown".to_string(),
+                    file_id: None,
+                    source_type: "upload".to_string(),
+                    content_hash: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        store
+            .replace_chunks(
+                space_id,
+                document.id,
+                &[KbChunkDraft {
+                    seq: 1,
+                    content: title.to_string(),
+                    token_count: 8,
+                    embedding: Some(vector),
+                    embedding_model: Some(model.to_string()),
+                    embedding_dimension: Some(crate::config::KB_EMBEDDING_DIMENSION as i32),
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .set_document_indexed(document.id, None, 1)
+            .await
+            .unwrap();
+        document.id
+    }
+
+    #[tokio::test]
+    async fn vector_search_filters_model_and_scope() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let owner = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let other = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let caller = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let suffix = ids.next_id().unwrap();
+
+        let company = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("向量公司库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Company,
+                    dept_id: None,
+                },
+                owner,
+            )
+            .await
+            .unwrap();
+        let company_folder = store
+            .create_folder(
+                company.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "向量目录".to_string(),
+                    sort: 0,
+                },
+                owner,
+            )
+            .await
+            .unwrap();
+        let hit_doc = seed_embedded_document(
+            &store,
+            company.id,
+            company_folder.id,
+            "向量命中",
+            "test-model",
+            unit_vector(0),
+            owner,
+        )
+        .await;
+        seed_embedded_document(
+            &store,
+            company.id,
+            company_folder.id,
+            "其他模型",
+            "other-model",
+            unit_vector(0),
+            owner,
+        )
+        .await;
+        seed_embedded_document(
+            &store,
+            company.id,
+            company_folder.id,
+            "正交向量",
+            "test-model",
+            unit_vector(1),
+            owner,
+        )
+        .await;
+
+        let personal = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("向量个人库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Personal,
+                    dept_id: None,
+                },
+                other,
+            )
+            .await
+            .unwrap();
+        let personal_folder = store
+            .create_folder(
+                personal.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "私密目录".to_string(),
+                    sort: 0,
+                },
+                other,
+            )
+            .await
+            .unwrap();
+        let secret_doc = seed_embedded_document(
+            &store,
+            personal.id,
+            personal_folder.id,
+            "私密向量",
+            "test-model",
+            unit_vector(0),
+            other,
+        )
+        .await;
+
+        let caller_access = KbAccess {
+            user_id: caller,
+            dept_ids: vec![dept_of(&pool, caller).await],
+            role_ids: vec![role_of(&pool, caller).await],
+            is_super: false,
+        };
+        let hits = store
+            .search_chunks_vector(
+                &caller_access,
+                &KbVectorQuery {
+                    embedding: unit_vector(0),
+                    model: "test-model".to_string(),
+                    dimension: crate::config::KB_EMBEDDING_DIMENSION as i32,
+                    space_ids: None,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "只包含同模型的可见公司切片");
+        assert_eq!(hits[0].doc_id, hit_doc);
+        assert!((hits[0].similarity - 1.0).abs() < 1e-6);
+        assert!(hits.iter().all(|hit| hit.doc_id != secret_doc));
+
+        let scoped = store
+            .search_chunks_vector(
+                &caller_access,
+                &KbVectorQuery {
+                    embedding: unit_vector(0),
+                    model: "test-model".to_string(),
+                    dimension: crate::config::KB_EMBEDDING_DIMENSION as i32,
+                    space_ids: Some(vec![personal.id]),
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(scoped.is_empty(), "显式指定不可见空间也必须零命中");
+
+        assert!(store.delete_space(company.id, owner).await.unwrap());
+        assert!(store.delete_space(personal.id, other).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn metrics_aggregate_counts_and_latency() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let owner = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let suffix = ids.next_id().unwrap();
+
+        let space = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("指标测试库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Company,
+                    dept_id: None,
+                },
+                owner,
+            )
+            .await
+            .unwrap();
+        let folder = store
+            .create_folder(
+                space.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "指标目录".to_string(),
+                    sort: 0,
+                },
+                owner,
+            )
+            .await
+            .unwrap();
+        let document_id = seed_embedded_document(
+            &store,
+            space.id,
+            folder.id,
+            "指标文档",
+            "test-model",
+            unit_vector(0),
+            owner,
+        )
+        .await;
+        assert!(store.count_spaces_by_owner(owner).await.unwrap() >= 1);
+        assert!(store.count_documents_in_space(space.id).await.unwrap() >= 1);
+        assert_eq!(
+            store
+                .count_chunks_in_space(space.id, Some(document_id))
+                .await
+                .unwrap(),
+            0,
+            "排除当前文档后应无切片"
+        );
+        store
+            .log_query(&KbQueryLogEntry {
+                user_id: owner,
+                space_ids: vec![space.id],
+                query: "指标查询".to_string(),
+                hits: 0,
+                latency_ms: 42,
+                run_id: None,
+            })
+            .await
+            .unwrap();
+
+        let metrics = store.kb_metrics().await.unwrap();
+        assert!(metrics.spaces >= 1);
+        assert!(metrics.folders >= 1);
+        assert!(metrics.documents >= 1);
+        assert!(metrics.indexed_documents >= 1);
+        assert!(metrics.chunks >= 1);
+        assert!(metrics.embedded_chunks >= 1);
+        assert!(metrics.queries_24h >= 1);
+        assert!(metrics.no_answer_24h >= 1);
+        assert!(metrics.avg_latency_ms_24h >= 0.0);
+        assert!(metrics.p95_latency_ms_24h >= 0);
+
+        assert!(store.delete_space(space.id, owner).await.unwrap());
     }
 }

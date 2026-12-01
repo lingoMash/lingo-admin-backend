@@ -10,6 +10,7 @@ pub mod finance;
 pub mod knowledge;
 pub mod knowledge_compile;
 pub mod knowledge_ingest;
+pub mod knowledge_parsers;
 pub mod knowledge_search;
 pub mod knowledge_worker;
 pub mod llm;

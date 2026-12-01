@@ -8,9 +8,8 @@ use std::time::Duration;
 use crate::domain::{KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbIngestJob};
 use crate::service::file::FileService;
 use crate::service::knowledge_compile::KnowledgeCompileService;
-use crate::service::knowledge_ingest::{
-    KnowledgeIngestService, MarkdownTextParser, ParagraphChunker,
-};
+use crate::service::knowledge_ingest::{KnowledgeIngestService, ParagraphChunker};
+use crate::service::knowledge_parsers::DocumentParser;
 use crate::state::AppState;
 
 /// 空队列轮询间隔。
@@ -88,13 +87,15 @@ async fn process_ingest(state: &AppState, job: &KbIngestJob) -> anyhow::Result<(
         state.repos.file_refs.as_ref(),
         state.storage_policy.as_ref(),
     );
-    let parser = MarkdownTextParser;
+    let parser = DocumentParser;
     let chunker = ParagraphChunker::default();
     let ingest = KnowledgeIngestService::new(
         state.repos.knowledge.as_ref(),
         &file_service,
         &parser,
         &chunker,
+        state.kb_embedder.as_deref(),
+        state.config.kb.quota.clone(),
     );
 
     match ingest.process_document(doc_id).await {

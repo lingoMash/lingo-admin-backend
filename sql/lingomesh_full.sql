@@ -4943,12 +4943,16 @@ CREATE TABLE IF NOT EXISTS public.kb_chunk (
     bbox jsonb,
     ocr_confidence real,
     meta jsonb,
+    embedding public.vector(1024),
+    embedding_model character varying(128),
+    embedding_dimension integer,
+    embedded_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT pk_kb_chunk PRIMARY KEY (id),
     CONSTRAINT uq_kb_chunk_doc_seq UNIQUE (doc_id, seq)
 );
 
-COMMENT ON TABLE public.kb_chunk IS '知识库切片：检索单位；v1 只存文本，不建向量列';
+COMMENT ON TABLE public.kb_chunk IS '知识库切片：检索单位；L6 起按同一模型写入向量，关键词检索保持可用';
 COMMENT ON COLUMN public.kb_chunk.id IS '切片主键（雪花 id）';
 COMMENT ON COLUMN public.kb_chunk.space_id IS '所属空间 id，冗余用于权限过滤';
 COMMENT ON COLUMN public.kb_chunk.doc_id IS '所属文档 id';
@@ -4961,10 +4965,18 @@ COMMENT ON COLUMN public.kb_chunk.page_no IS '页码，预留视觉/PDF 引用';
 COMMENT ON COLUMN public.kb_chunk.bbox IS '区域坐标，预留视觉引用';
 COMMENT ON COLUMN public.kb_chunk.ocr_confidence IS 'OCR 置信度，预留';
 COMMENT ON COLUMN public.kb_chunk.meta IS '切片扩展元数据';
+COMMENT ON COLUMN public.kb_chunk.embedding IS '文本嵌入，pgvector 余弦距离；未启用嵌入时为空';
+COMMENT ON COLUMN public.kb_chunk.embedding_model IS '嵌入模型标识；不同模型不互相召回';
+COMMENT ON COLUMN public.kb_chunk.embedding_dimension IS '向量维度，必须与列定义一致';
+COMMENT ON COLUMN public.kb_chunk.embedded_at IS '最近一次写入向量的时间';
 COMMENT ON COLUMN public.kb_chunk.created_at IS '创建时间';
 
 CREATE INDEX IF NOT EXISTS idx_kb_chunk_space ON public.kb_chunk (space_id);
 CREATE INDEX IF NOT EXISTS idx_kb_chunk_doc ON public.kb_chunk (doc_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_chunk_embedding_hnsw
+    ON public.kb_chunk USING hnsw (embedding vector_cosine_ops)
+    WHERE embedding IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS public.kb_ingest_job (
     id bigint NOT NULL,

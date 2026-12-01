@@ -19,8 +19,8 @@ use crate::domain::llm::{
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    FinanceRepository, KnowledgeRepository, LogRepository, MenuRepository, PostRepository,
-    RoleRepository, StorageRepository, Tool, ToolRepository, UserRepository,
+    FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
+    PostRepository, RoleRepository, StorageRepository, Tool, ToolRepository, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::CallerContext;
@@ -143,6 +143,7 @@ pub struct GatewayInvoker {
     configs: Arc<dyn ConfigRepository>,
     finance: Arc<dyn FinanceRepository>,
     knowledge: Arc<dyn KnowledgeRepository>,
+    kb_embedder: Option<Arc<dyn KbEmbedder>>,
     cache: Arc<Cache>,
     storage_policy: Arc<StoragePolicy>,
     audit: Arc<AuditService>,
@@ -151,12 +152,14 @@ pub struct GatewayInvoker {
 impl GatewayInvoker {
     /// 从装配根取用同一批仓储与基础设施。
     pub fn from_state(state: &AppState) -> Self {
-        Self::from_repositories(
+        let mut invoker = Self::from_repositories(
             &state.repos,
             state.cache.clone(),
             state.storage_policy.clone(),
             state.audit.clone(),
-        )
+        );
+        invoker.kb_embedder = state.kb_embedder.clone();
+        invoker
     }
 
     /// 由仓库集合与基础设施构造：供装配根与离线评测共用，保证同一套鉴权与范围逻辑。
@@ -181,6 +184,7 @@ impl GatewayInvoker {
             configs: repos.configs.clone(),
             finance: repos.finance.clone(),
             knowledge: repos.knowledge.clone(),
+            kb_embedder: None,
             cache,
             storage_policy,
             audit,
@@ -211,6 +215,7 @@ impl ToolInvoker for GatewayInvoker {
             configs: self.configs.as_ref(),
             finance: self.finance.as_ref(),
             knowledge: self.knowledge.as_ref(),
+            kb_embedder: self.kb_embedder.as_deref(),
             cache: self.cache.as_ref(),
             storage_policy: self.storage_policy.as_ref(),
             audit: self.audit.as_ref(),

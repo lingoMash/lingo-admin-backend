@@ -33,9 +33,9 @@ pub use finance::{
 pub use knowledge::{
     KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbChunkDraft, KbChunker, KbDocument,
     KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentSnippet, KbDocumentUpdate,
-    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbIngestJob, KbParser, KbQueryLogEntry,
-    KbSearchHit, KbSearchQuery, KbSpace, KbSpaceDraft, KbSpaceGrant, KbSpaceQuery, KbSpaceType,
-    KbSummarySave, KnowledgeRepository,
+    KbEmbedder, KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbIngestJob, KbMetrics,
+    KbParser, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbSpace, KbSpaceDraft, KbSpaceGrant,
+    KbSpaceQuery, KbSpaceType, KbSummarySave, KbVectorQuery, KnowledgeRepository,
 };
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};
