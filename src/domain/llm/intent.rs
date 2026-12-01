@@ -148,13 +148,17 @@ pub fn understand_intent(text: &str) -> IntentHint {
 /// 判定模型回复与用户意图是否匹配。
 ///
 /// - 意图非动作类（查询 / 未知）不做判定；
-/// - 回复已发起工具调用视为相关；
+/// - 本轮已执行过工具，或回复再次发起工具调用，视为相关；
 /// - 动作意图下，正文需包含至少一个意图关键词，否则判定为不相关。
-pub fn is_relevant_completion(intent: &IntentHint, completion: &Completion) -> Relevance {
+pub fn is_relevant_completion(
+    intent: &IntentHint,
+    completion: &Completion,
+    has_tool_results: bool,
+) -> Relevance {
     if !intent.kind.expects_result() || intent.keywords.is_empty() {
         return Relevance::Relevant;
     }
-    if !completion.tool_calls.is_empty() {
+    if has_tool_results || !completion.tool_calls.is_empty() {
         return Relevance::Relevant;
     }
     let content = completion.content.to_lowercase();
@@ -313,7 +317,7 @@ mod tests {
     fn action_intent_without_tool_or_keywords_is_irrelevant() {
         let hint = understand_intent("删除用户 3");
         assert_eq!(
-            is_relevant_completion(&hint, &completion("今天天气不错")),
+            is_relevant_completion(&hint, &completion("今天天气不错"), false),
             Relevance::Irrelevant
         );
     }
@@ -322,7 +326,7 @@ mod tests {
     fn action_intent_with_result_keyword_is_relevant() {
         let hint = understand_intent("删除用户 3");
         assert_eq!(
-            is_relevant_completion(&hint, &completion("已删除 1 位用户")),
+            is_relevant_completion(&hint, &completion("已删除 1 位用户"), false),
             Relevance::Relevant
         );
     }
@@ -340,7 +344,7 @@ mod tests {
             ..Completion::default()
         };
         assert_eq!(
-            is_relevant_completion(&hint, &completion),
+            is_relevant_completion(&hint, &completion, false),
             Relevance::Relevant
         );
     }
@@ -349,12 +353,12 @@ mod tests {
     fn query_and_unknown_intents_skip_relevance_check() {
         let query = understand_intent("查下用户");
         assert_eq!(
-            is_relevant_completion(&query, &completion("还没有相关数据")),
+            is_relevant_completion(&query, &completion("还没有相关数据"), false),
             Relevance::Relevant
         );
         let unknown = understand_intent("你好");
         assert_eq!(
-            is_relevant_completion(&unknown, &completion("你好，有什么可以帮你")),
+            is_relevant_completion(&unknown, &completion("你好，有什么可以帮你"), false),
             Relevance::Relevant
         );
     }
@@ -365,7 +369,7 @@ mod tests {
         assert_eq!(hint.kind, IntentKind::Action);
         assert!(hint.keywords.is_empty());
         assert_eq!(
-            is_relevant_completion(&hint, &completion("好的，已整理完毕")),
+            is_relevant_completion(&hint, &completion("好的，已整理完毕"), false),
             Relevance::Relevant
         );
     }
@@ -375,12 +379,31 @@ mod tests {
         let hint = understand_intent("不要调用任何工具，直接告诉我你是谁");
         assert_eq!(hint.kind, IntentKind::Unknown);
         assert_eq!(
-            is_relevant_completion(&hint, &completion("我是小凌，一名系统助手")),
+            is_relevant_completion(&hint, &completion("我是小凌，一名系统助手"), false),
             Relevance::Relevant
         );
 
         let positive = understand_intent("帮我调用 user.list");
         assert_eq!(positive.kind, IntentKind::Action);
+    }
+
+    #[test]
+    fn executed_tool_results_count_as_relevant() {
+        // 知识库问答等场景：动作词来自「调用工具」的过程指令，答案不需要复述「工具」
+        let hint =
+            understand_intent("请先调用知识库检索工具，不要凭记忆回答：蓝色电源模块的编号是多少？");
+        assert_eq!(hint.kind, IntentKind::Action);
+        let answer = completion("蓝色电源模块的编号是 ZX-42");
+        assert_eq!(
+            is_relevant_completion(&hint, &answer, true),
+            Relevance::Relevant,
+            "本轮已执行工具时不应再按关键词判定不相关"
+        );
+        assert_eq!(
+            is_relevant_completion(&hint, &answer, false),
+            Relevance::Irrelevant,
+            "未执行工具时仍需按关键词判定"
+        );
     }
 
     #[test]

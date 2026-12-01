@@ -99,6 +99,13 @@ impl<'a> KnowledgeSearchService<'a> {
         self
     }
 
+    /// 向量召回的最低相似度：未启用嵌入时向量结果为空，不设限。
+    fn vector_min_similarity(&self) -> f64 {
+        self.embedder
+            .map(|embedder| embedder.min_similarity())
+            .unwrap_or(0.0)
+    }
+
     /// 执行检索：工具授权 → 分词 → SQL 过滤 → 引用与日志。
     ///
     /// `tool_name` 区分接口入口（`kb.ask`）与模型工具（`kb.search`），授权口径一致。
@@ -141,7 +148,12 @@ impl<'a> KnowledgeSearchService<'a> {
             )
             .await?;
         let vector_hits = self.vector_hits(&access, query, &space_ids, limit).await;
-        let hits = merge_hits(keyword_hits, vector_hits, limit);
+        let hits = merge_hits(
+            keyword_hits,
+            vector_hits,
+            limit,
+            self.vector_min_similarity(),
+        );
         let citations = self.build_citations(&hits, &terms).await?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
 
@@ -267,13 +279,24 @@ impl<'a> KnowledgeSearchService<'a> {
 const VECTOR_SCORE_WEIGHT: f64 = 4.0;
 
 /// 合并关键词与向量召回：按 `chunk_id` 去重，得分相加后取前 `limit` 条。
-fn merge_hits(keyword: Vec<KbSearchHit>, vector: Vec<KbSearchHit>, limit: i64) -> Vec<KbSearchHit> {
+///
+/// 相似度低于 `min_similarity` 的向量命中视为无关，直接丢弃；这条规则保证没有相关文档时
+/// 引用为空，从而让 `no_answer` 判定在启用嵌入后仍然成立。
+fn merge_hits(
+    keyword: Vec<KbSearchHit>,
+    vector: Vec<KbSearchHit>,
+    limit: i64,
+    min_similarity: f64,
+) -> Vec<KbSearchHit> {
     let mut merged: HashMap<i64, KbSearchHit> = HashMap::new();
     for hit in keyword {
         merged.insert(hit.chunk_id, hit);
     }
     for hit in vector {
         let similarity = hit.similarity.clamp(0.0, 1.0);
+        if similarity < min_similarity {
+            continue;
+        }
         if let Some(existing) = merged.get_mut(&hit.chunk_id) {
             existing.similarity = similarity;
             existing.score += similarity * VECTOR_SCORE_WEIGHT;
@@ -524,16 +547,35 @@ mod tests {
     fn merges_keyword_and_vector_hits_by_chunk() {
         let keyword = vec![hit(1, 5.0, 0.0), hit(2, 2.0, 0.0)];
         let vector = vec![hit(1, 0.0, 0.5), hit(3, 0.0, 1.0)];
-        let merged = merge_hits(keyword, vector, 10);
+        let merged = merge_hits(keyword, vector, 10, 0.5);
         assert_eq!(merged.len(), 3, "同一 chunk 不重复");
         assert_eq!(merged[0].chunk_id, 1);
         assert!((merged[0].score - 7.0).abs() < 1e-6);
         assert_eq!(merged[1].chunk_id, 3);
         assert!((merged[1].score - VECTOR_SCORE_WEIGHT).abs() < 1e-6);
 
-        let limited = merge_hits(vec![hit(1, 5.0, 0.0)], vec![hit(2, 0.0, 1.0)], 1);
+        let limited = merge_hits(vec![hit(1, 5.0, 0.0)], vec![hit(2, 0.0, 1.0)], 1, 0.5);
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].chunk_id, 1);
+    }
+
+    #[test]
+    fn drops_irrelevant_vector_hits_below_min_similarity() {
+        let merged = merge_hits(
+            Vec::new(),
+            vec![hit(1, 0.0, 0.307), hit(2, 0.0, 0.45), hit(3, 0.0, 0.5)],
+            10,
+            0.5,
+        );
+        assert_eq!(merged.len(), 1, "低于阈值的语义命中不得产生引用");
+        assert_eq!(merged[0].chunk_id, 3);
+
+        let keyword_kept = merge_hits(vec![hit(4, 5.0, 0.0)], vec![hit(4, 0.0, 0.2)], 10, 0.5);
+        assert_eq!(keyword_kept.len(), 1);
+        assert!(
+            (keyword_kept[0].score - 5.0).abs() < 1e-6,
+            "低相似向量不得抬高关键词命中的得分"
+        );
     }
 
     #[test]

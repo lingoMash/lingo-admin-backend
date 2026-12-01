@@ -304,6 +304,18 @@ impl FileReferenceGuard for PgStore {
         .await?;
         Ok(exists.is_some())
     }
+
+    async fn release_soft_deleted(&self, file_id: i64) -> anyhow::Result<u64> {
+        // 软删文档保留行与外键；文件真正删除前在此释放，避免 DELETE sys_file 触发外键约束
+        let result = sqlx::query(
+            "UPDATE kb_document SET file_id = NULL
+             WHERE file_id = $1 AND deleted_at IS NOT NULL",
+        )
+        .bind(file_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
 }
 
 #[cfg(test)]

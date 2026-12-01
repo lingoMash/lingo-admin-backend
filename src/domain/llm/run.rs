@@ -424,7 +424,7 @@ pub fn should_stop(snapshot: &RunSnapshot, limits: &RunLimits) -> Option<StopRea
 /// 3. 模型给出有效工具调用且仍有未执行的调用 → `ExecuteTools`（只执行缺失的部分；空名调用忽略）；
 /// 4. 工具结果已齐 → `CallModel`，把结果回填给模型；
 /// 5. 无工具调用：空输出交给连续空输出上限兜底后继续 `CallModel`；
-/// 6. 动作意图但回复不相关 → 重试一次，仍不相关则 `Finish(IrrelevantContent)`；
+/// 6. 动作意图且本轮未执行工具、回复也不相关 → 重试一次，仍不相关则 `Finish(IrrelevantContent)`；
 /// 7. 其余 → `Finish(Completed)`。
 pub fn decide_next(
     snapshot: &RunSnapshot,
@@ -465,7 +465,7 @@ pub fn decide_next(
         return NextAction::CallModel;
     }
 
-    match is_relevant_completion(&snapshot.intent, completion) {
+    match is_relevant_completion(&snapshot.intent, completion, !tool_results.is_empty()) {
         Relevance::Irrelevant if retry_prompt_count < limits.max_retry_prompt => {
             NextAction::RetryWithPrompt
         }
@@ -1056,6 +1056,24 @@ mod tests {
         assert_eq!(
             decide_next(&snap, Some(&reply), &[], &RunLimits::default(), 1),
             NextAction::Finish(StopReason::IrrelevantContent)
+        );
+    }
+
+    #[test]
+    fn executed_tool_results_skip_irrelevant_keyword_check() {
+        let snap = RunSnapshot {
+            intent: understand_intent("删除用户 3"),
+            ..snapshot()
+        };
+        let reply = completion("今天天气不错");
+        let results = vec![ToolResult {
+            call: tool_call("call-1", "user.list"),
+            output: "[]".to_string(),
+        }];
+        assert_eq!(
+            decide_next(&snap, Some(&reply), &results, &RunLimits::default(), 0),
+            NextAction::Finish(StopReason::Completed),
+            "已执行工具时，最终总结不应再按关键词判为不相关"
         );
     }
 

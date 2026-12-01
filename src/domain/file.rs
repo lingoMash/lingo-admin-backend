@@ -98,13 +98,19 @@ pub struct FileCreateInput {
     pub create_by: i64,
 }
 
-/// 文件引用保护端口：删除前由业务模块判定是否仍被引用。
+/// 文件引用保护端口：删除前由业务模块判定是否仍被引用，并释放软删记录的悬挂引用。
 ///
-/// 文件模块不依赖具体业务表结构，引用方实现本端口即可（如 LLM 消息附件）。
+/// 文件模块不依赖具体业务表结构，引用方实现本端口即可（如 LLM 消息附件、知识库文档）。
 #[async_trait]
 pub trait FileReferenceGuard: Send + Sync {
     /// 该文件是否仍被业务数据引用。
     async fn file_referenced(&self, file_id: i64) -> anyhow::Result<bool>;
+
+    /// 释放已软删业务记录对文件的引用，返回释放条数。
+    ///
+    /// 软删记录仍持有外键，直接删除文件会触发数据库约束；调用方须先确认
+    /// [`file_referenced`](Self::file_referenced) 为 `false`，再调用本方法。
+    async fn release_soft_deleted(&self, file_id: i64) -> anyhow::Result<u64>;
 }
 
 /// 文件元数据仓储：读取与删除均按调用者的范围条件约束。

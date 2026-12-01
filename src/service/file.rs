@@ -252,12 +252,14 @@ impl<'a> FileService<'a> {
             }
         };
 
-        // 业务引用优先于同哈希清理：消息附件仍指向该行时禁止删除，避免历史断链
+        // 业务引用优先于同哈希清理：消息附件或未删除的知识文档仍指向该行时禁止删除
         if self.guard.file_referenced(record.id).await? {
             return Err(AppError::BadRequest(
-                "文件已被会话消息引用，无法删除".into(),
+                "文件已被会话消息或知识库文档引用，无法删除".into(),
             ));
         }
+        // 软删的知识文档仍持有 file_id 外键：先释放悬挂引用再删除，避免外键约束报错
+        self.guard.release_soft_deleted(record.id).await?;
 
         if !self.files.delete_scoped(id, &caller.scope).await? {
             return Err(AppError::NotFound("文件不存在".into()));
@@ -977,6 +979,10 @@ mod tests {
         async fn file_referenced(&self, _file_id: i64) -> anyhow::Result<bool> {
             Ok(false)
         }
+
+        async fn release_soft_deleted(&self, _file_id: i64) -> anyhow::Result<u64> {
+            Ok(0)
+        }
     }
 
     /// 始终命中引用的保护桩：验证被引用文件禁止删除。
@@ -986,6 +992,10 @@ mod tests {
     impl FileReferenceGuard for AlwaysReferenced {
         async fn file_referenced(&self, _file_id: i64) -> anyhow::Result<bool> {
             Ok(true)
+        }
+
+        async fn release_soft_deleted(&self, _file_id: i64) -> anyhow::Result<u64> {
+            Ok(0)
         }
     }
 

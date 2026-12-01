@@ -2305,6 +2305,11 @@ mod pg_tests {
             store.file_referenced(file_id).await.unwrap(),
             "知识库引用应阻止文件直接删除"
         );
+        assert_eq!(
+            store.release_soft_deleted(file_id).await.unwrap(),
+            0,
+            "未删除文档不得释放文件引用"
+        );
 
         let content = FakeContent {
             hash,
@@ -2375,6 +2380,16 @@ mod pg_tests {
             !store.file_referenced(file_id).await.unwrap(),
             "文档软删后文件不再被知识库引用"
         );
+        assert_eq!(
+            store.release_soft_deleted(file_id).await.unwrap(),
+            1,
+            "软删文档的悬挂引用应在删除文件前释放"
+        );
+        sqlx::query("DELETE FROM sys_file WHERE id = $1")
+            .bind(file_id)
+            .execute(&pool)
+            .await
+            .expect("释放引用后文件应可删除，不得触发外键约束");
 
         assert!(store.delete_space(space.id, user_id).await.unwrap());
     }
