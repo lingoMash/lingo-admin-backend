@@ -112,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
     );
     // 队列 worker：启动期接管遗留 run，此后周期恢复、退避重试与并发闸门
     service::llm::worker::spawn_worker(state.clone());
+    // 知识库 worker：摄取、切片与目录概要编译
+    service::knowledge_worker::spawn(state.clone());
     let app = router::build(state);
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;

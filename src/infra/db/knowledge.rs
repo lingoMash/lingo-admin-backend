@@ -3,9 +3,10 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 
 use crate::domain::{
-    KbAccess, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate,
-    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbSpace, KbSpaceDraft, KbSpaceGrant,
-    KbSpaceQuery, KbSpaceType, KnowledgeRepository,
+    KbAccess, KbChunkDraft, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery,
+    KbDocumentSnippet, KbDocumentUpdate, KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel,
+    KbIngestJob, KbSpace, KbSpaceDraft, KbSpaceGrant, KbSpaceQuery, KbSpaceType, KbSummarySave,
+    KnowledgeRepository,
 };
 
 use super::PgStore;
@@ -18,7 +19,24 @@ const KNOWLEDGE_SCHEMA: &str = include_str!("../../../sql/knowledge_module.sql")
 const KNOWLEDGE_SCHEMA_LOCK: i64 = 20261201;
 
 /// 知识库表结构：只建表与索引，不写业务数据。
+///
+/// 已含最新列时直接返回，避免每次连接都执行 DDL、与业务事务争抢表锁。
 pub(crate) async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
+    let up_to_date: bool = sqlx::query_scalar(
+        "SELECT
+            EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'kb_folder'
+                      AND column_name = 'summary_compiled_at')
+            AND EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'kb_ingest_job'
+                          AND column_name = 'folder_id')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if up_to_date {
+        return Ok(());
+    }
+
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(KNOWLEDGE_SCHEMA_LOCK)
@@ -33,7 +51,8 @@ const SPACE_RETURNING: &str = "id, name, description, space_type, owner_id, dept
      created_by, created_at, updated_by, updated_at";
 
 const FOLDER_RETURNING: &str = "id, space_id, parent_id, name, ancestors, summary, summary_status,
-     summary_version, doc_count, sort, created_by, created_at, updated_by, updated_at";
+     summary_version, summary_source, summary_prompt_version, summary_compiled_at, doc_count,
+     sort, created_by, created_at, updated_by, updated_at";
 
 const DOCUMENT_RETURNING: &str = "id, space_id, folder_id, title, doc_type, file_id, source_type,
      external_id, source_url, content_hash, status, chunk_count, error_msg, created_by,
@@ -84,6 +103,9 @@ struct FolderRow {
     summary: Option<String>,
     summary_status: i16,
     summary_version: i32,
+    summary_source: i16,
+    summary_prompt_version: Option<String>,
+    summary_compiled_at: Option<DateTime<Utc>>,
     doc_count: i32,
     sort: i32,
     created_by: i64,
@@ -103,6 +125,9 @@ impl From<FolderRow> for KbFolder {
             summary: row.summary,
             summary_status: row.summary_status,
             summary_version: row.summary_version,
+            summary_source: row.summary_source,
+            summary_prompt_version: row.summary_prompt_version,
+            summary_compiled_at: row.summary_compiled_at,
             doc_count: row.doc_count,
             sort: row.sort,
             created_by: row.created_by,
@@ -179,6 +204,51 @@ impl From<GrantRow> for KbSpaceGrant {
             role_code: row.role_code,
             role_name: row.role_name,
             grant_level: KbGrantLevel::from_i16(row.grant_level).unwrap_or(KbGrantLevel::Read),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+const JOB_RETURNING: &str = "id, doc_id, folder_id, job_type, stage, status, attempt, max_attempts,
+     next_run_at, lease_until, last_error, created_at, updated_at";
+
+/// 带表别名的 RETURNING 列，供 `UPDATE ... FROM` 使用，避免 id 歧义。
+const JOB_RETURNING_ALIASED: &str =
+    "j.id, j.doc_id, j.folder_id, j.job_type, j.stage, j.status, j.attempt, j.max_attempts,
+     j.next_run_at, j.lease_until, j.last_error, j.created_at, j.updated_at";
+
+#[derive(Debug, FromRow)]
+struct JobRow {
+    id: i64,
+    doc_id: Option<i64>,
+    folder_id: Option<i64>,
+    job_type: String,
+    stage: Option<String>,
+    status: i16,
+    attempt: i32,
+    max_attempts: i32,
+    next_run_at: DateTime<Utc>,
+    lease_until: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<JobRow> for KbIngestJob {
+    fn from(row: JobRow) -> Self {
+        Self {
+            id: row.id,
+            doc_id: row.doc_id,
+            folder_id: row.folder_id,
+            job_type: row.job_type,
+            stage: row.stage,
+            status: row.status,
+            attempt: row.attempt,
+            max_attempts: row.max_attempts,
+            next_run_at: row.next_run_at,
+            lease_until: row.lease_until,
+            last_error: row.last_error,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -358,6 +428,16 @@ impl KnowledgeRepository for PgStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "UPDATE kb_ingest_job SET status = 4, lease_until = NULL,
+                last_error = '空间已删除', updated_at = now()
+             WHERE status IN (0, 1)
+               AND (doc_id IN (SELECT id FROM kb_document WHERE space_id = $1)
+                    OR folder_id IN (SELECT id FROM kb_folder WHERE space_id = $1))",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE kb_document SET deleted_at = now(), updated_by = $2, updated_at = now()
              WHERE space_id = $1 AND deleted_at IS NULL",
@@ -583,6 +663,7 @@ impl KnowledgeRepository for PgStore {
     }
 
     async fn delete_folder(&self, space_id: i64, id: i64, operator: i64) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "UPDATE kb_folder SET deleted_at = now(), updated_by = $3, updated_at = now()
              WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL",
@@ -590,9 +671,22 @@ impl KnowledgeRepository for PgStore {
         .bind(space_id)
         .bind(id)
         .bind(operator)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE kb_ingest_job SET status = 4, lease_until = NULL,
+                last_error = '目录已删除', updated_at = now()
+             WHERE folder_id = $1 AND status IN (0, 1)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn page_documents(
@@ -642,6 +736,331 @@ impl KnowledgeRepository for PgStore {
         Ok(row.map(Into::into))
     }
 
+    async fn find_document_by_id(&self, id: i64) -> anyhow::Result<Option<KbDocument>> {
+        let row = sqlx::query_as::<_, DocumentRow>(&format!(
+            "SELECT {DOCUMENT_RETURNING} FROM kb_document
+             WHERE id = $1 AND deleted_at IS NULL"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_document_by_hash(
+        &self,
+        space_id: i64,
+        content_hash: &str,
+    ) -> anyhow::Result<Option<KbDocument>> {
+        let row = sqlx::query_as::<_, DocumentRow>(&format!(
+            "SELECT {DOCUMENT_RETURNING} FROM kb_document
+             WHERE space_id = $1 AND content_hash = $2 AND deleted_at IS NULL
+             ORDER BY id DESC LIMIT 1"
+        ))
+        .bind(space_id)
+        .bind(content_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn set_document_status(
+        &self,
+        id: i64,
+        status: i16,
+        error_msg: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE kb_document
+             SET status = $2, error_msg = $3, updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(error_msg)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_document_indexed(
+        &self,
+        id: i64,
+        content_hash: Option<&str>,
+        chunk_count: i32,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE kb_document
+             SET status = 2, error_msg = NULL,
+                 content_hash = COALESCE($2, content_hash), chunk_count = $3,
+                 updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .bind(content_hash)
+        .bind(chunk_count)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn replace_chunks(
+        &self,
+        space_id: i64,
+        doc_id: i64,
+        chunks: &[KbChunkDraft],
+    ) -> anyhow::Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM kb_chunk WHERE doc_id = $1")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await?;
+        for chunk in chunks {
+            sqlx::query(
+                "INSERT INTO kb_chunk
+                    (id, space_id, doc_id, seq, content, token_count)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(self.ids.next_id()?)
+            .bind(space_id)
+            .bind(doc_id)
+            .bind(chunk.seq)
+            .bind(&chunk.content)
+            .bind(chunk.token_count)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(chunks.len())
+    }
+
+    async fn document_snippets(
+        &self,
+        space_id: i64,
+        folder_id: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<KbDocumentSnippet>> {
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT d.title, c.content
+             FROM kb_document d
+             LEFT JOIN LATERAL (
+                 SELECT content FROM kb_chunk WHERE doc_id = d.id ORDER BY seq LIMIT 1
+             ) c ON TRUE
+             WHERE d.space_id = $1 AND d.folder_id = $2
+               AND d.deleted_at IS NULL AND d.status = 2
+             ORDER BY d.updated_at DESC, d.id DESC
+             LIMIT $3",
+        )
+        .bind(space_id)
+        .bind(folder_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(title, snippet)| KbDocumentSnippet { title, snippet })
+            .collect())
+    }
+
+    async fn save_folder_summary(
+        &self,
+        folder_id: i64,
+        save: &KbSummarySave,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<KbFolder>> {
+        let sql = format!(
+            "UPDATE kb_folder SET
+                summary = $2,
+                summary_status = $3,
+                summary_source = $4,
+                summary_prompt_version = $5,
+                summary_compiled_at = $6,
+                summary_version = summary_version + CASE WHEN $7 THEN 1 ELSE 0 END,
+                updated_by = $8,
+                updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL
+               AND ($9::integer IS NULL OR summary_version = $9)
+             RETURNING {FOLDER_RETURNING}"
+        );
+        let row = sqlx::query_as::<_, FolderRow>(&sql)
+            .bind(folder_id)
+            .bind(save.summary.as_deref())
+            .bind(save.status)
+            .bind(save.source)
+            .bind(save.prompt_version.as_deref())
+            .bind(save.compiled_at)
+            .bind(save.bump_version)
+            .bind(operator)
+            .bind(save.expected_version)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn set_summary_status(&self, folder_id: i64, status: i16) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE kb_folder SET summary_status = $2, updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(folder_id)
+        .bind(status)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn enqueue_job(
+        &self,
+        doc_id: Option<i64>,
+        folder_id: Option<i64>,
+        job_type: &str,
+    ) -> anyhow::Result<KbIngestJob> {
+        let id = self.ids.next_id()?;
+        let row = if let Some(doc_id) = doc_id {
+            sqlx::query_as::<_, JobRow>(&format!(
+                "INSERT INTO kb_ingest_job
+                    (id, doc_id, folder_id, job_type, stage, status, attempt, max_attempts,
+                     next_run_at, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'queued', 0, 0, 3, now(), now(), now())
+                 ON CONFLICT (doc_id, job_type) WHERE status IN (0, 1) AND doc_id IS NOT NULL
+                 DO NOTHING
+                 RETURNING {JOB_RETURNING}"
+            ))
+            .bind(id)
+            .bind(doc_id)
+            .bind(folder_id)
+            .bind(job_type)
+            .fetch_optional(&self.pool)
+            .await?
+        } else if let Some(folder_id) = folder_id {
+            sqlx::query_as::<_, JobRow>(&format!(
+                "INSERT INTO kb_ingest_job
+                    (id, doc_id, folder_id, job_type, stage, status, attempt, max_attempts,
+                     next_run_at, created_at, updated_at)
+                 VALUES ($1, NULL, $2, $3, 'queued', 0, 0, 3, now(), now(), now())
+                 ON CONFLICT (folder_id, job_type) WHERE status IN (0, 1) AND folder_id IS NOT NULL
+                 DO NOTHING
+                 RETURNING {JOB_RETURNING}"
+            ))
+            .bind(id)
+            .bind(folder_id)
+            .bind(job_type)
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            anyhow::bail!("任务必须关联文档或目录");
+        };
+        if let Some(row) = row {
+            return Ok(row.into());
+        }
+        // 已有在途任务：直接复用
+        let existing = if let Some(doc_id) = doc_id {
+            sqlx::query_as::<_, JobRow>(&format!(
+                "SELECT {JOB_RETURNING} FROM kb_ingest_job
+                 WHERE doc_id = $1 AND job_type = $2 AND status IN (0, 1)
+                 ORDER BY id DESC LIMIT 1"
+            ))
+            .bind(doc_id)
+            .bind(job_type)
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            let folder_id = folder_id.expect("已校验任务归属");
+            sqlx::query_as::<_, JobRow>(&format!(
+                "SELECT {JOB_RETURNING} FROM kb_ingest_job
+                 WHERE folder_id = $1 AND job_type = $2 AND status IN (0, 1)
+                 ORDER BY id DESC LIMIT 1"
+            ))
+            .bind(folder_id)
+            .bind(job_type)
+            .fetch_optional(&self.pool)
+            .await?
+        };
+        existing
+            .map(Into::into)
+            .ok_or_else(|| anyhow::anyhow!("任务入队失败：未找到在途任务"))
+    }
+
+    async fn claim_job(&self) -> anyhow::Result<Option<KbIngestJob>> {
+        let row = sqlx::query_as::<_, JobRow>(&format!(
+            "WITH claimed AS (
+                SELECT id FROM kb_ingest_job
+                WHERE status = 0 AND next_run_at <= now()
+                ORDER BY next_run_at, id
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+             )
+             UPDATE kb_ingest_job j
+             SET status = 1,
+                 stage = CASE j.job_type WHEN 'compile' THEN 'compile' ELSE 'parse' END,
+                 attempt = j.attempt + 1,
+                 lease_until = now() + interval '10 minutes',
+                 updated_at = now()
+             FROM claimed c
+             WHERE j.id = c.id
+             RETURNING {JOB_RETURNING_ALIASED}"
+        ))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn recover_expired_jobs(&self) -> anyhow::Result<u64> {
+        let result = sqlx::query(
+            "UPDATE kb_ingest_job SET
+                status = CASE WHEN attempt >= max_attempts THEN 4 ELSE 0 END,
+                lease_until = NULL,
+                next_run_at = CASE WHEN attempt >= max_attempts THEN next_run_at
+                    ELSE now() + (LEAST(10::float8 * power(2, GREATEST(attempt - 1, 0)), 300::float8)
+                        * interval '1 second') END,
+                last_error = CASE WHEN attempt >= max_attempts THEN '租约过期，进入死信'
+                    ELSE '租约过期，重新排队' END,
+                updated_at = now()
+             WHERE status = 1 AND lease_until IS NOT NULL AND lease_until < now()",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn finish_job(
+        &self,
+        id: i64,
+        success: bool,
+        error: Option<&str>,
+    ) -> anyhow::Result<Option<KbIngestJob>> {
+        let row = sqlx::query_as::<_, JobRow>(&format!(
+            "UPDATE kb_ingest_job SET
+                status = CASE WHEN $2 THEN 2 WHEN attempt >= max_attempts THEN 4 ELSE 0 END,
+                stage = CASE WHEN $2 THEN 'done' ELSE stage END,
+                lease_until = NULL,
+                next_run_at = CASE WHEN $2 THEN next_run_at
+                    ELSE now() + (LEAST(10::float8 * power(2, GREATEST(attempt - 1, 0)), 300::float8)
+                        * interval '1 second') END,
+                last_error = CASE WHEN $2 THEN NULL ELSE $3 END,
+                updated_at = now()
+             WHERE id = $1 AND status = 1
+             RETURNING {JOB_RETURNING}"
+        ))
+        .bind(id)
+        .bind(success)
+        .bind(error)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_folder_by_id(&self, id: i64) -> anyhow::Result<Option<KbFolder>> {
+        let row = sqlx::query_as::<_, FolderRow>(&format!(
+            "SELECT {FOLDER_RETURNING} FROM kb_folder
+             WHERE id = $1 AND deleted_at IS NULL"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
     async fn create_document(
         &self,
         space_id: i64,
@@ -663,9 +1082,9 @@ impl KnowledgeRepository for PgStore {
         let id = self.ids.next_id()?;
         let sql = format!(
             "INSERT INTO kb_document
-                (id, space_id, folder_id, title, doc_type, file_id, source_type, status,
-                 created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $8)
+                (id, space_id, folder_id, title, doc_type, file_id, source_type, content_hash,
+                 status, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $9)
              RETURNING {DOCUMENT_RETURNING}"
         );
         let row = sqlx::query_as::<_, DocumentRow>(&sql)
@@ -676,10 +1095,16 @@ impl KnowledgeRepository for PgStore {
             .bind(&draft.doc_type)
             .bind(draft.file_id)
             .bind(&draft.source_type)
+            .bind(&draft.content_hash)
             .bind(operator)
             .fetch_one(&mut *tx)
             .await?;
         sqlx::query("UPDATE kb_folder SET doc_count = doc_count + 1 WHERE id = $1")
+            .bind(draft.folder_id)
+            .execute(&mut *tx)
+            .await?;
+        // 目录内容变化：旧概要标记为待重编译
+        sqlx::query("UPDATE kb_folder SET summary_status = 0 WHERE id = $1")
             .bind(draft.folder_id)
             .execute(&mut *tx)
             .await?;
@@ -738,15 +1163,18 @@ impl KnowledgeRepository for PgStore {
         };
         if old_folder_id != draft.folder_id {
             sqlx::query(
-                "UPDATE kb_folder SET doc_count = GREATEST(doc_count - 1, 0) WHERE id = $1",
+                "UPDATE kb_folder SET doc_count = GREATEST(doc_count - 1, 0), summary_status = 0
+                 WHERE id = $1",
             )
             .bind(old_folder_id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE kb_folder SET doc_count = doc_count + 1 WHERE id = $1")
-                .bind(draft.folder_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE kb_folder SET doc_count = doc_count + 1, summary_status = 0 WHERE id = $1",
+            )
+            .bind(draft.folder_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(Some(row.into()))
@@ -779,10 +1207,21 @@ impl KnowledgeRepository for PgStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE kb_folder SET doc_count = GREATEST(doc_count - 1, 0) WHERE id = $1")
-            .bind(folder_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE kb_ingest_job SET status = 4, lease_until = NULL,
+                last_error = '文档已删除', updated_at = now()
+             WHERE doc_id = $1 AND status IN (0, 1)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE kb_folder SET doc_count = GREATEST(doc_count - 1, 0), summary_status = 0
+             WHERE id = $1",
+        )
+        .bind(folder_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1205,6 +1644,7 @@ mod pg_tests {
                     doc_type: "markdown".to_string(),
                     file_id: None,
                     source_type: "upload".to_string(),
+                    content_hash: None,
                 },
                 user_id,
             )
@@ -1319,6 +1759,463 @@ mod pg_tests {
 
         let replaced = store.replace_grants(space.id, &[], user_id).await.unwrap();
         assert!(replaced.is_empty(), "整体替换为空表示清空授权");
+
+        assert!(store.delete_space(space.id, user_id).await.unwrap());
+    }
+
+    /// 建一条真实 sys_file 元数据，满足 kb_document.file_id 外键；返回 (file_id, hash)。
+    async fn create_file(
+        pool: &PgPool,
+        ids: &Snowflake,
+        dept_id: i64,
+        name: &str,
+        mime: &str,
+    ) -> (i64, String) {
+        let storage_id: Option<i64> = sqlx::query_scalar("SELECT id FROM sys_storage LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+        let storage_id = match storage_id {
+            Some(id) => id,
+            None => {
+                let id = ids.next_id().unwrap();
+                sqlx::query(
+                    "INSERT INTO sys_storage (id, name, driver, root_path, is_default, status)
+                     VALUES ($1, $2, 'local', 'data/files', false, 1)",
+                )
+                .bind(id)
+                .bind(format!("测试存储{id}"))
+                .execute(pool)
+                .await
+                .unwrap();
+                id
+            }
+        };
+        let file_id = ids.next_id().unwrap();
+        let hash = format!("test-hash-{file_id}");
+        sqlx::query(
+            "INSERT INTO sys_file
+                (id, storage_id, content_hash, name, ext, mime, size, dept_id, create_by)
+             VALUES ($1, $2, $3, $4, 'md', $5, 32, $6, $6)",
+        )
+        .bind(file_id)
+        .bind(storage_id)
+        .bind(&hash)
+        .bind(name)
+        .bind(mime)
+        .bind(dept_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        (file_id, hash)
+    }
+
+    #[tokio::test]
+    async fn job_claim_finish_retry_and_recover() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        // claim_job 是全局队列：先清理历史测试遗留的在途任务，避免领取到其它用例的数据
+        sqlx::query(
+            "UPDATE kb_ingest_job SET status = 4, lease_until = NULL,
+                last_error = '测试清理', updated_at = now()
+             WHERE status IN (0, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        register_tools(&pool, &ids).await;
+        let user_id = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let suffix = ids.next_id().unwrap();
+
+        let space = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("任务测试库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Company,
+                    dept_id: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let folder = store
+            .create_folder(
+                space.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "任务目录".to_string(),
+                    sort: 0,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let document = store
+            .create_document(
+                space.id,
+                &KbDocumentDraft {
+                    folder_id: folder.id,
+                    title: "任务文档".to_string(),
+                    doc_type: "markdown".to_string(),
+                    file_id: None,
+                    source_type: "upload".to_string(),
+                    content_hash: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+
+        let job = store
+            .enqueue_job(Some(document.id), None, crate::domain::KB_JOB_INGEST)
+            .await
+            .unwrap();
+        assert_eq!(job.status, 0);
+        let duplicate = store
+            .enqueue_job(Some(document.id), None, crate::domain::KB_JOB_INGEST)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.id, job.id, "同文档在途任务应复用");
+
+        let claimed = store.claim_job().await.unwrap().expect("应领取到任务");
+        assert_eq!(claimed.id, job.id);
+        assert_eq!(claimed.status, 1);
+        assert_eq!(claimed.attempt, 1);
+        let finished = store
+            .finish_job(claimed.id, true, None)
+            .await
+            .unwrap()
+            .expect("成功任务应回写");
+        assert_eq!(finished.status, 2);
+
+        let reindex = store
+            .enqueue_job(Some(document.id), None, crate::domain::KB_JOB_REINDEX)
+            .await
+            .unwrap();
+        let claimed = store.claim_job().await.unwrap().unwrap();
+        assert_eq!(claimed.id, reindex.id);
+        let retried = store
+            .finish_job(claimed.id, false, Some("解析失败"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.status, 0, "未达上限应重新排队");
+        assert_eq!(retried.last_error.as_deref(), Some("解析失败"));
+
+        // 达到上限后进入死信
+        sqlx::query(
+            "UPDATE kb_ingest_job SET next_run_at = now(), attempt = max_attempts WHERE id = $1",
+        )
+        .bind(reindex.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claimed = store.claim_job().await.unwrap().unwrap();
+        let dead = store
+            .finish_job(claimed.id, false, Some("仍然失败"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dead.status, 4);
+
+        // 租约过期：未达上限重新排队
+        let recover_job = store
+            .enqueue_job(Some(document.id), None, crate::domain::KB_JOB_INGEST)
+            .await
+            .unwrap();
+        let claimed = store.claim_job().await.unwrap().unwrap();
+        assert_eq!(claimed.id, recover_job.id);
+        sqlx::query(
+            "UPDATE kb_ingest_job SET lease_until = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(recover_job.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(store.recover_expired_jobs().await.unwrap() >= 1);
+        let recovered =
+            sqlx::query_as::<_, (i16,)>("SELECT status FROM kb_ingest_job WHERE id = $1")
+                .bind(recover_job.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(recovered.0, 0);
+
+        assert!(store.delete_space(space.id, user_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ingest_parses_chunks_and_indexes_document() {
+        use crate::domain::FileReferenceGuard;
+        use crate::service::knowledge_ingest::{
+            KbFileContent, KbFileContentData, KnowledgeIngestService, MarkdownTextParser,
+            ParagraphChunker,
+        };
+
+        struct FakeContent {
+            hash: String,
+            bytes: Vec<u8>,
+        }
+
+        #[async_trait]
+        impl KbFileContent for FakeContent {
+            async fn read(&self, _file_id: i64) -> anyhow::Result<KbFileContentData> {
+                Ok(KbFileContentData {
+                    content_hash: self.hash.clone(),
+                    bytes: self.bytes.clone(),
+                })
+            }
+        }
+
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        register_tools(&pool, &ids).await;
+        let user_id = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let dept_id = dept_of(&pool, user_id).await;
+        let suffix = ids.next_id().unwrap();
+
+        let space = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("摄取测试库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Company,
+                    dept_id: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let folder = store
+            .create_folder(
+                space.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "摄取目录".to_string(),
+                    sort: 0,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let (file_id, hash) = create_file(&pool, &ids, dept_id, "手册.md", "text/markdown").await;
+        let document = store
+            .create_document(
+                space.id,
+                &KbDocumentDraft {
+                    folder_id: folder.id,
+                    title: "主板维修手册".to_string(),
+                    doc_type: "markdown".to_string(),
+                    file_id: Some(file_id),
+                    source_type: "upload".to_string(),
+                    content_hash: Some(hash.clone()),
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store.file_referenced(file_id).await.unwrap(),
+            "知识库引用应阻止文件直接删除"
+        );
+
+        let content = FakeContent {
+            hash,
+            bytes: "# 主板维修\n\n先检查供电，再测量时钟。\n\n最后替换电容。"
+                .as_bytes()
+                .to_vec(),
+        };
+        let parser = MarkdownTextParser;
+        let chunker = ParagraphChunker::default();
+        let ingest = KnowledgeIngestService::new(&store, &content, &parser, &chunker);
+        let (space_id, folder_id) = ingest.process_document(document.id).await.unwrap();
+        assert_eq!(space_id, space.id);
+        assert_eq!(folder_id, folder.id);
+
+        let indexed = store
+            .find_document(space.id, document.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.status, 2);
+        assert!(indexed.chunk_count > 0);
+        let (chunk_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM kb_chunk WHERE doc_id = $1")
+                .bind(document.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(chunk_count, i64::from(indexed.chunk_count));
+        let (first_seq,): (i32,) =
+            sqlx::query_as("SELECT MIN(seq) FROM kb_chunk WHERE doc_id = $1")
+                .bind(document.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(first_seq, 1);
+
+        // 重建切片不产生重复
+        ingest.process_document(document.id).await.unwrap();
+        let (rebuilt_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM kb_chunk WHERE doc_id = $1")
+                .bind(document.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rebuilt_count, chunk_count);
+
+        assert!(
+            store
+                .delete_document(space.id, document.id, user_id)
+                .await
+                .unwrap()
+        );
+        let (remaining,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM kb_chunk WHERE doc_id = $1")
+                .bind(document.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0, "删除文档应同步删除切片");
+        assert!(
+            !store.file_referenced(file_id).await.unwrap(),
+            "文档软删后文件不再被知识库引用"
+        );
+
+        assert!(store.delete_space(space.id, user_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn compiles_folder_summary_and_keeps_manual_version() {
+        use chrono::Utc;
+
+        use crate::service::knowledge_compile::KnowledgeCompileService;
+
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        register_tools(&pool, &ids).await;
+        let user_id = test_db::user_with_tools(&pool, &ids, KB_TOOLS).await;
+        let suffix = ids.next_id().unwrap();
+
+        let space = store
+            .create_space(
+                &KbSpaceDraft {
+                    name: format!("编译测试库-{suffix}"),
+                    description: None,
+                    space_type: KbSpaceType::Company,
+                    dept_id: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let folder = store
+            .create_folder(
+                space.id,
+                &KbFolderDraft {
+                    parent_id: None,
+                    name: "售后手册".to_string(),
+                    sort: 0,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        let document = store
+            .create_document(
+                space.id,
+                &KbDocumentDraft {
+                    folder_id: folder.id,
+                    title: "主板维修记录".to_string(),
+                    doc_type: "markdown".to_string(),
+                    file_id: None,
+                    source_type: "upload".to_string(),
+                    content_hash: None,
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+        store
+            .replace_chunks(
+                space.id,
+                document.id,
+                &[KbChunkDraft {
+                    seq: 1,
+                    content: "先检查供电，再测量时钟。".to_string(),
+                    token_count: 12,
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .set_document_indexed(document.id, None, 1)
+            .await
+            .unwrap();
+
+        let compile = KnowledgeCompileService::new(&store);
+        let summary = compile.compile(folder.id, None).await.unwrap();
+        assert!(summary.contains("售后手册"));
+        let compiled = store
+            .find_folder(space.id, folder.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(compiled.summary_status, 2);
+        assert_eq!(compiled.summary_version, 1);
+        assert_eq!(compiled.summary_source, 1);
+        assert!(compiled.summary_prompt_version.is_none());
+        assert!(compiled.summary_compiled_at.is_some());
+
+        // 人工编辑：版本号匹配才成功，并递增版本
+        let saved = store
+            .save_folder_summary(
+                folder.id,
+                &KbSummarySave {
+                    summary: Some("人工修订后的概要".to_string()),
+                    status: 2,
+                    source: 2,
+                    prompt_version: None,
+                    compiled_at: Some(Utc::now()),
+                    bump_version: true,
+                    expected_version: Some(1),
+                },
+                Some(user_id),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.summary_version, 2);
+        assert_eq!(saved.summary_source, 2);
+        assert_eq!(saved.summary.as_deref(), Some("人工修订后的概要"));
+
+        let conflict = store
+            .save_folder_summary(
+                folder.id,
+                &KbSummarySave {
+                    summary: Some("旧版本提交".to_string()),
+                    status: 2,
+                    source: 2,
+                    prompt_version: None,
+                    compiled_at: Some(Utc::now()),
+                    bump_version: true,
+                    expected_version: Some(1),
+                },
+                Some(user_id),
+            )
+            .await
+            .unwrap();
+        assert!(conflict.is_none(), "过期版本号必须冲突");
 
         assert!(store.delete_space(space.id, user_id).await.unwrap());
     }

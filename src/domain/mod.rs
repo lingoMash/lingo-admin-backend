@@ -31,9 +31,10 @@ pub use finance::{
     FinVoucherQuery, FinanceRepository,
 };
 pub use knowledge::{
-    KbAccess, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate,
-    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbSpace, KbSpaceDraft, KbSpaceGrant,
-    KbSpaceQuery, KbSpaceType, KnowledgeRepository,
+    KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbChunkDraft, KbChunker, KbDocument,
+    KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentSnippet, KbDocumentUpdate,
+    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbIngestJob, KbParser, KbSpace,
+    KbSpaceDraft, KbSpaceGrant, KbSpaceQuery, KbSpaceType, KbSummarySave, KnowledgeRepository,
 };
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};

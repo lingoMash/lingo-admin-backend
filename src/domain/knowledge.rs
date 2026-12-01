@@ -229,6 +229,12 @@ pub struct KbFolder {
     pub summary_status: i16,
     /// 概要版本号
     pub summary_version: i32,
+    /// 概要来源：0 无 / 1 AI 编译 / 2 人工编辑
+    pub summary_source: i16,
+    /// 编译所用提示词版本；人工编辑为空
+    pub summary_prompt_version: Option<String>,
+    /// 最近一次编译 / 人工编辑时间
+    pub summary_compiled_at: Option<DateTime<Utc>>,
     /// 目录内文档数缓存
     pub doc_count: i32,
     /// 同级排序
@@ -330,6 +336,8 @@ pub struct KbDocumentDraft {
     pub file_id: Option<i64>,
     /// 来源类型
     pub source_type: String,
+    /// 内容哈希；摄取时由 sys_file 写入，用于同空间去重
+    pub content_hash: Option<String>,
 }
 
 /// 文档编辑参数：标题与目录整体替换。
@@ -398,6 +406,98 @@ pub struct KbSpaceGrant {
     pub updated_at: DateTime<Utc>,
 }
 
+/// 摄取任务类型：上传后解析切片。
+pub const KB_JOB_INGEST: &str = "ingest";
+/// 摄取任务类型：重建既有文档切片。
+pub const KB_JOB_REINDEX: &str = "reindex";
+/// 摄取任务类型：编译目录概要。
+pub const KB_JOB_COMPILE: &str = "compile";
+
+/// 知识库异步任务。
+#[derive(Debug, Clone)]
+pub struct KbIngestJob {
+    /// 主键
+    pub id: i64,
+    /// 关联文档；编译任务为空
+    pub doc_id: Option<i64>,
+    /// 关联目录；编译任务使用
+    pub folder_id: Option<i64>,
+    /// ingest / reindex / compile
+    pub job_type: String,
+    /// 当前阶段
+    pub stage: Option<String>,
+    /// 0 排队 / 1 运行 / 2 成功 / 3 失败 / 4 死信
+    pub status: i16,
+    /// 已尝试次数
+    pub attempt: i32,
+    /// 最大尝试次数
+    pub max_attempts: i32,
+    /// 下次可执行时间
+    pub next_run_at: DateTime<Utc>,
+    /// 租约到期时间
+    pub lease_until: Option<DateTime<Utc>>,
+    /// 最近一次错误
+    pub last_error: Option<String>,
+    /// 创建时间
+    pub created_at: DateTime<Utc>,
+    /// 更新时间
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 待写入切片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbChunkDraft {
+    /// 文档内序号，从 1 开始
+    pub seq: i32,
+    /// 切片正文
+    pub content: String,
+    /// 估算 token 数
+    pub token_count: i32,
+}
+
+/// 编译用的文档摘要条目。
+#[derive(Debug, Clone)]
+pub struct KbDocumentSnippet {
+    /// 文档标题
+    pub title: String,
+    /// 首个切片片段
+    pub snippet: Option<String>,
+}
+
+/// 目录概要保存参数。
+#[derive(Debug, Clone)]
+pub struct KbSummarySave {
+    /// 概要正文；编译失败或仅置状态时为空
+    pub summary: Option<String>,
+    /// 概要状态
+    pub status: i16,
+    /// 来源：0 无 / 1 AI / 2 人工
+    pub source: i16,
+    /// 编译提示词版本
+    pub prompt_version: Option<String>,
+    /// 编译 / 编辑时间
+    pub compiled_at: Option<DateTime<Utc>>,
+    /// 是否递增版本号
+    pub bump_version: bool,
+    /// 人工编辑的乐观锁版本号；编译任务为空
+    pub expected_version: Option<i32>,
+}
+
+/// 文档类型解析端口：v1 只注册 Markdown / TXT。
+pub trait KbParser: Send + Sync {
+    /// 是否支持该文档类型。
+    fn supports(&self, doc_type: &str) -> bool;
+
+    /// 解析为纯文本；失败返回可直接展示的原因。
+    fn parse(&self, doc_type: &str, bytes: &[u8]) -> Result<String, String>;
+}
+
+/// 切片端口：同一输入必须得到稳定切片，便于幂等重建。
+pub trait KbChunker: Send + Sync {
+    /// 切分正文；序号从 1 开始。
+    fn chunk(&self, text: &str) -> Vec<KbChunkDraft>;
+}
+
 /// 知识库仓储：空间、目录、文档与空间授权。
 #[async_trait]
 pub trait KnowledgeRepository: Send + Sync {
@@ -439,6 +539,9 @@ pub trait KnowledgeRepository: Send + Sync {
 
     /// 按目录 id 查询（限定空间）。
     async fn find_folder(&self, space_id: i64, id: i64) -> anyhow::Result<Option<KbFolder>>;
+
+    /// 按目录 id 查询（任务处理未知空间时使用）。
+    async fn find_folder_by_id(&self, id: i64) -> anyhow::Result<Option<KbFolder>>;
 
     /// 同父目录下名称是否已存在。
     async fn folder_name_exists(
@@ -485,6 +588,59 @@ pub trait KnowledgeRepository: Send + Sync {
     /// 按文档 id 查询（限定空间）。
     async fn find_document(&self, space_id: i64, id: i64) -> anyhow::Result<Option<KbDocument>>;
 
+    /// 按文档 id 查询（任务处理未知空间时使用）。
+    async fn find_document_by_id(&self, id: i64) -> anyhow::Result<Option<KbDocument>>;
+
+    /// 同空间内按内容哈希查询未删除文档。
+    async fn find_document_by_hash(
+        &self,
+        space_id: i64,
+        content_hash: &str,
+    ) -> anyhow::Result<Option<KbDocument>>;
+
+    /// 更新文档处理状态与失败原因。
+    async fn set_document_status(
+        &self,
+        id: i64,
+        status: i16,
+        error_msg: Option<&str>,
+    ) -> anyhow::Result<bool>;
+
+    /// 标记文档已索引：写入内容哈希与切片数。
+    async fn set_document_indexed(
+        &self,
+        id: i64,
+        content_hash: Option<&str>,
+        chunk_count: i32,
+    ) -> anyhow::Result<bool>;
+
+    /// 整体替换文档切片；返回写入数量。
+    async fn replace_chunks(
+        &self,
+        space_id: i64,
+        doc_id: i64,
+        chunks: &[KbChunkDraft],
+    ) -> anyhow::Result<usize>;
+
+    /// 目录内文档标题与首个切片片段，供概要编译。
+    async fn document_snippets(
+        &self,
+        space_id: i64,
+        folder_id: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<KbDocumentSnippet>>;
+
+    /// 保存目录概要：编译成功递增版本，人工编辑校验乐观锁。
+    async fn save_folder_summary(
+        &self,
+        folder_id: i64,
+        save: &KbSummarySave,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<KbFolder>>;
+
+    /// 仅更新概要状态（编译中 / 失败），不改正文与版本。
+    async fn set_summary_status(&self, folder_id: i64, status: i16) -> anyhow::Result<bool>;
+
     /// 创建文档记录；目录由服务层校验。
     async fn create_document(
         &self,
@@ -504,6 +660,28 @@ pub trait KnowledgeRepository: Send + Sync {
 
     /// 软删文档并删除切片。
     async fn delete_document(&self, space_id: i64, id: i64, operator: i64) -> anyhow::Result<bool>;
+
+    /// 任务入队：同文档 / 目录同类型在途任务复用；返回任务。
+    async fn enqueue_job(
+        &self,
+        doc_id: Option<i64>,
+        folder_id: Option<i64>,
+        job_type: &str,
+    ) -> anyhow::Result<KbIngestJob>;
+
+    /// 领取一个到期任务（租约 + SKIP LOCKED）。
+    async fn claim_job(&self) -> anyhow::Result<Option<KbIngestJob>>;
+
+    /// 回收租约过期任务：未达上限重新排队，达到上限进入死信。
+    async fn recover_expired_jobs(&self) -> anyhow::Result<u64>;
+
+    /// 结束任务：成功直接完成；失败按尝试次数重排或进入死信。
+    async fn finish_job(
+        &self,
+        id: i64,
+        success: bool,
+        error: Option<&str>,
+    ) -> anyhow::Result<Option<KbIngestJob>>;
 
     /// 空间授权列表。
     async fn list_grants(&self, space_id: i64) -> anyhow::Result<Vec<KbSpaceGrant>>;

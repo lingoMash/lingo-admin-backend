@@ -567,7 +567,7 @@ fn is_text_file(name: &str, mime: Option<&str>) -> bool {
 }
 
 /// 文本解码：识别 BOM，优先 UTF-8，失败回退 GBK；二进制内容直接拒绝。
-fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), AppError> {
+pub(crate) fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), AppError> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let text = std::str::from_utf8(rest)
             .map_err(|_| AppError::BadRequest("文本不是合法 UTF-8".into()))?;

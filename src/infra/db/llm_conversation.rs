@@ -281,12 +281,16 @@ impl ConversationRepository for PgStore {
 #[async_trait]
 impl FileReferenceGuard for PgStore {
     async fn file_referenced(&self, file_id: i64) -> anyhow::Result<bool> {
-        // 文件模块不感知 LLM 表结构：引用判定只由本实现承担
-        let exists: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM llm_message_attachment WHERE file_id = $1 LIMIT 1")
-                .bind(file_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        // 文件模块不感知 LLM / 知识库表结构：引用判定只由本实现承担
+        let exists: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM llm_message_attachment WHERE file_id = $1
+             UNION ALL
+             SELECT 1 FROM kb_document WHERE file_id = $1 AND deleted_at IS NULL
+             LIMIT 1",
+        )
+        .bind(file_id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(exists.is_some())
     }
 }

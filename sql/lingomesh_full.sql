@@ -4831,6 +4831,9 @@ CREATE TABLE IF NOT EXISTS public.kb_folder (
     summary text,
     summary_status smallint DEFAULT 0 NOT NULL,
     summary_version integer DEFAULT 0 NOT NULL,
+    summary_source smallint DEFAULT 0 NOT NULL,
+    summary_prompt_version character varying(64),
+    summary_compiled_at timestamp with time zone,
     doc_count integer DEFAULT 0 NOT NULL,
     sort integer DEFAULT 0 NOT NULL,
     created_by bigint NOT NULL,
@@ -4839,7 +4842,8 @@ CREATE TABLE IF NOT EXISTS public.kb_folder (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     deleted_at timestamp with time zone,
     CONSTRAINT pk_kb_folder PRIMARY KEY (id),
-    CONSTRAINT ck_kb_folder_summary_status CHECK (summary_status IN (0, 1, 2, 3))
+    CONSTRAINT ck_kb_folder_summary_status CHECK (summary_status IN (0, 1, 2, 3)),
+    CONSTRAINT ck_kb_folder_summary_source CHECK (summary_source IN (0, 1, 2))
 );
 
 COMMENT ON TABLE public.kb_folder IS '知识库目录：空间内树形组织，承载 llm_wiki 概要';
@@ -4851,6 +4855,9 @@ COMMENT ON COLUMN public.kb_folder.ancestors IS '祖先路径，形如 /1/2/';
 COMMENT ON COLUMN public.kb_folder.summary IS '目录概要正文';
 COMMENT ON COLUMN public.kb_folder.summary_status IS '概要状态：0=无，1=编译中，2=已编译，3=失败';
 COMMENT ON COLUMN public.kb_folder.summary_version IS '概要版本号，编译成功后递增';
+COMMENT ON COLUMN public.kb_folder.summary_source IS '概要来源：0=无，1=AI 编译，2=人工编辑';
+COMMENT ON COLUMN public.kb_folder.summary_prompt_version IS '编译所用提示词版本；人工编辑为空';
+COMMENT ON COLUMN public.kb_folder.summary_compiled_at IS '最近一次编译 / 人工编辑时间';
 COMMENT ON COLUMN public.kb_folder.doc_count IS '目录内文档数缓存';
 COMMENT ON COLUMN public.kb_folder.sort IS '同级排序值';
 COMMENT ON COLUMN public.kb_folder.created_by IS '创建人';
@@ -4961,7 +4968,8 @@ CREATE INDEX IF NOT EXISTS idx_kb_chunk_doc ON public.kb_chunk (doc_id);
 
 CREATE TABLE IF NOT EXISTS public.kb_ingest_job (
     id bigint NOT NULL,
-    doc_id bigint NOT NULL REFERENCES public.kb_document(id),
+    doc_id bigint REFERENCES public.kb_document(id),
+    folder_id bigint REFERENCES public.kb_folder(id),
     job_type character varying(16) DEFAULT 'ingest' NOT NULL,
     stage character varying(32),
     status smallint DEFAULT 0 NOT NULL,
@@ -4978,9 +4986,10 @@ CREATE TABLE IF NOT EXISTS public.kb_ingest_job (
 
 COMMENT ON TABLE public.kb_ingest_job IS '知识库异步任务：摄取 / 编译 / 重建，支持租约与重试';
 COMMENT ON COLUMN public.kb_ingest_job.id IS '任务主键（雪花 id）';
-COMMENT ON COLUMN public.kb_ingest_job.doc_id IS '关联文档 id';
+COMMENT ON COLUMN public.kb_ingest_job.doc_id IS '关联文档 id；编译任务为空';
+COMMENT ON COLUMN public.kb_ingest_job.folder_id IS '关联目录 id；编译任务使用';
 COMMENT ON COLUMN public.kb_ingest_job.job_type IS '任务类型：ingest/compile/reindex';
-COMMENT ON COLUMN public.kb_ingest_job.stage IS '当前阶段：parse/chunk/compile/index 等';
+COMMENT ON COLUMN public.kb_ingest_job.stage IS '当前阶段：queued/parse/chunk/index/compile 等';
 COMMENT ON COLUMN public.kb_ingest_job.status IS '状态：0=排队，1=运行，2=成功，3=失败，4=死信';
 COMMENT ON COLUMN public.kb_ingest_job.attempt IS '已尝试次数';
 COMMENT ON COLUMN public.kb_ingest_job.max_attempts IS '最大尝试次数';
@@ -4995,6 +5004,17 @@ CREATE INDEX IF NOT EXISTS idx_kb_ingest_job_claim
 
 CREATE INDEX IF NOT EXISTS idx_kb_ingest_job_doc
     ON public.kb_ingest_job (doc_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_ingest_job_folder
+    ON public.kb_ingest_job (folder_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_ingest_job_active_doc
+    ON public.kb_ingest_job (doc_id, job_type)
+    WHERE status IN (0, 1) AND doc_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_ingest_job_active_folder
+    ON public.kb_ingest_job (folder_id, job_type)
+    WHERE status IN (0, 1) AND folder_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS public.kb_query_log (
     id bigint NOT NULL,

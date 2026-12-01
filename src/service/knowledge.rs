@@ -6,12 +6,14 @@
 //! - 个人空间禁止授权；写 / 管理永远不是部门或公司基线。
 
 use crate::domain::{
-    KbAccess, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate,
-    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbSpace, KbSpaceDraft, KbSpaceGrant,
-    KbSpaceQuery, KbSpaceType, KnowledgeRepository, RoleRepository, ToolRepository,
+    FileRepository, KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbDocument,
+    KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate, KbFolder, KbFolderDraft,
+    KbFolderUpdate, KbGrantLevel, KbIngestJob, KbSpace, KbSpaceDraft, KbSpaceGrant, KbSpaceQuery,
+    KbSpaceType, KbSummarySave, KnowledgeRepository, RoleRepository, ToolRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
+use crate::service::knowledge_ingest::infer_doc_type;
 
 /// 空间名称长度上限。
 const SPACE_NAME_MAX_CHARS: usize = 128;
@@ -25,25 +27,30 @@ const DOCUMENT_TYPE_MAX_CHARS: usize = 32;
 const SPACE_DESCRIPTION_MAX_CHARS: usize = 1000;
 /// 文档分页上限。
 const PAGE_SIZE_MAX: i64 = 100;
+/// 目录概要人工编辑长度上限。
+const SUMMARY_MAX_CHARS: usize = 4000;
 
 /// 知识库管理服务依赖。
 pub struct KnowledgeService<'a> {
     knowledge: &'a dyn KnowledgeRepository,
     roles: &'a dyn RoleRepository,
     tools: &'a dyn ToolRepository,
+    files: &'a dyn FileRepository,
 }
 
 impl<'a> KnowledgeService<'a> {
-    /// 绑定知识库、角色与工具仓储。
+    /// 绑定知识库、角色、工具与文件仓储。
     pub fn new(
         knowledge: &'a dyn KnowledgeRepository,
         roles: &'a dyn RoleRepository,
         tools: &'a dyn ToolRepository,
+        files: &'a dyn FileRepository,
     ) -> Self {
         Self {
             knowledge,
             roles,
             tools,
+            files,
         }
     }
 
@@ -425,6 +432,7 @@ impl<'a> KnowledgeService<'a> {
                     doc_type,
                     file_id: draft.file_id,
                     source_type,
+                    content_hash: None,
                 },
                 caller.user_id,
             )
@@ -488,6 +496,162 @@ impl<'a> KnowledgeService<'a> {
             return Err(AppError::NotFound("文档不存在".into()));
         }
         Ok(())
+    }
+
+    /// 上传文件入库：创建文档记录并入队摄取。
+    ///
+    /// 内容哈希在空间内去重；文件必须落在调用者数据范围内。
+    pub async fn ingest(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        folder_id: i64,
+        file_id: i64,
+        title: Option<&str>,
+        doc_type: Option<&str>,
+    ) -> Result<(KbDocument, KbIngestJob), AppError> {
+        ensure_tool(caller, self.tools, "kb.ingest").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Write).await?;
+        if self
+            .knowledge
+            .find_folder(space_id, folder_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::BadRequest("目录不存在".into()));
+        }
+        let file = self
+            .files
+            .find_scoped(file_id, &caller.scope)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文件不存在或无权访问".into()))?;
+        let doc_type = match doc_type.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => normalize_name(value, "文档类型", DOCUMENT_TYPE_MAX_CHARS)?,
+            None => infer_doc_type(&file.name, file.mime.as_deref())
+                .ok_or_else(|| AppError::BadRequest("仅支持 Markdown / TXT 文件入库".into()))?
+                .to_string(),
+        };
+        if !matches!(doc_type.as_str(), "markdown" | "md" | "text" | "txt") {
+            return Err(AppError::BadRequest(format!(
+                "暂不支持文档类型 {doc_type}，v1 仅支持 Markdown / TXT"
+            )));
+        }
+        if let Some(existing) = self
+            .knowledge
+            .find_document_by_hash(space_id, &file.content_hash)
+            .await?
+        {
+            return Err(AppError::Conflict(format!(
+                "相同内容的文档已存在：{}",
+                existing.title
+            )));
+        }
+        let title = match title.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => normalize_name(value, "文档标题", DOCUMENT_TITLE_MAX_CHARS)?,
+            None => normalize_name(&file.name, "文档标题", DOCUMENT_TITLE_MAX_CHARS)?,
+        };
+        let document = self
+            .knowledge
+            .create_document(
+                space_id,
+                &KbDocumentDraft {
+                    folder_id,
+                    title,
+                    doc_type,
+                    file_id: Some(file_id),
+                    source_type: "upload".to_string(),
+                    content_hash: Some(file.content_hash),
+                },
+                caller.user_id,
+            )
+            .await?;
+        let job = self
+            .knowledge
+            .enqueue_job(Some(document.id), None, KB_JOB_INGEST)
+            .await?;
+        Ok((document, job))
+    }
+
+    /// 重建文档切片：复用已关联文件重新解析。
+    pub async fn reindex_document(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        document_id: i64,
+    ) -> Result<KbIngestJob, AppError> {
+        ensure_tool(caller, self.tools, "kb.ingest").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Write).await?;
+        let document = self
+            .knowledge
+            .find_document(space_id, document_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文档不存在".into()))?;
+        if document.file_id.is_none() {
+            return Err(AppError::BadRequest("文档未关联文件，无法重建切片".into()));
+        }
+        self.knowledge
+            .set_document_status(document_id, 0, None)
+            .await?;
+        Ok(self
+            .knowledge
+            .enqueue_job(Some(document_id), None, KB_JOB_REINDEX)
+            .await?)
+    }
+
+    /// 人工编辑目录概要：版本号乐观锁，编辑后标记为已编译。
+    pub async fn update_folder_summary(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        folder_id: i64,
+        summary: &str,
+        expected_version: i32,
+    ) -> Result<KbFolder, AppError> {
+        ensure_tool(caller, self.tools, "kb.summary.edit").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        self.knowledge
+            .find_folder(space_id, folder_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
+        let summary = normalize_name(summary, "目录概要", SUMMARY_MAX_CHARS)?;
+        self.knowledge
+            .save_folder_summary(
+                folder_id,
+                &KbSummarySave {
+                    summary: Some(summary),
+                    status: 2,
+                    source: 2,
+                    prompt_version: None,
+                    compiled_at: Some(chrono::Utc::now()),
+                    bump_version: true,
+                    expected_version: Some(expected_version),
+                },
+                Some(caller.user_id),
+            )
+            .await?
+            .ok_or_else(|| AppError::Conflict("目录概要已被修改，请刷新后重试".into()))
+    }
+
+    /// 管理员重建目录概要：入队异步编译。
+    pub async fn rebuild_folder_summary(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        folder_id: i64,
+    ) -> Result<KbIngestJob, AppError> {
+        ensure_tool(caller, self.tools, "kb.summary.edit").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        self.knowledge
+            .find_folder(space_id, folder_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
+        self.knowledge.set_summary_status(folder_id, 1).await?;
+        Ok(self
+            .knowledge
+            .enqueue_job(None, Some(folder_id), KB_JOB_COMPILE)
+            .await?)
     }
 
     /// 空间授权列表。
@@ -688,6 +852,9 @@ mod tests {
             summary: None,
             summary_status: 0,
             summary_version: 0,
+            summary_source: 0,
+            summary_prompt_version: None,
+            summary_compiled_at: None,
             doc_count: 0,
             sort: 0,
             created_by: 1,

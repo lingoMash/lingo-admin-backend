@@ -29,6 +29,21 @@ pub enum AppError {
     Internal(anyhow::Error),
 }
 
+impl AppError {
+    /// 对外可展示的错误信息；内部错误不暴露细节。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::BadRequest(message)
+            | Self::Unauthorized(message)
+            | Self::Forbidden(message)
+            | Self::NotFound(message)
+            | Self::Conflict(message) => message,
+            Self::Cache(_) => "基础设施异常",
+            Self::Internal(_) => "服务内部错误",
+        }
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {

@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::auth::CurrentUser;
 use crate::domain::{
-    KbDocument, KbDocumentDraft, KbDocumentQuery, KbFolder, KbSpace, KbSpaceDraft, KbSpaceGrant,
-    KbSpaceQuery, KbSpaceType,
+    KbDocument, KbDocumentDraft, KbDocumentQuery, KbFolder, KbIngestJob, KbSpace, KbSpaceDraft,
+    KbSpaceGrant, KbSpaceQuery, KbSpaceType,
 };
 use crate::error::AppError;
 use crate::service::knowledge::{KbFolderNode, KnowledgeService};
@@ -130,6 +130,30 @@ pub struct ReplaceGrantsRequest {
     grants: Vec<GrantEntryRequest>,
 }
 
+/// 文件入库入参。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestRequest {
+    #[serde(deserialize_with = "id_json::deserialize_id")]
+    space_id: i64,
+    #[serde(deserialize_with = "id_json::deserialize_id")]
+    folder_id: i64,
+    #[serde(deserialize_with = "id_json::deserialize_id")]
+    file_id: i64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    doc_type: Option<String>,
+}
+
+/// 目录概要人工编辑入参。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryUpdateRequest {
+    summary: String,
+    version_no: i32,
+}
+
 fn default_page() -> i64 {
     1
 }
@@ -143,6 +167,7 @@ fn service(state: &AppState) -> KnowledgeService<'_> {
         state.repos.knowledge.as_ref(),
         state.repos.roles.as_ref(),
         state.repos.tools.as_ref(),
+        state.repos.files.as_ref(),
     )
 }
 
@@ -350,6 +375,7 @@ pub async fn create_document(
                 doc_type: req.doc_type,
                 file_id: req.file_id,
                 source_type: req.source_type.unwrap_or_else(|| "upload".to_string()),
+                content_hash: None,
             },
         )
         .await?;
@@ -394,6 +420,69 @@ pub async fn delete_document(
         .delete_document(&caller, space_id, document_id)
         .await?;
     Ok(Json(ApiResponse::ok(json!(null))))
+}
+
+/// 文件入库：POST /api/v1/kb/ingest
+pub async fn ingest(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Json(req): Json<IngestRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let (document, job) = service(&state)
+        .ingest(
+            &caller,
+            req.space_id,
+            req.folder_id,
+            req.file_id,
+            req.title.as_deref(),
+            req.doc_type.as_deref(),
+        )
+        .await?;
+    Ok(Json(ApiResponse::ok(json!({
+        "document": document_json(&document),
+        "job": job_json(&job),
+    }))))
+}
+
+/// 重建文档切片：POST /api/v1/kb/spaces/{id}/documents/{doc_id}/reindex
+pub async fn reindex_document(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path((space_id, document_id)): Path<(i64, i64)>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let job = service(&state)
+        .reindex_document(&caller, space_id, document_id)
+        .await?;
+    Ok(Json(ApiResponse::ok(json!({ "job": job_json(&job) }))))
+}
+
+/// 人工编辑目录概要：PUT /api/v1/kb/spaces/{id}/folders/{folder_id}/summary
+pub async fn update_folder_summary(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path((space_id, folder_id)): Path<(i64, i64)>,
+    Json(req): Json<SummaryUpdateRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let folder = service(&state)
+        .update_folder_summary(&caller, space_id, folder_id, &req.summary, req.version_no)
+        .await?;
+    Ok(Json(ApiResponse::ok(folder_json(&folder))))
+}
+
+/// 重建目录概要：POST /api/v1/kb/spaces/{id}/folders/{folder_id}/summary/rebuild
+pub async fn rebuild_folder_summary(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path((space_id, folder_id)): Path<(i64, i64)>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let job = service(&state)
+        .rebuild_folder_summary(&caller, space_id, folder_id)
+        .await?;
+    Ok(Json(ApiResponse::ok(json!({ "job": job_json(&job) }))))
 }
 
 /// 授权列表：GET /api/v1/kb/spaces/{id}/grants
@@ -457,6 +546,9 @@ fn folder_json(folder: &KbFolder) -> Value {
         "summary": folder.summary,
         "summaryStatus": folder.summary_status,
         "summaryVersion": folder.summary_version,
+        "summarySource": folder.summary_source,
+        "summaryPromptVersion": folder.summary_prompt_version,
+        "summaryCompiledAt": folder.summary_compiled_at.map(unix_millis),
         "docCount": folder.doc_count,
         "sort": folder.sort,
         "createdAt": unix_millis(folder.created_at),
@@ -515,6 +607,31 @@ fn grant_json(grant: &KbSpaceGrant) -> Value {
         "grantLevelName": grant.grant_level.as_str(),
         "createdAt": unix_millis(grant.created_at),
         "updatedAt": unix_millis(grant.updated_at),
+    })
+}
+
+/// 异步任务 JSON。
+fn job_json(job: &KbIngestJob) -> Value {
+    let status_name = match job.status {
+        1 => "running",
+        2 => "success",
+        3 => "failed",
+        4 => "dead",
+        _ => "queued",
+    };
+    json!({
+        "id": id_json::id_text(job.id),
+        "docId": id_json::opt_id_text(job.doc_id),
+        "folderId": id_json::opt_id_text(job.folder_id),
+        "jobType": job.job_type,
+        "stage": job.stage,
+        "status": job.status,
+        "statusName": status_name,
+        "attempt": job.attempt,
+        "maxAttempts": job.max_attempts,
+        "lastError": job.last_error,
+        "createdAt": unix_millis(job.created_at),
+        "updatedAt": unix_millis(job.updated_at),
     })
 }
 

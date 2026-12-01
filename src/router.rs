@@ -152,6 +152,19 @@ pub fn build(state: AppState) -> Router {
             put(api::knowledge::update_folder).delete(api::knowledge::delete_folder),
         )
         .route(
+            "/kb/spaces/{id}/folders/{folder_id}/summary",
+            put(api::knowledge::update_folder_summary),
+        )
+        .route(
+            "/kb/spaces/{id}/folders/{folder_id}/summary/rebuild",
+            post(api::knowledge::rebuild_folder_summary),
+        )
+        .route("/kb/ingest", post(api::knowledge::ingest))
+        .route(
+            "/kb/spaces/{id}/documents/{doc_id}/reindex",
+            post(api::knowledge::reindex_document),
+        )
+        .route(
             "/kb/spaces/{id}/documents",
             get(api::knowledge::page_documents).post(api::knowledge::create_document),
         )
