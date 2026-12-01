@@ -19,8 +19,8 @@ use crate::domain::llm::{
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    FinanceRepository, LogRepository, MenuRepository, PostRepository, RoleRepository,
-    StorageRepository, Tool, ToolRepository, UserRepository,
+    FinanceRepository, KnowledgeRepository, LogRepository, MenuRepository, PostRepository,
+    RoleRepository, StorageRepository, Tool, ToolRepository, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::CallerContext;
@@ -58,6 +58,7 @@ pub struct GatewayInvoker {
     storages: Arc<dyn StorageRepository>,
     configs: Arc<dyn ConfigRepository>,
     finance: Arc<dyn FinanceRepository>,
+    knowledge: Arc<dyn KnowledgeRepository>,
     cache: Arc<Cache>,
     storage_policy: Arc<StoragePolicy>,
     audit: Arc<AuditService>,
@@ -95,6 +96,7 @@ impl GatewayInvoker {
             storages: repos.storages.clone(),
             configs: repos.configs.clone(),
             finance: repos.finance.clone(),
+            knowledge: repos.knowledge.clone(),
             cache,
             storage_policy,
             audit,
@@ -124,6 +126,7 @@ impl ToolInvoker for GatewayInvoker {
             storages: self.storages.as_ref(),
             configs: self.configs.as_ref(),
             finance: self.finance.as_ref(),
+            knowledge: self.knowledge.as_ref(),
             cache: self.cache.as_ref(),
             storage_policy: self.storage_policy.as_ref(),
             audit: self.audit.as_ref(),

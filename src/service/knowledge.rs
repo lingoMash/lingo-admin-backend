@@ -56,13 +56,7 @@ impl<'a> KnowledgeService<'a> {
 
     /// 构造 SQL 下推用的调用者身份：部门子树 + 有效角色。
     async fn access(&self, caller: &CallerContext) -> Result<KbAccess, AppError> {
-        let roles = self.roles.roles_of_user(caller.user_id).await?;
-        Ok(KbAccess {
-            user_id: caller.user_id,
-            dept_ids: caller.dept_subtree.clone().unwrap_or_default(),
-            role_ids: roles.into_iter().map(|role| role.id).collect(),
-            is_super: caller.is_super,
-        })
+        build_kb_access(self.roles, caller).await
     }
 
     /// 读取调用者可见空间并校验最低等级。
@@ -751,6 +745,22 @@ impl<'a> KnowledgeService<'a> {
         }
         Ok(())
     }
+}
+
+/// 构造 SQL 下推用的调用者身份：部门子树 + 有效角色。
+///
+/// 管理端与检索端共用，保证可见性口径一致。
+pub(crate) async fn build_kb_access(
+    roles: &dyn RoleRepository,
+    caller: &CallerContext,
+) -> Result<KbAccess, AppError> {
+    let roles = roles.roles_of_user(caller.user_id).await?;
+    Ok(KbAccess {
+        user_id: caller.user_id,
+        dept_ids: caller.dept_subtree.clone().unwrap_or_default(),
+        role_ids: roles.into_iter().map(|role| role.id).collect(),
+        is_super: caller.is_super,
+    })
 }
 
 /// 目录树节点。

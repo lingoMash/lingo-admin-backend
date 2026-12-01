@@ -12,6 +12,7 @@ use crate::domain::{
 };
 use crate::error::AppError;
 use crate::service::knowledge::{KbFolderNode, KnowledgeService};
+use crate::service::knowledge_search::{KnowledgeSearchService, search_result_json};
 use crate::state::AppState;
 use crate::utils::id_json;
 use crate::utils::response::ApiResponse;
@@ -152,6 +153,17 @@ pub struct IngestRequest {
 pub struct SummaryUpdateRequest {
     summary: String,
     version_no: i32,
+}
+
+/// 知识库检索入参。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRequest {
+    query: String,
+    #[serde(default, deserialize_with = "id_json::deserialize_ids")]
+    space_ids: Vec<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
 }
 
 fn default_page() -> i64 {
@@ -483,6 +495,34 @@ pub async fn rebuild_folder_summary(
         .rebuild_folder_summary(&caller, space_id, folder_id)
         .await?;
     Ok(Json(ApiResponse::ok(json!({ "job": job_json(&job) }))))
+}
+
+/// 知识库检索：POST /api/v1/kb/search
+///
+/// 关键词检索，空间可见性与等级在 SQL 内下推；无命中返回固定话术。
+pub async fn search(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Json(req): Json<SearchRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let service = KnowledgeSearchService::new(
+        state.repos.knowledge.as_ref(),
+        state.repos.roles.as_ref(),
+        state.repos.tools.as_ref(),
+    );
+    let space_ids = (!req.space_ids.is_empty()).then_some(req.space_ids);
+    let result = service
+        .search(
+            &caller,
+            &req.query,
+            space_ids,
+            req.limit.unwrap_or(8),
+            None,
+            "kb.ask",
+        )
+        .await?;
+    Ok(Json(ApiResponse::ok(search_result_json(&result))))
 }
 
 /// 授权列表：GET /api/v1/kb/spaces/{id}/grants

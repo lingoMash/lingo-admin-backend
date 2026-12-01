@@ -23,6 +23,7 @@ use crate::service::finance::{
     FinanceService, account_json, budget_json, dept_report_bundle_json, voucher_json,
     voucher_page_json,
 };
+use crate::service::knowledge_search::{KnowledgeSearchService, search_result_json};
 use crate::service::menu::MenuService;
 use crate::service::post::PostService;
 use crate::service::role::{RoleConfigDraft, RoleDraft, RoleEditDraft, RoleService};
@@ -65,6 +66,7 @@ impl ToolGateway<'_> {
             "storage" => self.dispatch_storage(caller, name, params).await,
             "config" => self.dispatch_config(caller, name, params).await,
             "finance" => self.dispatch_finance(caller, name, params).await,
+            "kb" => self.dispatch_kb(caller, name, params).await,
             "util" => util::compute(params),
             "online" => Err(AppError::BadRequest(
                 "在线用户工具请使用 /system/online 专用接口".into(),
@@ -909,6 +911,35 @@ impl ToolGateway<'_> {
                     .dept_report(caller, period.as_deref(), opt_id(params, "deptId")?)
                     .await?;
                 Ok(dept_report_bundle_json(&bundle))
+            }
+            _ => Err(unmapped(name)),
+        }
+    }
+
+    /// 知识库域：只挂接检索入口，管理类 kb 工具走专用 REST 接口。
+    async fn dispatch_kb(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        params: &Value,
+    ) -> Result<Value, AppError> {
+        match name {
+            "kb.search" | "kb.ask" => {
+                let query = required_str(params, "query")?;
+                let space_ids = opt_ids(params, "spaceIds")?;
+                let limit = opt_i32(params, "limit")?.map(i64::from).unwrap_or(8);
+                let service = KnowledgeSearchService::new(self.knowledge, self.roles, self.tools);
+                let result = service
+                    .search(
+                        caller,
+                        &query,
+                        (!space_ids.is_empty()).then_some(space_ids),
+                        limit,
+                        None,
+                        name,
+                    )
+                    .await?;
+                Ok(search_result_json(&result))
             }
             _ => Err(unmapped(name)),
         }

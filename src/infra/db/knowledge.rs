@@ -5,8 +5,8 @@ use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use crate::domain::{
     KbAccess, KbChunkDraft, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery,
     KbDocumentSnippet, KbDocumentUpdate, KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel,
-    KbIngestJob, KbSpace, KbSpaceDraft, KbSpaceGrant, KbSpaceQuery, KbSpaceType, KbSummarySave,
-    KnowledgeRepository,
+    KbIngestJob, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbSpace, KbSpaceDraft, KbSpaceGrant,
+    KbSpaceQuery, KbSpaceType, KbSummarySave, KnowledgeRepository,
 };
 
 use super::PgStore;
@@ -251,6 +251,33 @@ impl From<JobRow> for KbIngestJob {
             last_error: row.last_error,
             created_at: row.created_at,
             updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct SearchHitRow {
+    space_id: i64,
+    folder_id: i64,
+    doc_id: i64,
+    chunk_id: i64,
+    title: String,
+    content: String,
+    seq: i32,
+    score: f64,
+}
+
+impl From<SearchHitRow> for KbSearchHit {
+    fn from(row: SearchHitRow) -> Self {
+        Self {
+            space_id: row.space_id,
+            folder_id: row.folder_id,
+            doc_id: row.doc_id,
+            chunk_id: row.chunk_id,
+            title: row.title,
+            content: row.content,
+            seq: row.seq,
+            score: row.score,
         }
     }
 }
@@ -1059,6 +1086,70 @@ impl KnowledgeRepository for PgStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(Into::into))
+    }
+
+    async fn search_chunks(
+        &self,
+        access: &KbAccess,
+        query: &KbSearchQuery,
+    ) -> anyhow::Result<Vec<KbSearchHit>> {
+        if query.terms.is_empty() || query.limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT s.id AS space_id, d.folder_id, d.id AS doc_id, c.id AS chunk_id,
+                    d.title, c.content, c.seq, sc.score
+             FROM kb_chunk c
+             JOIN kb_document d ON d.id = c.doc_id
+             JOIN kb_folder f ON f.id = d.folder_id AND f.deleted_at IS NULL
+             JOIN kb_space s ON s.id = c.space_id
+             CROSS JOIN LATERAL (
+                 SELECT COALESCE(SUM(
+                     (CASE WHEN d.title ILIKE '%' || term || '%' ESCAPE '\\' THEN 2.0 ELSE 0.0 END) +
+                     (CASE WHEN c.content ILIKE '%' || term || '%' ESCAPE '\\' THEN 3.0 ELSE 0.0 END)
+                 ), 0.0)::float8 AS score
+                 FROM unnest(",
+        );
+        qb.push_bind(query.terms.clone()).push(
+            "::text[]) AS term) sc
+             WHERE d.deleted_at IS NULL AND d.status = 2
+               AND s.deleted_at IS NULL AND sc.score > 0 AND (",
+        );
+        push_kb_scope(&mut qb, access, KbGrantLevel::Ask);
+        qb.push(")");
+        if let Some(space_ids) = &query.space_ids {
+            if space_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            qb.push(" AND s.id = ANY(")
+                .push_bind(space_ids.clone())
+                .push(")");
+        }
+        qb.push(" ORDER BY sc.score DESC, c.id DESC LIMIT ")
+            .push_bind(query.limit.clamp(1, 50));
+        let rows = qb
+            .build_query_as::<SearchHitRow>()
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn log_query(&self, entry: &KbQueryLogEntry) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO kb_query_log
+                (id, user_id, space_ids, query, hits, latency_ms, run_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(self.ids.next_id()?)
+        .bind(entry.user_id)
+        .bind(&entry.space_ids)
+        .bind(&entry.query)
+        .bind(entry.hits)
+        .bind(entry.latency_ms)
+        .bind(entry.run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn create_document(

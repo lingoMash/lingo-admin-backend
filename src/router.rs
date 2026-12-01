@@ -160,6 +160,7 @@ pub fn build(state: AppState) -> Router {
             post(api::knowledge::rebuild_folder_summary),
         )
         .route("/kb/ingest", post(api::knowledge::ingest))
+        .route("/kb/search", post(api::knowledge::search))
         .route(
             "/kb/spaces/{id}/documents/{doc_id}/reindex",
             post(api::knowledge::reindex_document),

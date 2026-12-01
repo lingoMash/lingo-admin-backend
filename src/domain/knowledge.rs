@@ -483,6 +483,55 @@ pub struct KbSummarySave {
     pub expected_version: Option<i32>,
 }
 
+/// 检索请求：词项由服务层切分，仓储层只负责 SQL 过滤与打分。
+#[derive(Debug, Clone)]
+pub struct KbSearchQuery {
+    /// 已归一化并转义的检索词项
+    pub terms: Vec<String>,
+    /// 限定空间；None 表示调用者全部可见空间
+    pub space_ids: Option<Vec<i64>>,
+    /// 返回条数上限
+    pub limit: i64,
+}
+
+/// 检索命中：仓储层原样返回，服务层生成片段、路径与引用。
+#[derive(Debug, Clone)]
+pub struct KbSearchHit {
+    /// 空间 id
+    pub space_id: i64,
+    /// 目录 id
+    pub folder_id: i64,
+    /// 文档 id
+    pub doc_id: i64,
+    /// 切片 id
+    pub chunk_id: i64,
+    /// 文档标题
+    pub title: String,
+    /// 切片正文
+    pub content: String,
+    /// 切片序号
+    pub seq: i32,
+    /// 关键词得分
+    pub score: f64,
+}
+
+/// 检索日志条目。
+#[derive(Debug, Clone)]
+pub struct KbQueryLogEntry {
+    /// 检索用户
+    pub user_id: i64,
+    /// 本次检索覆盖的空间 id
+    pub space_ids: Vec<i64>,
+    /// 查询文本
+    pub query: String,
+    /// 命中数
+    pub hits: i32,
+    /// 耗时毫秒
+    pub latency_ms: i64,
+    /// 关联 LLM run；可为空
+    pub run_id: Option<i64>,
+}
+
 /// 文档类型解析端口：v1 只注册 Markdown / TXT。
 pub trait KbParser: Send + Sync {
     /// 是否支持该文档类型。
@@ -542,6 +591,16 @@ pub trait KnowledgeRepository: Send + Sync {
 
     /// 按目录 id 查询（任务处理未知空间时使用）。
     async fn find_folder_by_id(&self, id: i64) -> anyhow::Result<Option<KbFolder>>;
+
+    /// 关键词检索切片：可见空间条件在 SQL 内下推，只返回已索引文档。
+    async fn search_chunks(
+        &self,
+        access: &KbAccess,
+        query: &KbSearchQuery,
+    ) -> anyhow::Result<Vec<KbSearchHit>>;
+
+    /// 写入检索日志；失败不阻断检索。
+    async fn log_query(&self, entry: &KbQueryLogEntry) -> anyhow::Result<()>;
 
     /// 同父目录下名称是否已存在。
     async fn folder_name_exists(
