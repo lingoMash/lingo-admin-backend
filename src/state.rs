@@ -7,8 +7,8 @@ use crate::crypto::Crypto;
 use crate::domain::llm::{ChatModel, ConversationRepository, MemoryRepository, RunRepository};
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
-    FinanceRepository, LogRepository, MenuRepository, PostRepository, PromptRepository,
-    RoleRepository, StorageRepository, ToolRepository, UserRepository,
+    FinanceRepository, KnowledgeRepository, LogRepository, MenuRepository, PostRepository,
+    PromptRepository, RoleRepository, StorageRepository, ToolRepository, UserRepository,
 };
 use crate::service::audit::AuditService;
 use crate::service::captcha::CaptchaBackgrounds;
@@ -54,6 +54,8 @@ pub struct Repositories {
     pub memories: Arc<dyn MemoryRepository>,
     /// 提示词仓储（主表、版本历史与评测报告）
     pub prompts: Arc<dyn PromptRepository>,
+    /// 知识库仓储（空间、目录、文档与空间授权）
+    pub knowledge: Arc<dyn KnowledgeRepository>,
 }
 
 /// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。

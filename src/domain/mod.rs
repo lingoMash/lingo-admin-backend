@@ -4,6 +4,7 @@ pub mod dept;
 pub mod dict;
 pub mod file;
 pub mod finance;
+pub mod knowledge;
 pub mod llm;
 pub mod menu;
 pub mod post;
@@ -28,6 +29,11 @@ pub use file::{
 pub use finance::{
     DeptFinanceReport, FINANCE_CATEGORIES, FinAccount, FinBudget, FinVoucher, FinVoucherPage,
     FinVoucherQuery, FinanceRepository,
+};
+pub use knowledge::{
+    KbAccess, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate,
+    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbSpace, KbSpaceDraft, KbSpaceGrant,
+    KbSpaceQuery, KbSpaceType, KnowledgeRepository,
 };
 pub use menu::{Menu, MenuInput, MenuRepository};
 pub use post::{Post, PostInput, PostRepository};

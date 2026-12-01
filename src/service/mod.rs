@@ -7,6 +7,7 @@ pub mod dept;
 pub mod dict;
 pub mod file;
 pub mod finance;
+pub mod knowledge;
 pub mod llm;
 pub mod menu;
 pub mod message;

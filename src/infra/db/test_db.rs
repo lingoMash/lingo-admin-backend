@@ -1,12 +1,13 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::utils::id::Snowflake;
 
-/// 测试用雪花节点分配：并行用例各取不同工作节点，避免同一毫秒生成相同 id。
-static NEXT_WORKER: AtomicU8 = AtomicU8::new(0);
+/// 测试用雪花节点分配：并行用例各取不同的 (worker, datacenter) 组合，
+/// 避免同一毫秒生成相同 id。32 × 32 个组合足以覆盖整个测试进程。
+static NEXT_NODE: AtomicU16 = AtomicU16::new(0);
 
 /// 默认提示词唯一索引属于全局资源：涉及默认项的用例用同一把锁串行。
 pub static DEFAULT_PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -30,10 +31,12 @@ pub async fn connect() -> Option<PgPool> {
     Some(pool)
 }
 
-/// 测试用雪花 id 生成器：每个用例分配独立工作节点，进程内单调。
+/// 测试用雪花 id 生成器：每个用例分配独立节点，进程内单调。
 pub fn snowflake() -> Arc<Snowflake> {
-    let worker = NEXT_WORKER.fetch_add(1, Ordering::Relaxed) % 32;
-    Arc::new(Snowflake::new(worker, 0).expect("测试雪花节点配置非法"))
+    let node = NEXT_NODE.fetch_add(1, Ordering::Relaxed);
+    let worker = (node % 32) as u8;
+    let datacenter = ((node / 32) % 32) as u8;
+    Arc::new(Snowflake::new(worker, datacenter).expect("测试雪花节点配置非法"))
 }
 
 /// 确保工具处于注册态；历史对账可能把同名工具停用。

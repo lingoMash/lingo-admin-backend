@@ -14,6 +14,7 @@ pub fn catalog() -> Vec<ToolSpec> {
     tools.extend(asset_tools());
     tools.extend(platform_tools());
     tools.extend(prompt_tools());
+    tools.extend(knowledge_tools());
     tools.extend(online_tools());
     tools.extend(util_tools());
     tools.extend(finance_tools());
@@ -994,6 +995,177 @@ fn prompt_tools() -> Vec<ToolSpec> {
     ]
 }
 
+/// 知识库工具：管理接口与对话检索分离。
+///
+/// `kb.ingest` 只面向接口，由前端确认后调用，不进入模型工具面；
+/// `kb.search` 同时面向接口与大模型，作为 L3 检索能力的稳定名称。
+fn knowledge_tools() -> Vec<ToolSpec> {
+    vec![
+        api_tool(
+            "kb.read",
+            "查看知识库空间、目录与文档（按调用者可见空间过滤）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "folderId": id_schema(),
+                    "docId": id_schema()
+                }
+            }),
+        ),
+        api_tool(
+            "kb.ask",
+            "在对话中检索知识库并返回引用（按调用者可见空间过滤）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "spaceIds": id_array_schema(),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+                },
+                "required": ["query"]
+            }),
+        ),
+        read_tool(
+            "kb.search",
+            "检索知识库切片并返回引用（按调用者可见空间过滤，引用可回链）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "spaceIds": id_array_schema(),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+                },
+                "required": ["query"]
+            }),
+        ),
+        api_tool(
+            "kb.doc.create",
+            "在知识库目录下新建文档记录（正文解析与索引由摄取任务完成）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "folderId": id_schema(),
+                    "title": {"type": "string"},
+                    "docType": {"type": "string"},
+                    "fileId": id_schema()
+                },
+                "required": ["spaceId", "folderId", "title", "docType"]
+            }),
+        ),
+        api_tool(
+            "kb.doc.update",
+            "更新知识库文档标题与所属目录",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "docId": id_schema(),
+                    "folderId": id_schema(),
+                    "title": {"type": "string"}
+                },
+                "required": ["spaceId", "docId", "folderId", "title"]
+            }),
+        ),
+        api_tool(
+            "kb.doc.delete",
+            "删除知识库文档并同步切片（需要空间管理等级）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "docId": id_schema()
+                },
+                "required": ["spaceId", "docId"]
+            }),
+        ),
+        api_tool(
+            "kb.folder.manage",
+            "新建 / 移动 / 重命名 / 删除知识库目录（需要空间管理等级）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "action": {"type": "string", "enum": ["create", "update", "delete"]},
+                    "folderId": id_schema(),
+                    "parentId": id_schema(),
+                    "name": {"type": "string"},
+                    "sort": {"type": "integer"}
+                },
+                "required": ["spaceId", "action"]
+            }),
+        ),
+        api_tool(
+            "kb.summary.edit",
+            "编辑目录概要（llm_wiki 只生成草稿，人工可编辑）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "folderId": id_schema(),
+                    "summary": {"type": "string"}
+                },
+                "required": ["spaceId", "folderId", "summary"]
+            }),
+        ),
+        api_tool(
+            "kb.ingest",
+            "上传文件并入库（前端确认后调用；不暴露给大模型，避免静默入库）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "folderId": id_schema(),
+                    "fileId": id_schema(),
+                    "title": {"type": "string"},
+                    "docType": {"type": "string"}
+                },
+                "required": ["spaceId", "folderId", "fileId"]
+            }),
+        ),
+        api_tool(
+            "kb.space.manage",
+            "新建部门 / 公司空间、编辑空间设置与删除空间",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "action": {"type": "string", "enum": ["create", "update", "status", "delete"]},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "spaceType": {"type": "string", "enum": ["personal", "department", "company"]},
+                    "deptId": id_schema(),
+                    "status": {"type": "integer", "enum": [1, 2]}
+                },
+                "required": ["action"]
+            }),
+        ),
+        api_tool(
+            "kb.grant.manage",
+            "查询 / 整体替换知识空间授权（四档累计，角色为唯一授权来源）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spaceId": id_schema(),
+                    "grants": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "roleId": id_schema(),
+                                "grantLevel": {"type": "integer", "enum": [1, 2, 3, 4]}
+                            },
+                            "required": ["roleId", "grantLevel"]
+                        }
+                    }
+                },
+                "required": ["spaceId"]
+            }),
+        ),
+    ]
+}
+
 /// 在线用户工具：仅面向接口，不暴露给大模型（含 IP / UA 等敏感信息）。
 fn online_tools() -> Vec<ToolSpec> {
     vec![
@@ -1254,6 +1426,35 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺少工具 {name}"));
             assert_eq!(tool.exposure, "api", "{name} 不应暴露给大模型");
         }
+    }
+
+    #[test]
+    fn knowledge_tools_keep_ingest_out_of_model_surface() {
+        let tools = catalog();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("缺少工具 {name}"))
+        };
+        for name in [
+            "kb.read",
+            "kb.ask",
+            "kb.search",
+            "kb.doc.create",
+            "kb.doc.update",
+            "kb.doc.delete",
+            "kb.folder.manage",
+            "kb.summary.edit",
+            "kb.ingest",
+            "kb.space.manage",
+            "kb.grant.manage",
+        ] {
+            assert!(!find(name).super_only, "{name} 应可经角色授权");
+        }
+        assert_eq!(find("kb.ingest").exposure, "api", "入库不得暴露给模型");
+        assert_eq!(find("kb.ask").exposure, "api", "对话检索入口只走接口");
+        assert_eq!(find("kb.search").exposure, "both", "检索能力供模型调用");
     }
 
     #[test]

@@ -271,6 +271,140 @@ impl SystemChannel {
         tx.commit().await?;
         Ok(inserted)
     }
+
+    /// 启动幂等引导：知识库目录、管理页与按钮。
+    ///
+    /// 结构与提示词菜单一致：目录 → 页面 → 按钮；按钮按工具名绑定，
+    /// 因此必须在工具对账之后调用，且不写入任何角色授权。
+    pub(crate) async fn ensure_kb_menus(&self) -> anyhow::Result<usize> {
+        const DIR: (&str, &str, &str, &str, i32) = (
+            "knowledge",
+            "知识库",
+            "/knowledge",
+            "icon-park-outline:book-one",
+            20,
+        );
+        const PAGE: (&str, &str, &str, &str, i32) = (
+            "knowledgeLibrary",
+            "知识库管理",
+            "/knowledge/library",
+            "/knowledge/index.vue",
+            1,
+        );
+        const BUTTONS: &[(&str, &str, &str)] = &[
+            ("kbRead", "查看知识库", "kb.read"),
+            ("kbAsk", "检索知识库", "kb.ask"),
+            ("kbDocCreate", "新建文档", "kb.doc.create"),
+            ("kbDocUpdate", "编辑文档", "kb.doc.update"),
+            ("kbDocDelete", "删除文档", "kb.doc.delete"),
+            ("kbFolderManage", "目录管理", "kb.folder.manage"),
+            ("kbSummaryEdit", "编辑目录概要", "kb.summary.edit"),
+            ("kbIngest", "上传入库", "kb.ingest"),
+            ("kbSpaceManage", "空间管理", "kb.space.manage"),
+            ("kbGrantManage", "授权管理", "kb.grant.manage"),
+        ];
+
+        let mut tx = self.pool.begin().await?;
+        let mut inserted = 0;
+
+        let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM sys_menu WHERE name = $1")
+            .bind(DIR.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let dir_id = match existing {
+            Some((id,)) => id,
+            None => {
+                let id = self.ids.next_id()?;
+                sqlx::query(
+                    "INSERT INTO sys_menu
+                        (id, pid, type, name, title, path, icon, sort, meta, status)
+                     VALUES ($1, NULL, 'dir', $2, $3, $4, $5, $6, '{}'::jsonb, 1)",
+                )
+                .bind(id)
+                .bind(DIR.0)
+                .bind(DIR.1)
+                .bind(DIR.2)
+                .bind(DIR.3)
+                .bind(DIR.4)
+                .execute(&mut *tx)
+                .await?;
+                inserted += 1;
+                id
+            }
+        };
+
+        let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM sys_menu WHERE name = $1")
+            .bind(PAGE.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let page_id = match existing {
+            Some((id,)) => id,
+            None => {
+                let id = self.ids.next_id()?;
+                sqlx::query(
+                    "INSERT INTO sys_menu
+                        (id, pid, type, name, title, path, component_path, sort, meta, status)
+                     VALUES ($1, $2, 'menu', $3, $4, $5, $6, $7, '{}'::jsonb, 1)",
+                )
+                .bind(id)
+                .bind(dir_id)
+                .bind(PAGE.0)
+                .bind(PAGE.1)
+                .bind(PAGE.2)
+                .bind(PAGE.3)
+                .bind(PAGE.4)
+                .execute(&mut *tx)
+                .await?;
+                inserted += 1;
+                id
+            }
+        };
+
+        for (index, (name, title, tool_name)) in BUTTONS.iter().enumerate() {
+            let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM sys_menu WHERE name = $1")
+                .bind(*name)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if exists.is_some() {
+                continue;
+            }
+            let tool: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM sys_tool WHERE name = $1 AND status = 'registered'")
+                    .bind(*tool_name)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((tool_id,)) = tool else {
+                tracing::warn!(tool = *tool_name, "知识库菜单按钮缺少对应工具，跳过");
+                continue;
+            };
+            let bound: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM sys_menu WHERE tool_id = $1")
+                    .bind(tool_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if bound.is_some() {
+                continue;
+            }
+            let id = self.ids.next_id()?;
+            sqlx::query(
+                "INSERT INTO sys_menu
+                    (id, pid, type, name, title, sort, tool_id, meta, status)
+                 VALUES ($1, $2, 'button', $3, $4, $5, $6, '{}'::jsonb, 1)",
+            )
+            .bind(id)
+            .bind(page_id)
+            .bind(*name)
+            .bind(*title)
+            .bind(i32::try_from(index).unwrap_or(0) + 1)
+            .bind(tool_id)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+
+        tx.commit().await?;
+        Ok(inserted)
+    }
 }
 
 #[cfg(test)]

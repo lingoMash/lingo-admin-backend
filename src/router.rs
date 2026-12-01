@@ -128,6 +128,43 @@ pub fn build(state: AppState) -> Router {
         .route("/system/prompts/{id}/rollback", post(api::prompt::rollback))
         .route("/system/prompts/{id}/eval", post(api::prompt::eval))
         .route("/system/prompts/{id}/evals", get(api::prompt::evals))
+        // 知识库（空间 / 目录 / 文档 / 四档空间授权）
+        .route(
+            "/kb/spaces",
+            get(api::knowledge::list_spaces).post(api::knowledge::create_space),
+        )
+        .route(
+            "/kb/spaces/{id}",
+            get(api::knowledge::get_space)
+                .put(api::knowledge::update_space)
+                .delete(api::knowledge::delete_space),
+        )
+        .route(
+            "/kb/spaces/{id}/status",
+            put(api::knowledge::set_space_status),
+        )
+        .route(
+            "/kb/spaces/{id}/folders",
+            get(api::knowledge::folder_tree).post(api::knowledge::create_folder),
+        )
+        .route(
+            "/kb/spaces/{id}/folders/{folder_id}",
+            put(api::knowledge::update_folder).delete(api::knowledge::delete_folder),
+        )
+        .route(
+            "/kb/spaces/{id}/documents",
+            get(api::knowledge::page_documents).post(api::knowledge::create_document),
+        )
+        .route(
+            "/kb/spaces/{id}/documents/{doc_id}",
+            get(api::knowledge::get_document)
+                .put(api::knowledge::update_document)
+                .delete(api::knowledge::delete_document),
+        )
+        .route(
+            "/kb/spaces/{id}/grants",
+            get(api::knowledge::list_grants).put(api::knowledge::replace_grants),
+        )
         // 文件管理（上传 / 列表 / 删除）与存储连接配置
         .route(
             "/system/files",

@@ -1,0 +1,733 @@
+//! 知识库服务：空间、目录、文档与四档空间授权。
+//!
+//! 边界：
+//! - 工具授权决定“能做什么”，空间等级决定“能在哪个空间做”，两者取交集；
+//! - 空间可见性与等级由仓储层 SQL 下推，业务层只做动作门槛判断；
+//! - 个人空间禁止授权；写 / 管理永远不是部门或公司基线。
+
+use crate::domain::{
+    KbAccess, KbDocument, KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentUpdate,
+    KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbSpace, KbSpaceDraft, KbSpaceGrant,
+    KbSpaceQuery, KbSpaceType, KnowledgeRepository, RoleRepository, ToolRepository,
+};
+use crate::error::AppError;
+use crate::service::access::{CallerContext, ensure_tool};
+
+/// 空间名称长度上限。
+const SPACE_NAME_MAX_CHARS: usize = 128;
+/// 目录名称长度上限。
+const FOLDER_NAME_MAX_CHARS: usize = 128;
+/// 文档标题长度上限。
+const DOCUMENT_TITLE_MAX_CHARS: usize = 256;
+/// 文档类型长度上限。
+const DOCUMENT_TYPE_MAX_CHARS: usize = 32;
+/// 空间描述长度上限。
+const SPACE_DESCRIPTION_MAX_CHARS: usize = 1000;
+/// 文档分页上限。
+const PAGE_SIZE_MAX: i64 = 100;
+
+/// 知识库管理服务依赖。
+pub struct KnowledgeService<'a> {
+    knowledge: &'a dyn KnowledgeRepository,
+    roles: &'a dyn RoleRepository,
+    tools: &'a dyn ToolRepository,
+}
+
+impl<'a> KnowledgeService<'a> {
+    /// 绑定知识库、角色与工具仓储。
+    pub fn new(
+        knowledge: &'a dyn KnowledgeRepository,
+        roles: &'a dyn RoleRepository,
+        tools: &'a dyn ToolRepository,
+    ) -> Self {
+        Self {
+            knowledge,
+            roles,
+            tools,
+        }
+    }
+
+    /// 构造 SQL 下推用的调用者身份：部门子树 + 有效角色。
+    async fn access(&self, caller: &CallerContext) -> Result<KbAccess, AppError> {
+        let roles = self.roles.roles_of_user(caller.user_id).await?;
+        Ok(KbAccess {
+            user_id: caller.user_id,
+            dept_ids: caller.dept_subtree.clone().unwrap_or_default(),
+            role_ids: roles.into_iter().map(|role| role.id).collect(),
+            is_super: caller.is_super,
+        })
+    }
+
+    /// 读取调用者可见空间并校验最低等级。
+    async fn space_at(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        level: KbGrantLevel,
+    ) -> Result<(KbSpace, KbAccess), AppError> {
+        let access = self.access(caller).await?;
+        let space = self
+            .knowledge
+            .find_space(&access, space_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("知识空间不存在或无权访问".into()))?;
+        if space.grant_level < level {
+            return Err(AppError::Forbidden(format!(
+                "需要知识空间「{}」的{}权限",
+                space.name,
+                level.label()
+            )));
+        }
+        Ok((space, access))
+    }
+
+    /// 空间列表：按调用者可见空间过滤。
+    pub async fn list_spaces(
+        &self,
+        caller: &CallerContext,
+        query: &KbSpaceQuery,
+    ) -> Result<Vec<KbSpace>, AppError> {
+        ensure_tool(caller, self.tools, "kb.read").await?;
+        let access = self.access(caller).await?;
+        Ok(self.knowledge.list_spaces(&access, query).await?)
+    }
+
+    /// 空间详情。
+    pub async fn get_space(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+    ) -> Result<KbSpace, AppError> {
+        ensure_tool(caller, self.tools, "kb.read").await?;
+        let (space, _) = self.space_at(caller, space_id, KbGrantLevel::Read).await?;
+        Ok(space)
+    }
+
+    /// 新建空间：个人库自助创建，部门 / 公司库需要空间管理工具。
+    pub async fn create_space(
+        &self,
+        caller: &CallerContext,
+        draft: &KbSpaceDraft,
+    ) -> Result<KbSpace, AppError> {
+        let name = normalize_name(draft.name.as_str(), "空间名称", SPACE_NAME_MAX_CHARS)?;
+        let description = normalize_optional(
+            draft.description.as_deref(),
+            "空间描述",
+            SPACE_DESCRIPTION_MAX_CHARS,
+        )?;
+        let (space_type, dept_id) = match draft.space_type {
+            KbSpaceType::Personal => {
+                ensure_tool(caller, self.tools, "kb.read").await?;
+                (KbSpaceType::Personal, None)
+            }
+            KbSpaceType::Department => {
+                ensure_tool(caller, self.tools, "kb.space.manage").await?;
+                let dept_id = draft
+                    .dept_id
+                    .ok_or_else(|| AppError::BadRequest("部门空间必须指定部门".into()))?;
+                if !caller.is_super && !in_dept_subtree(caller, dept_id) {
+                    return Err(AppError::Forbidden(
+                        "只能在本人部门及下级创建部门空间".into(),
+                    ));
+                }
+                (KbSpaceType::Department, Some(dept_id))
+            }
+            KbSpaceType::Company => {
+                ensure_tool(caller, self.tools, "kb.space.manage").await?;
+                (KbSpaceType::Company, None)
+            }
+        };
+        Ok(self
+            .knowledge
+            .create_space(
+                &KbSpaceDraft {
+                    name,
+                    description,
+                    space_type,
+                    dept_id,
+                },
+                caller.user_id,
+            )
+            .await?)
+    }
+
+    /// 编辑空间名称与描述。
+    pub async fn update_space(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<KbSpace, AppError> {
+        ensure_tool(caller, self.tools, "kb.space.manage").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        let name = normalize_name(name, "空间名称", SPACE_NAME_MAX_CHARS)?;
+        let description = normalize_optional(description, "空间描述", SPACE_DESCRIPTION_MAX_CHARS)?;
+        self.knowledge
+            .update_space(space_id, &name, description.as_deref(), caller.user_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("知识空间不存在".into()))
+    }
+
+    /// 启用 / 归档空间。
+    pub async fn set_space_status(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        status: i16,
+    ) -> Result<KbSpace, AppError> {
+        ensure_tool(caller, self.tools, "kb.space.manage").await?;
+        if status != 1 && status != 2 {
+            return Err(AppError::BadRequest(
+                "空间状态只能为 1（启用）或 2（归档）".into(),
+            ));
+        }
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        self.knowledge
+            .set_space_status(space_id, status, caller.user_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("知识空间不存在".into()))
+    }
+
+    /// 删除空间：同步软删目录、文档并清空授权。
+    pub async fn delete_space(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+    ) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "kb.space.manage").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        if !self
+            .knowledge
+            .delete_space(space_id, caller.user_id)
+            .await?
+        {
+            return Err(AppError::NotFound("知识空间不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 目录树。
+    pub async fn folder_tree(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+    ) -> Result<Vec<KbFolderNode>, AppError> {
+        ensure_tool(caller, self.tools, "kb.read").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Read).await?;
+        let folders = self.knowledge.list_folders(space_id).await?;
+        Ok(build_folder_tree(folders))
+    }
+
+    /// 新建目录。
+    pub async fn create_folder(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        parent_id: Option<i64>,
+        name: &str,
+        sort: i32,
+    ) -> Result<KbFolder, AppError> {
+        ensure_tool(caller, self.tools, "kb.folder.manage").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        let name = normalize_name(name, "目录名称", FOLDER_NAME_MAX_CHARS)?;
+        if let Some(parent_id) = parent_id
+            && self
+                .knowledge
+                .find_folder(space_id, parent_id)
+                .await?
+                .is_none()
+        {
+            return Err(AppError::BadRequest("父目录不存在".into()));
+        }
+        self.ensure_folder_name(space_id, parent_id, &name, None)
+            .await?;
+        Ok(self
+            .knowledge
+            .create_folder(
+                space_id,
+                &KbFolderDraft {
+                    parent_id,
+                    name,
+                    sort,
+                },
+                caller.user_id,
+            )
+            .await?)
+    }
+
+    /// 重命名 / 移动目录。
+    pub async fn update_folder(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        folder_id: i64,
+        parent_id: Option<i64>,
+        name: &str,
+        sort: i32,
+    ) -> Result<KbFolder, AppError> {
+        ensure_tool(caller, self.tools, "kb.folder.manage").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        let current = self
+            .knowledge
+            .find_folder(space_id, folder_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
+        let name = normalize_name(name, "目录名称", FOLDER_NAME_MAX_CHARS)?;
+        if let Some(parent_id) = parent_id {
+            let parent = self
+                .knowledge
+                .find_folder(space_id, parent_id)
+                .await?
+                .ok_or_else(|| AppError::BadRequest("父目录不存在".into()))?;
+            if parent_id == folder_id || parent.ancestors.contains(&format!("/{folder_id}/")) {
+                return Err(AppError::BadRequest("不能移动到自身或下级目录".into()));
+            }
+        }
+        if current.name != name || current.parent_id != parent_id {
+            self.ensure_folder_name(space_id, parent_id, &name, Some(folder_id))
+                .await?;
+        }
+        self.knowledge
+            .update_folder(
+                space_id,
+                folder_id,
+                &KbFolderUpdate {
+                    parent_id,
+                    name,
+                    sort,
+                },
+                caller.user_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound("目录不存在".into()))
+    }
+
+    /// 删除空目录：存在子目录或文档时拒绝。
+    pub async fn delete_folder(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        folder_id: i64,
+    ) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "kb.folder.manage").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        if self
+            .knowledge
+            .find_folder(space_id, folder_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::NotFound("目录不存在".into()));
+        }
+        if self
+            .knowledge
+            .count_child_folders(space_id, folder_id)
+            .await?
+            > 0
+        {
+            return Err(AppError::Conflict("目录下仍有子目录，不能删除".into()));
+        }
+        if self
+            .knowledge
+            .count_documents_in_folder(space_id, folder_id)
+            .await?
+            > 0
+        {
+            return Err(AppError::Conflict("目录下仍有文档，不能删除".into()));
+        }
+        if !self
+            .knowledge
+            .delete_folder(space_id, folder_id, caller.user_id)
+            .await?
+        {
+            return Err(AppError::NotFound("目录不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 文档分页。
+    pub async fn page_documents(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        mut query: KbDocumentQuery,
+    ) -> Result<KbDocumentPage, AppError> {
+        ensure_tool(caller, self.tools, "kb.read").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Read).await?;
+        normalize_page(&mut query);
+        if let Some(folder_id) = query.folder_id
+            && self
+                .knowledge
+                .find_folder(space_id, folder_id)
+                .await?
+                .is_none()
+        {
+            return Err(AppError::NotFound("目录不存在".into()));
+        }
+        Ok(self.knowledge.page_documents(space_id, &query).await?)
+    }
+
+    /// 文档详情。
+    pub async fn get_document(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        document_id: i64,
+    ) -> Result<KbDocument, AppError> {
+        ensure_tool(caller, self.tools, "kb.read").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Read).await?;
+        self.knowledge
+            .find_document(space_id, document_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文档不存在".into()))
+    }
+
+    /// 新建文档记录；正文解析与索引由 L2 摄取任务完成。
+    pub async fn create_document(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        draft: &KbDocumentDraft,
+    ) -> Result<KbDocument, AppError> {
+        ensure_tool(caller, self.tools, "kb.doc.create").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Write).await?;
+        let title = normalize_name(draft.title.as_str(), "文档标题", DOCUMENT_TITLE_MAX_CHARS)?;
+        let doc_type =
+            normalize_name(draft.doc_type.as_str(), "文档类型", DOCUMENT_TYPE_MAX_CHARS)?;
+        if self
+            .knowledge
+            .find_folder(space_id, draft.folder_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::BadRequest("目录不存在".into()));
+        }
+        let source_type = draft.source_type.trim();
+        let source_type = if source_type.is_empty() {
+            "upload".to_string()
+        } else {
+            source_type.to_string()
+        };
+        Ok(self
+            .knowledge
+            .create_document(
+                space_id,
+                &KbDocumentDraft {
+                    folder_id: draft.folder_id,
+                    title,
+                    doc_type,
+                    file_id: draft.file_id,
+                    source_type,
+                },
+                caller.user_id,
+            )
+            .await?)
+    }
+
+    /// 更新文档标题与所属目录。
+    pub async fn update_document(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        document_id: i64,
+        folder_id: i64,
+        title: &str,
+    ) -> Result<KbDocument, AppError> {
+        ensure_tool(caller, self.tools, "kb.doc.update").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Write).await?;
+        let title = normalize_name(title, "文档标题", DOCUMENT_TITLE_MAX_CHARS)?;
+        if self
+            .knowledge
+            .find_document(space_id, document_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::NotFound("文档不存在".into()));
+        }
+        if self
+            .knowledge
+            .find_folder(space_id, folder_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::BadRequest("目录不存在".into()));
+        }
+        self.knowledge
+            .update_document(
+                space_id,
+                document_id,
+                &KbDocumentUpdate { folder_id, title },
+                caller.user_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound("文档不存在".into()))
+    }
+
+    /// 删除文档：同步删除切片并回写目录计数。
+    pub async fn delete_document(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        document_id: i64,
+    ) -> Result<(), AppError> {
+        ensure_tool(caller, self.tools, "kb.doc.delete").await?;
+        self.space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        if !self
+            .knowledge
+            .delete_document(space_id, document_id, caller.user_id)
+            .await?
+        {
+            return Err(AppError::NotFound("文档不存在".into()));
+        }
+        Ok(())
+    }
+
+    /// 空间授权列表。
+    pub async fn list_grants(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+    ) -> Result<Vec<KbSpaceGrant>, AppError> {
+        ensure_tool(caller, self.tools, "kb.grant.manage").await?;
+        let (space, _) = self
+            .space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        if space.space_type == KbSpaceType::Personal {
+            return Err(AppError::BadRequest("个人空间不允许授权".into()));
+        }
+        Ok(self.knowledge.list_grants(space_id).await?)
+    }
+
+    /// 整体替换空间授权：不能授予高于自身的等级，目标角色必须具备对应工具。
+    pub async fn replace_grants(
+        &self,
+        caller: &CallerContext,
+        space_id: i64,
+        grants: &[(i64, i16)],
+    ) -> Result<Vec<KbSpaceGrant>, AppError> {
+        ensure_tool(caller, self.tools, "kb.grant.manage").await?;
+        let (space, _) = self
+            .space_at(caller, space_id, KbGrantLevel::Manage)
+            .await?;
+        if space.space_type == KbSpaceType::Personal {
+            return Err(AppError::BadRequest("个人空间不允许授权".into()));
+        }
+
+        let mut normalized: Vec<(i64, i16)> = Vec::with_capacity(grants.len());
+        let registered = self.tools.list_registered().await?;
+        for (role_id, level) in grants {
+            let level = KbGrantLevel::from_i16(*level)
+                .ok_or_else(|| AppError::BadRequest("授权等级只能为 1..4".into()))?;
+            if level > space.grant_level {
+                return Err(AppError::Forbidden(format!(
+                    "不能授予高于自身的{}等级",
+                    space.grant_level.label()
+                )));
+            }
+            if normalized.iter().any(|(existing, _)| existing == role_id) {
+                return Err(AppError::BadRequest("同一角色只能授权一次".into()));
+            }
+            let role = self
+                .roles
+                .find(*role_id)
+                .await?
+                .ok_or_else(|| AppError::BadRequest(format!("角色 {role_id} 不存在")))?;
+            if role.status != 1 {
+                return Err(AppError::BadRequest(format!(
+                    "角色「{}」已停用，不能授权",
+                    role.name
+                )));
+            }
+            let role_tools = self.roles.grants(*role_id).await?.tool_ids;
+            for tool_name in level.required_tools() {
+                let tool = registered
+                    .iter()
+                    .find(|tool| tool.name == *tool_name)
+                    .ok_or_else(|| {
+                        AppError::BadRequest(format!("工具 {tool_name} 尚未注册，无法授权"))
+                    })?;
+                if !role_tools.contains(&tool.id) {
+                    return Err(AppError::BadRequest(format!(
+                        "角色「{}」缺少工具 {tool_name}，不能授予{}等级",
+                        role.name,
+                        level.label()
+                    )));
+                }
+            }
+            normalized.push((*role_id, level.as_i16()));
+        }
+        Ok(self
+            .knowledge
+            .replace_grants(space_id, &normalized, caller.user_id)
+            .await?)
+    }
+
+    /// 同父目录下名称唯一。
+    async fn ensure_folder_name(
+        &self,
+        space_id: i64,
+        parent_id: Option<i64>,
+        name: &str,
+        exclude_id: Option<i64>,
+    ) -> Result<(), AppError> {
+        if self
+            .knowledge
+            .folder_name_exists(space_id, parent_id, name, exclude_id)
+            .await?
+        {
+            return Err(AppError::Conflict(format!("同级目录已存在「{name}」")));
+        }
+        Ok(())
+    }
+}
+
+/// 目录树节点。
+#[derive(Debug, Clone)]
+pub struct KbFolderNode {
+    /// 目录
+    pub folder: KbFolder,
+    /// 子目录
+    pub children: Vec<KbFolderNode>,
+}
+
+/// 把平铺目录组装为树；父目录缺失的孤儿节点按根节点展示。
+pub fn build_folder_tree(folders: Vec<KbFolder>) -> Vec<KbFolderNode> {
+    fn take_children(parent: Option<i64>, slots: &mut [Option<KbFolder>]) -> Vec<KbFolderNode> {
+        let mut nodes = Vec::new();
+        let mut index = 0;
+        while index < slots.len() {
+            let matched = slots[index]
+                .as_ref()
+                .map(|folder| folder.parent_id == parent)
+                .unwrap_or(false);
+            if matched {
+                let folder = slots[index].take().expect("已判定存在");
+                let children = take_children(Some(folder.id), slots);
+                nodes.push(KbFolderNode { folder, children });
+            }
+            index += 1;
+        }
+        nodes
+    }
+
+    let mut slots: Vec<Option<KbFolder>> = folders.into_iter().map(Some).collect();
+    let mut roots = take_children(None, &mut slots);
+    roots.extend(slots.into_iter().flatten().map(|folder| KbFolderNode {
+        folder,
+        children: Vec::new(),
+    }));
+    roots
+}
+
+/// 名称归一化：去空白、非空、限长。
+fn normalize_name(value: &str, label: &str, max: usize) -> Result<String, AppError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(AppError::BadRequest(format!("{label}不能为空")));
+    }
+    if value.chars().count() > max {
+        return Err(AppError::BadRequest(format!(
+            "{label}长度不能超过 {max} 个字符"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+/// 可选文本归一化：空白视为 None，限长。
+fn normalize_optional(
+    value: Option<&str>,
+    label: &str,
+    max: usize,
+) -> Result<Option<String>, AppError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().count() > max {
+        return Err(AppError::BadRequest(format!(
+            "{label}长度不能超过 {max} 个字符"
+        )));
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// 分页参数归一化：页号至少 1，每页 1..=100。
+fn normalize_page(query: &mut KbDocumentQuery) {
+    query.page = query.page.max(1);
+    query.page_size = query.page_size.clamp(1, PAGE_SIZE_MAX);
+}
+
+/// 部门是否在调用者管理范围内。
+fn in_dept_subtree(caller: &CallerContext, dept_id: i64) -> bool {
+    match &caller.dept_subtree {
+        None => true,
+        Some(ids) => ids.contains(&dept_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn folder(id: i64, parent_id: Option<i64>, name: &str) -> KbFolder {
+        KbFolder {
+            id,
+            space_id: 1,
+            parent_id,
+            name: name.to_string(),
+            ancestors: String::new(),
+            summary: None,
+            summary_status: 0,
+            summary_version: 0,
+            doc_count: 0,
+            sort: 0,
+            created_by: 1,
+            created_at: Utc::now(),
+            updated_by: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn builds_folder_tree_and_keeps_orphans_as_roots() {
+        let tree = build_folder_tree(vec![
+            folder(1, None, "根"),
+            folder(2, Some(1), "子目录"),
+            folder(3, Some(2), "孙目录"),
+            folder(4, Some(99), "孤儿"),
+        ]);
+        assert_eq!(tree.len(), 2, "根节点 + 孤儿节点");
+        assert_eq!(tree[0].folder.id, 1);
+        assert_eq!(tree[0].children[0].folder.id, 2);
+        assert_eq!(tree[0].children[0].children[0].folder.id, 3);
+        assert_eq!(tree[1].folder.id, 4);
+    }
+
+    #[test]
+    fn normalizes_names_and_pages() {
+        assert_eq!(
+            normalize_name("  售后手册  ", "目录名称", 8).unwrap(),
+            "售后手册"
+        );
+        assert!(normalize_name("   ", "目录名称", 8).is_err());
+        assert!(normalize_name("超过长度上限", "目录名称", 3).is_err());
+
+        let mut query = KbDocumentQuery {
+            page: 0,
+            page_size: 1000,
+            ..KbDocumentQuery::default()
+        };
+        normalize_page(&mut query);
+        assert_eq!(query.page, 1);
+        assert_eq!(query.page_size, PAGE_SIZE_MAX);
+    }
+}

@@ -44,6 +44,17 @@ pub async fn ensure_prompt_menus(system: &SystemChannel) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动引导：知识库目录、管理页与按钮，幂等且不产生授权。
+///
+/// 必须在 [`reconcile_tools`] 之后调用：按钮按工具名绑定，工具未登记时会跳过。
+pub async fn ensure_kb_menus(system: &SystemChannel) -> anyhow::Result<()> {
+    let inserted = system.ensure_kb_menus().await?;
+    if inserted > 0 {
+        tracing::info!(inserted, "已补充知识库菜单与按钮（未产生授权）");
+    }
+    Ok(())
+}
+
 /// 启动引导：首次运行时创建超级管理员，避免把密码哈希写进 SQL。
 pub async fn run(
     users: &dyn UserRepository,
