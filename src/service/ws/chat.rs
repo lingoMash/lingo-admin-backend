@@ -26,6 +26,7 @@ use crate::domain::llm::{
     MessageAttachment, ModelError, ModelErrorKind, NewRun, Role,
 };
 use crate::service::access::{AccessService, CallerContext, ensure_tool};
+use crate::service::llm::agent::resolve_agent_for_run;
 use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::chat as llm_chat;
 use crate::service::llm::conversation::ConversationService;
@@ -309,6 +310,7 @@ impl ChatSession {
         conversation_id: Option<i64>,
         content: String,
         attachments: Vec<AttachmentRefPayload>,
+        agent_id: Option<i64>,
     ) {
         self.reap_finished();
 
@@ -387,7 +389,7 @@ impl ChatSession {
         let limits = llm_chat::run_limits(&self.state.config.llm);
         let worker_id = format!("ws-{}", self.user_id);
         let lease_seconds = self.state.config.llm.worker.lease_seconds;
-        // 提示词：岗位提示词优先，其次全局默认；run 固化版本锚点，worker 恢复不漂移
+        // Agent：消息指定 > 会话默认 > 全局 default；未配置 default 时走旧提示词路径
         let runtime = PromptRuntime::new(
             self.state.repos.prompts.as_ref(),
             self.state.repos.users.as_ref(),
@@ -395,11 +397,46 @@ impl ChatSession {
             self.state.repos.posts.as_ref(),
             &self.state.config.llm.system_prompt,
         );
-        let rendered = match runtime.resolve_for_user(self.user_id).await {
-            Ok(rendered) => rendered,
+        let agent_context = match resolve_agent_for_run(
+            self.state.repos.agents.as_ref(),
+            &runtime,
+            agent_id,
+            conversation.agent_id,
+            self.user_id,
+        )
+        .await
+        {
+            Ok(context) => context,
             Err(error) => {
-                tracing::warn!(error = %error, user_id = self.user_id, "提示词渲染失败，回退配置");
-                runtime.fallback()
+                tracing::warn!(%error, user_id = self.user_id, ?agent_id, "Agent 解析失败");
+                self.fail(&request_id, "agent_unavailable", &error.to_string());
+                return;
+            }
+        };
+        let (rendered, agent_snapshot) = match agent_context {
+            Some(context) => {
+                if conversation.agent_id.is_none()
+                    && let Err(error) = self
+                        .state
+                        .repos
+                        .conversations
+                        .set_agent(conversation.id, Some(context.agent_id))
+                        .await
+                {
+                    tracing::warn!(%error, conversation_id = conversation.id, "会话默认 Agent 写入失败");
+                }
+                let snapshot = context.snapshot.clone();
+                (context.rendered, Some(snapshot))
+            }
+            None => {
+                let rendered = match runtime.resolve_for_user(self.user_id).await {
+                    Ok(rendered) => rendered,
+                    Err(error) => {
+                        tracing::warn!(error = %error, user_id = self.user_id, "提示词渲染失败，回退配置");
+                        runtime.fallback()
+                    }
+                };
+                (rendered, None)
             }
         };
         let run_record = match self
@@ -416,6 +453,8 @@ impl ChatSession {
                     max_attempts: self.state.config.llm.worker.max_attempts,
                     deadline_at: None,
                     prompt_version_id: rendered.version_id,
+                    agent_id: agent_snapshot.as_ref().map(|agent| agent.agent_id),
+                    agent_version_id: agent_snapshot.as_ref().map(|agent| agent.agent_version_id),
                 },
                 &worker_id,
                 lease_seconds,
@@ -458,6 +497,7 @@ impl ChatSession {
             worker_id,
             lease_seconds,
             rendered_prompt: Some(rendered),
+            agent: agent_snapshot,
         });
         let semaphore = self.state.llm_semaphore.clone();
         let handle = tokio::spawn(async move {

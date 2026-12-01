@@ -127,6 +127,8 @@ pub struct RunJob {
     pub working_state_enabled: bool,
     /// 最近一次失败原因；用于工作记忆
     pub last_error: Option<String>,
+    /// Agent 版本指定的模型名；为空使用适配器默认
+    pub model_name: Option<String>,
     /// 采样温度
     pub temperature: Option<f64>,
     /// 最大输出 token
@@ -341,7 +343,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 };
                 let mut context_meta = built.meta;
                 let request = ChatRequest {
-                    model: None,
+                    model: job.model_name.clone(),
                     system: built.system,
                     messages: built.messages,
                     tools: exposed,
@@ -1025,6 +1027,8 @@ mod tests {
                 last_error: None,
                 attempt: 1,
                 prompt_version_id: None,
+                agent_id: None,
+                agent_version_id: None,
             }))
         }
 
@@ -1151,6 +1155,7 @@ mod tests {
             prompt_version: None,
             working_state_enabled: true,
             last_error: None,
+            model_name: None,
             temperature: None,
             max_tokens: None,
             trace_id: None,

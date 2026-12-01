@@ -5,6 +5,7 @@ pub mod dict;
 pub mod file;
 pub mod finance;
 pub mod knowledge;
+pub mod llm_agent;
 pub mod llm_conversation;
 pub mod llm_memory;
 pub mod llm_run;
@@ -78,6 +79,7 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     // 存量库增量补齐：快照之后建表，空库与既有库走同一路径
     finance::ensure_schema(pool).await?;
     knowledge::ensure_schema(pool).await?;
+    llm_agent::ensure_schema(pool).await?;
     Ok(())
 }
 

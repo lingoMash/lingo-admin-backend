@@ -15,6 +15,7 @@ pub fn catalog() -> Vec<ToolSpec> {
     tools.extend(platform_tools());
     tools.extend(prompt_tools());
     tools.extend(knowledge_tools());
+    tools.extend(agent_tools());
     tools.extend(online_tools());
     tools.extend(util_tools());
     tools.extend(finance_tools());
@@ -1166,6 +1167,60 @@ fn knowledge_tools() -> Vec<ToolSpec> {
     ]
 }
 
+/// Agent 管理工具：仅面向管理接口，避免模型改写自身版本配置。
+fn agent_tools() -> Vec<ToolSpec> {
+    vec![
+        api_tool(
+            "agent.read",
+            "查询 Agent 清单、版本历史与当前发布版本",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema()
+                }
+            }),
+        ),
+        api_tool(
+            "agent.edit",
+            "创建 Agent 与草稿版本（不改变当前发布版本）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "code": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "promptVersionId": id_schema(),
+                    "toolWhitelist": {"type": "array", "items": {"type": "string"}},
+                    "kbSpaceIds": id_array_schema(),
+                    "modelConfig": {"type": "object"}
+                }
+            }),
+        ),
+        api_tool(
+            "agent.publish",
+            "发布 Agent 草稿版本或回滚到历史版本（复制为新版本号后发布）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "versionId": id_schema()
+                },
+                "required": ["id"]
+            }),
+        ),
+        api_tool(
+            "agent.disable",
+            "停用 Agent：阻止新 run，在途 run 继续",
+            json!({
+                "type": "object",
+                "properties": {"id": id_schema()},
+                "required": ["id"]
+            }),
+        ),
+    ]
+}
+
 /// 在线用户工具：仅面向接口，不暴露给大模型（含 IP / UA 等敏感信息）。
 fn online_tools() -> Vec<ToolSpec> {
     vec![
@@ -1420,6 +1475,18 @@ mod tests {
             "prompt.preview",
             "prompt.eval",
         ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("缺少工具 {name}"));
+            assert_eq!(tool.exposure, "api", "{name} 不应暴露给大模型");
+        }
+    }
+
+    #[test]
+    fn agent_tools_are_api_only() {
+        let tools = catalog();
+        for name in ["agent.read", "agent.edit", "agent.publish", "agent.disable"] {
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == name)

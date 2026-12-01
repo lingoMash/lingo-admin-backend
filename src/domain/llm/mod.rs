@@ -10,6 +10,7 @@
 // 对外契约在 L3.2 接线前，部分条目仓内暂无调用方；重导出即为公开面，不按未使用处理。
 #![allow(unused_imports)]
 
+mod agent;
 mod conversation;
 mod intent;
 mod memory;
@@ -20,6 +21,10 @@ mod run;
 mod run_repo;
 mod tool;
 
+pub use agent::{
+    Agent, AgentDraft, AgentRepository, AgentStatus, AgentVersion, AgentVersionDraft,
+    AgentVersionSnapshot, AgentVersionStatus, DEFAULT_AGENT_CODE, LLM_WIKI_AGENT_CODE,
+};
 pub use conversation::{
     Conversation, ConversationMessage, DEFAULT_CONVERSATION_TITLE, MAX_ATTACHMENT_NAME_CHARS,
     MAX_TITLE_CHARS, MessageAttachment,

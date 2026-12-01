@@ -4,6 +4,7 @@
 //! 依赖方向：`service::ws` → `service::llm` → `domain::llm`；
 //! runner 只产出 [`runner::RunEvent`]，由传输层决定如何下发。
 
+pub mod agent;
 pub mod assembly;
 pub mod chat;
 pub mod context;

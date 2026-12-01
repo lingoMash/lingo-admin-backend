@@ -26,6 +26,7 @@ use crate::error::AppError;
 use crate::service::access::CallerContext;
 use crate::service::audit::AuditService;
 use crate::service::file::StoragePolicy;
+use crate::service::knowledge_search::NO_ANSWER_MESSAGE;
 use crate::service::llm::memory::{MEMORY_SAVE_TOOL, MemoryInput, MemoryWriter, save_tool_def};
 use crate::service::llm::policy::ToolLimits;
 use crate::service::tool_gateway::ToolGateway;
@@ -41,6 +42,89 @@ pub trait ToolInvoker: Send + Sync {
         name: &str,
         params: &Value,
     ) -> Result<Value, AppError>;
+}
+
+/// Agent 知识空间收窄器：只改写 `kb.search` / `kb.ask` 的 `spaceIds`。
+///
+/// 调用者可见空间仍由检索 SQL 下推；这里叠加 Agent 版本的范围，二者取交集。
+pub struct KbScopedInvoker {
+    inner: Arc<dyn ToolInvoker>,
+    space_ids: Vec<i64>,
+}
+
+impl KbScopedInvoker {
+    /// 绑定内层执行器与 Agent 允许的空间集合。
+    pub fn new(inner: Arc<dyn ToolInvoker>, space_ids: Vec<i64>) -> Self {
+        Self { inner, space_ids }
+    }
+}
+
+#[async_trait]
+impl ToolInvoker for KbScopedInvoker {
+    async fn invoke(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        params: &Value,
+    ) -> Result<Value, AppError> {
+        if !matches!(name, "kb.search" | "kb.ask") {
+            return self.inner.invoke(caller, name, params).await;
+        }
+        let requested = requested_space_ids(params)?;
+        let allowed: Vec<i64> = match requested {
+            None => self.space_ids.clone(),
+            Some(ids) => ids
+                .into_iter()
+                .filter(|id| self.space_ids.contains(id))
+                .collect(),
+        };
+        if allowed.is_empty() {
+            return Ok(json!({
+                "query": "",
+                "hits": [],
+                "noAnswer": true,
+                "message": NO_ANSWER_MESSAGE,
+            }));
+        }
+        let mut narrowed = params.clone();
+        if !narrowed.is_object() {
+            narrowed = json!({});
+        }
+        if let Value::Object(map) = &mut narrowed {
+            map.insert(
+                "spaceIds".to_string(),
+                json!(allowed.iter().map(|id| id.to_string()).collect::<Vec<_>>()),
+            );
+        }
+        self.inner.invoke(caller, name, &narrowed).await
+    }
+}
+
+/// 解析模型传入的 spaceIds；缺省 / null / 空数组表示未限定。
+fn requested_space_ids(params: &Value) -> Result<Option<Vec<i64>>, AppError> {
+    let Some(value) = params.get("spaceIds") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(items) = value.as_array() else {
+        return Err(AppError::BadRequest("spaceIds 必须是数组".into()));
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let id = match item {
+            Value::Number(number) => number.as_i64(),
+            Value::String(text) => text.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| AppError::BadRequest("spaceIds 元素必须是雪花 id".into()))?;
+        ids.push(id);
+    }
+    Ok(Some(ids))
 }
 
 /// 网关执行器：每次调用构造 `ToolGateway`，复用其授权、校验、数据范围与审计。
@@ -213,6 +297,14 @@ impl ToolBridge {
     pub fn with_whitelist(mut self, whitelist: Option<Vec<String>>) -> Self {
         self.whitelist = whitelist;
         self
+    }
+
+    /// 白名单是否允许指定工具名：None 放行全部，Some([]) 全部拒绝。
+    fn whitelist_allows(&self, name: &str) -> bool {
+        match self.whitelist.as_deref() {
+            None => true,
+            Some(entries) => entries.iter().any(|entry| matches_whitelist(entry, name)),
+        }
     }
 
     /// 启用目录 → 检索 → 详情三级披露。
@@ -500,7 +592,7 @@ impl ToolPort for ToolBridge {
         } else {
             candidates.clone()
         };
-        if self.memory.is_some() {
+        if self.memory.is_some() && self.whitelist_allows(MEMORY_SAVE_TOOL) {
             defs.push(save_tool_def());
         }
         // 工具 schema 参与 system 前缀缓存：固定按名称排序，避免库返回顺序变化
@@ -1385,5 +1477,76 @@ mod tests {
             .await;
         assert!(results[0].output.contains("content 不能为空"));
         assert!(memory.saved.lock().unwrap().is_empty());
+    }
+
+    /// 参数记录桩：用于断言知识空间收窄器改写后的入参。
+    #[derive(Default)]
+    struct ParamInvoker {
+        params: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl ToolInvoker for ParamInvoker {
+        async fn invoke(
+            &self,
+            _caller: &CallerContext,
+            _name: &str,
+            params: &Value,
+        ) -> Result<Value, AppError> {
+            self.params.lock().unwrap().push(params.clone());
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn any_caller() -> CallerContext {
+        CallerContext {
+            user_id: 1,
+            dept_id: Some(1),
+            is_super: false,
+            scope: crate::domain::ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        }
+    }
+
+    #[tokio::test]
+    async fn kb_scoped_invoker_narrows_and_intersects_space_ids() {
+        let inner = Arc::new(ParamInvoker::default());
+        let scoped = KbScopedInvoker::new(inner.clone(), vec![1, 2]);
+        let caller = any_caller();
+
+        scoped
+            .invoke(&caller, "kb.search", &json!({ "query": "主板" }))
+            .await
+            .unwrap();
+        scoped
+            .invoke(
+                &caller,
+                "kb.search",
+                &json!({ "query": "主板", "spaceIds": [2, 3] }),
+            )
+            .await
+            .unwrap();
+        let blocked = scoped
+            .invoke(
+                &caller,
+                "kb.search",
+                &json!({ "query": "主板", "spaceIds": [3] }),
+            )
+            .await
+            .unwrap();
+        scoped
+            .invoke(&caller, "user.list", &json!({ "page": 1 }))
+            .await
+            .unwrap();
+
+        let params = inner.params.lock().unwrap().clone();
+        assert_eq!(params[0]["spaceIds"], json!(["1", "2"]));
+        assert_eq!(params[1]["spaceIds"], json!(["2"]));
+        assert_eq!(blocked["noAnswer"], true, "交集为空直接返回无答案");
+        assert!(
+            params[2].get("spaceIds").is_none(),
+            "非知识库工具不改写入参"
+        );
     }
 }

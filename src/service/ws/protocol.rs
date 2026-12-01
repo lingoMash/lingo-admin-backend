@@ -246,6 +246,12 @@ pub struct ChatMessagePayload {
     pub content: String,
     /// 本次消息携带的附件：名称 / 类型 / 大小由服务端按文件记录补全
     pub attachments: Vec<AttachmentRefPayload>,
+    /// 指定 Agent；缺省使用会话默认或全局 default
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::id_json::deserialize_opt_id"
+    )]
+    pub agent_id: Option<i64>,
 }
 
 /// 上行附件引用：只传文件 id 与可选展示路径。

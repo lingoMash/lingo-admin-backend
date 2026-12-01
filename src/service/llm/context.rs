@@ -445,6 +445,7 @@ mod tests {
         async fn create(&self, _user_id: i64, title: &str) -> anyhow::Result<Conversation> {
             Ok(Conversation {
                 id: 1,
+                agent_id: None,
                 title: title.to_string(),
                 last_message_at: Utc::now(),
             })

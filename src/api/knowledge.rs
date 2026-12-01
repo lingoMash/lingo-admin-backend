@@ -570,6 +570,8 @@ fn space_json(space: &KbSpace) -> Value {
         "status": space.status,
         "grantLevel": space.grant_level.as_i16(),
         "grantLevelName": space.grant_level.as_str(),
+        "createdBy": id_json::id_text(space.created_by),
+        "updatedBy": id_json::opt_id_text(space.updated_by),
         "createdAt": unix_millis(space.created_at),
         "updatedAt": unix_millis(space.updated_at),
     })

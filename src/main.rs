@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         memories: store.clone(),
         prompts: store.clone(),
         knowledge: store.clone(),
+        agents: store.clone(),
     });
     bootstrap::run(
         repos.users.as_ref(),
@@ -86,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
     bootstrap::reconcile_tools(&system, &service::tool_catalog::catalog()).await?;
     bootstrap::ensure_prompt_menus(&system).await?;
     bootstrap::ensure_kb_menus(&system).await?;
+    bootstrap::ensure_agents(repos.agents.as_ref(), repos.prompts.as_ref()).await?;
     let audit = Arc::new(AuditService::new(system));
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));

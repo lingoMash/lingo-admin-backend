@@ -241,6 +241,22 @@ pub fn build(state: AppState) -> Router {
         // LLM 模型调用（状态 / 在线测试，仅超级管理员）
         .route("/system/llm/status", get(api::llm::status))
         .route("/system/llm/test", post(api::llm::test))
+        // Agent 版本管理
+        .route(
+            "/llm/agents",
+            get(api::agent::list).post(api::agent::create),
+        )
+        .route("/llm/agents/{id}", get(api::agent::get))
+        .route(
+            "/llm/agents/{id}/versions",
+            get(api::agent::versions).post(api::agent::create_version),
+        )
+        .route(
+            "/llm/agents/{id}/versions/{vid}/publish",
+            post(api::agent::publish),
+        )
+        .route("/llm/agents/{id}/rollback", post(api::agent::rollback))
+        .route("/llm/agents/{id}/disable", post(api::agent::disable))
         // 聊天附件签名链接刷新（按调用者范围签发）
         .route("/llm/attachments/links", post(api::llm::attachment_links))
         // 消息推送（独立功能：可选用户、在线概览、系统通知下发）

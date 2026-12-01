@@ -377,6 +377,7 @@ async fn handle_chat(
                     payload.conversation_id,
                     payload.content,
                     payload.attachments,
+                    payload.agent_id,
                 )
                 .await;
             Ok(())

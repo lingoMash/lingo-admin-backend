@@ -55,6 +55,10 @@ pub struct RunRecord {
     pub attempt: u32,
     /// 固定的提示词版本（sys_prompt_history.id）；为空表示使用配置兜底
     pub prompt_version_id: Option<i64>,
+    /// 固定的 Agent id；旧 run 为空
+    pub agent_id: Option<i64>,
+    /// 固定的 Agent 版本 id；旧 run 为空
+    pub agent_version_id: Option<i64>,
 }
 
 impl RunRecord {
@@ -105,6 +109,10 @@ pub struct NewRun {
     pub deadline_at: Option<DateTime<Utc>>,
     /// 固定的提示词版本（sys_prompt_history.id）；为空表示使用配置兜底
     pub prompt_version_id: Option<i64>,
+    /// 固定的 Agent id；为空表示旧路径
+    pub agent_id: Option<i64>,
+    /// 固定的 Agent 版本 id；为空表示旧路径
+    pub agent_version_id: Option<i64>,
 }
 
 /// 待写入的步骤：序号与计数由仓储在同一事务内分配。
@@ -219,6 +227,9 @@ impl StepInput {
 }
 
 /// 已落库步骤：续跑只需要类别、响应与失败原因。
+///
+/// `seq` 与 `error` 保留用于排障回放，当前重建逻辑只读取 `kind` / `response`。
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct StoredStep {
     /// 运行内序号
@@ -544,6 +555,8 @@ mod tests {
             last_error: Some("上游超时".to_string()),
             attempt: 1,
             prompt_version_id: None,
+            agent_id: None,
+            agent_version_id: None,
         };
         let snapshot = record.snapshot(Utc::now(), Default::default());
         assert_eq!(snapshot.run_id, 9);

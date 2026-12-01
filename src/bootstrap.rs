@@ -1,9 +1,20 @@
+use std::collections::BTreeMap;
+
 use crate::auth::hash_password;
+use crate::domain::llm::{
+    AgentDraft, AgentRepository, AgentVersionDraft, DEFAULT_AGENT_CODE, LLM_WIKI_AGENT_CODE,
+};
 use crate::domain::{
-    DeptRepository, PostRepository, StorageInput, StorageRepository, ToolSpec, UserCreateInput,
-    UserRepository,
+    DeptRepository, PostRepository, PromptDraft, PromptRepository, StorageInput, StorageRepository,
+    ToolSpec, UserCreateInput, UserRepository,
 };
 use crate::infra::db::SystemChannel;
+
+/// 系统初始化提示词编码。
+const SEED_PROMPT_CODE: &str = "default";
+/// 系统初始化提示词正文。
+const SEED_PROMPT_SYSTEM: &str =
+    "你是企业智能助手，请基于可用工具与知识库回答问题；不确定时明确说明，不要编造来源。";
 
 /// 启动对账：代码注册表与库内工具对齐。
 ///
@@ -51,6 +62,140 @@ pub async fn ensure_kb_menus(system: &SystemChannel) -> anyhow::Result<()> {
     let inserted = system.ensure_kb_menus().await?;
     if inserted > 0 {
         tracing::info!(inserted, "已补充知识库菜单与按钮（未产生授权）");
+    }
+    Ok(())
+}
+
+/// 确保存在可用的种子提示词版本：优先默认提示词，其次 `default` 编码，最后创建一个。
+async fn ensure_seed_prompt_version(prompts: &dyn PromptRepository) -> anyhow::Result<Option<i64>> {
+    let existing = match prompts.find_default().await? {
+        Some(prompt) => Some(prompt),
+        None => prompts.find_by_code(SEED_PROMPT_CODE).await?,
+    };
+    if let Some(prompt) = existing {
+        let version = prompts
+            .versions(prompt.id)
+            .await?
+            .into_iter()
+            .find(|version| version.version_no == prompt.version_no);
+        if version.is_none() {
+            tracing::warn!(prompt_id = prompt.id, "种子提示词缺少版本快照");
+        }
+        return Ok(version.map(|version| version.id));
+    }
+
+    let prompt = prompts
+        .create(
+            &PromptDraft {
+                code: Some(SEED_PROMPT_CODE.to_string()),
+                name: "默认助手".to_string(),
+                description: Some("系统初始化提示词".to_string()),
+                system_content: SEED_PROMPT_SYSTEM.to_string(),
+                user_content: String::new(),
+                custom_variables: BTreeMap::new(),
+                post_id: None,
+                tool_whitelist: None,
+                status: 1,
+            },
+            None,
+        )
+        .await?;
+    let version = prompts
+        .versions(prompt.id)
+        .await?
+        .into_iter()
+        .find(|version| version.version_no == prompt.version_no);
+    if version.is_none() {
+        tracing::warn!(prompt_id = prompt.id, "新建种子提示词缺少版本快照");
+    } else {
+        tracing::info!(prompt_id = prompt.id, "已创建系统初始化提示词");
+    }
+    Ok(version.map(|version| version.id))
+}
+
+/// 启动引导：默认 Agent 与知识库 Agent，幂等且不产生额外授权。
+///
+/// 复用当前全局默认提示词的版本快照，不复制提示词正文；
+/// 无可用默认提示词时跳过并告警，不阻塞启动。
+pub async fn ensure_agents(
+    agents: &dyn AgentRepository,
+    prompts: &dyn PromptRepository,
+) -> anyhow::Result<()> {
+    let default_exists = agents
+        .find_agent_by_code(DEFAULT_AGENT_CODE)
+        .await?
+        .is_some();
+    let wiki_exists = agents
+        .find_agent_by_code(LLM_WIKI_AGENT_CODE)
+        .await?
+        .is_some();
+    if default_exists && wiki_exists {
+        return Ok(());
+    }
+    let Some(prompt_version_id) = ensure_seed_prompt_version(prompts).await? else {
+        tracing::warn!("无法确定 Agent 种子提示词版本，跳过 Agent 种子");
+        return Ok(());
+    };
+
+    if !default_exists {
+        let default_agent = agents
+            .create_agent(
+                &AgentDraft {
+                    code: DEFAULT_AGENT_CODE.to_string(),
+                    name: "默认助手".to_string(),
+                    description: Some("通用对话助手，不限制工具与知识空间".to_string()),
+                },
+                0,
+            )
+            .await?;
+        let default_version = agents
+            .create_version(
+                default_agent.id,
+                &AgentVersionDraft {
+                    prompt_version_id,
+                    tool_whitelist: None,
+                    kb_space_ids: None,
+                    model_config: serde_json::json!({}),
+                },
+                0,
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("默认 Agent 版本创建失败"))?;
+        agents
+            .publish_version(default_agent.id, default_version.id, 0)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("默认 Agent 版本发布失败"))?;
+    }
+
+    if !wiki_exists {
+        let wiki = agents
+            .create_agent(
+                &AgentDraft {
+                    code: LLM_WIKI_AGENT_CODE.to_string(),
+                    name: "知识库助手".to_string(),
+                    description: Some("基于调用者可见空间检索知识库并返回引用".to_string()),
+                },
+                0,
+            )
+            .await?;
+        let wiki_version = agents
+            .create_version(
+                wiki.id,
+                &AgentVersionDraft {
+                    prompt_version_id,
+                    tool_whitelist: Some(vec!["kb.search".to_string(), "memory.save".to_string()]),
+                    kb_space_ids: None,
+                    model_config: serde_json::json!({}),
+                },
+                0,
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("知识库 Agent 版本创建失败"))?;
+        agents
+            .publish_version(wiki.id, wiki_version.id, 0)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("知识库 Agent 版本发布失败"))?;
+        tracing::info!("已初始化 default 与 llm-wiki Agent");
     }
     Ok(())
 }

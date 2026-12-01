@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
 use crate::config::LlmWorkerConfig;
-use crate::domain::llm::{ChatModel, Role, RunRecord};
+use crate::domain::llm::{AgentVersionStatus, ChatModel, Role, RunRecord};
 use crate::service::access::{AccessService, CallerContext};
 use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::context;
@@ -290,7 +290,7 @@ async fn build_job(
 
     let caller = resolve_caller(state, record.user_id).await?;
 
-    // 提示词：按 run 固化的版本锚点重渲染；没有锚点或快照缺失时回退配置
+    // 提示词：Agent run 按固定版本重渲染；旧 run 按 prompt_version_id 回放
     let runtime = PromptRuntime::new(
         state.repos.prompts.as_ref(),
         state.repos.users.as_ref(),
@@ -298,19 +298,41 @@ async fn build_job(
         state.repos.posts.as_ref(),
         &state.config.llm.system_prompt,
     );
-    let rendered = match record.prompt_version_id {
-        Some(version_id) => match runtime.resolve_version(version_id, record.user_id).await {
-            Ok(Some(rendered)) => rendered,
-            Ok(None) => {
-                tracing::warn!(run_id, version_id, "提示词版本快照缺失，回退配置");
-                runtime.fallback()
+    let (agent, rendered) = match record.agent_version_id {
+        Some(version_id) => {
+            let version = state
+                .repos
+                .agents
+                .find_version(version_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Agent 版本缺失：{version_id}"))?;
+            if version.status != AgentVersionStatus::Published {
+                anyhow::bail!("Agent 版本已归档或不可用：{version_id}");
             }
-            Err(error) => {
-                tracing::warn!(error = %error, run_id, version_id, "提示词版本渲染失败，回退配置");
-                runtime.fallback()
-            }
-        },
-        None => runtime.fallback(),
+            let rendered = runtime
+                .resolve_version(version.prompt_version_id, record.user_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Agent 提示词版本快照缺失"))?;
+            (Some(version.snapshot()), rendered)
+        }
+        None => {
+            let rendered = match record.prompt_version_id {
+                Some(version_id) => match runtime.resolve_version(version_id, record.user_id).await
+                {
+                    Ok(Some(rendered)) => rendered,
+                    Ok(None) => {
+                        tracing::warn!(run_id, version_id, "提示词版本快照缺失，回退配置");
+                        runtime.fallback()
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, run_id, version_id, "提示词版本渲染失败，回退配置");
+                        runtime.fallback()
+                    }
+                },
+                None => runtime.fallback(),
+            };
+            (None, rendered)
+        }
     };
 
     // 长期记忆：恢复运行同样注入历史记忆，来源消息为最后一条用户消息
@@ -324,6 +346,7 @@ async fn build_job(
         worker_id: owner.to_string(),
         lease_seconds,
         rendered_prompt: Some(rendered),
+        agent,
     }))
 }
 

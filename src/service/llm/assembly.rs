@@ -11,15 +11,17 @@ use std::time::Duration;
 use crate::config::LlmConfig;
 use crate::domain::ToolRepository;
 use crate::domain::llm::{
-    ChatModel, Conversation, ConversationRepository, DEFAULT_CONVERSATION_TITLE, MemoryRepository,
-    RunRecord, RunRepository,
+    AgentVersionSnapshot, ChatModel, Conversation, ConversationRepository,
+    DEFAULT_CONVERSATION_TITLE, MemoryRepository, RunRecord, RunRepository,
 };
 use crate::service::access::CallerContext;
 use crate::service::llm::chat;
 use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
 use crate::service::llm::policy;
 use crate::service::llm::runner::{RunJob, RunSink};
-use crate::service::llm::tool_bridge::{GatewayInvoker, ToolBridge, ToolInvoker, ToolPort};
+use crate::service::llm::tool_bridge::{
+    GatewayInvoker, KbScopedInvoker, ToolBridge, ToolInvoker, ToolPort,
+};
 use crate::state::AppState;
 
 /// 装配一次 run 所需的稳定依赖：不随单个 run 变化。
@@ -75,6 +77,8 @@ pub struct RunInput {
     pub lease_seconds: i64,
     /// 已渲染的提示词；为空时使用配置兜底
     pub rendered_prompt: Option<crate::domain::RenderedPrompt>,
+    /// 固定的 Agent 版本快照；为空表示旧路径
+    pub agent: Option<AgentVersionSnapshot>,
 }
 
 /// run 装配器：把稳定依赖与单次输入合成为 [`RunJob`]。
@@ -105,6 +109,7 @@ impl RunAssembler {
             worker_id,
             lease_seconds,
             rendered_prompt,
+            agent,
         } = input;
         let config = self.deps.config.as_ref();
         // 入口未提供渲染结果时回退配置；提示词管理未接线时的默认行为
@@ -130,14 +135,28 @@ impl RunAssembler {
 
         // 岗位 Agent 始终启用渐进披露；全局默认助手由配置决定
         let progressive = rendered.post_id.is_some() || config.progressive_tools;
+        let whitelist = merge_tool_whitelists(
+            rendered.tool_whitelist.clone(),
+            agent
+                .as_ref()
+                .and_then(|agent| agent.tool_whitelist.clone()),
+        );
+        let invoker: Arc<dyn ToolInvoker> =
+            match agent.as_ref().and_then(|agent| agent.kb_space_limit()) {
+                Some(space_ids) => Arc::new(KbScopedInvoker::new(
+                    self.deps.invoker.clone(),
+                    space_ids.to_vec(),
+                )),
+                None => self.deps.invoker.clone(),
+            };
         let mut bridge = ToolBridge::new(
             self.deps.tools.clone(),
-            self.deps.invoker.clone(),
+            invoker,
             caller.clone(),
             policy::risk_policy(config),
             policy::tool_limits(config),
         )
-        .with_whitelist(rendered.tool_whitelist.clone())
+        .with_whitelist(whitelist)
         .with_progressive(progressive);
         if let Some(writer) = memory.map(|memory| memory as Arc<dyn MemoryWriter>) {
             bridge = bridge.with_memory(writer);
@@ -169,12 +188,71 @@ impl RunAssembler {
             prompt_version: rendered.version_id,
             working_state_enabled: config.working_state_enabled,
             last_error: record.last_error.clone(),
-            temperature: config.temperature,
-            max_tokens: config.max_tokens,
+            model_name: agent
+                .as_ref()
+                .and_then(|agent| agent.model_name())
+                .map(str::to_string),
+            temperature: agent
+                .as_ref()
+                .and_then(|agent| agent.temperature())
+                .or(config.temperature),
+            max_tokens: agent
+                .as_ref()
+                .and_then(|agent| agent.max_tokens())
+                .or(config.max_tokens),
             trace_id: record.trace_id.clone(),
             observability: config.observability.clone(),
         }
     }
+}
+
+/// 合并提示词白名单与 Agent 白名单：两者都限制时取交集。
+fn merge_tool_whitelists(
+    prompt: Option<Vec<String>>,
+    agent: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (prompt, agent) {
+        (None, None) => None,
+        (Some(list), None) | (None, Some(list)) => Some(list),
+        (Some(prompt), Some(agent)) => Some(intersect_entries(&prompt, &agent)),
+    }
+}
+
+/// 两个白名单条目的交集；无重叠返回 None，有重叠返回更窄的条目。
+fn intersect_entry(left: &str, right: &str) -> Option<String> {
+    match (left.strip_suffix(".*"), right.strip_suffix(".*")) {
+        (Some(left_prefix), Some(right_prefix)) => {
+            if left_prefix.starts_with(right_prefix) {
+                Some(format!("{left_prefix}.*"))
+            } else if right_prefix.starts_with(left_prefix) {
+                Some(format!("{right_prefix}.*"))
+            } else {
+                None
+            }
+        }
+        (Some(prefix), None) => right
+            .starts_with(&format!("{prefix}."))
+            .then(|| right.to_string()),
+        (None, Some(prefix)) => left
+            .starts_with(&format!("{prefix}."))
+            .then(|| left.to_string()),
+        (None, None) => (left == right).then(|| left.to_string()),
+    }
+}
+
+/// 两组白名单条目的交集，去重并保持顺序。
+fn intersect_entries(prompt: &[String], agent: &[String]) -> Vec<String> {
+    let mut entries = Vec::new();
+    for agent_entry in agent {
+        for prompt_entry in prompt {
+            if let Some(entry) = intersect_entry(agent_entry, prompt_entry)
+                && !entries.iter().any(|existing| existing == &entry)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -481,12 +559,15 @@ mod tests {
             last_error: None,
             attempt: 0,
             prompt_version_id: None,
+            agent_id: None,
+            agent_version_id: None,
         }
     }
 
     fn conversation(title: &str) -> Conversation {
         Conversation {
             id: 7,
+            agent_id: None,
             title: title.to_string(),
             last_message_at: Utc::now(),
         }
@@ -521,6 +602,7 @@ mod tests {
             worker_id: "test".to_string(),
             lease_seconds: 60,
             rendered_prompt: None,
+            agent: None,
         }
     }
 
@@ -591,6 +673,42 @@ mod tests {
         assert!(
             exposed.iter().any(|def| def.name == "memory.save"),
             "记忆开启时应暴露内置工具"
+        );
+    }
+
+    #[test]
+    fn merges_prompt_and_agent_whitelists() {
+        assert_eq!(merge_tool_whitelists(None, None), None);
+        assert_eq!(
+            merge_tool_whitelists(Some(vec!["user.*".to_string()]), None),
+            Some(vec!["user.*".to_string()])
+        );
+        assert_eq!(
+            merge_tool_whitelists(None, Some(Vec::new())),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            merge_tool_whitelists(
+                Some(vec!["user.list".to_string(), "role.list".to_string()]),
+                Some(vec!["user.*".to_string()])
+            ),
+            Some(vec!["user.list".to_string()]),
+            "两组白名单取交集"
+        );
+        assert_eq!(
+            merge_tool_whitelists(
+                Some(vec!["kb.search".to_string()]),
+                Some(vec!["kb.*".to_string()])
+            ),
+            Some(vec!["kb.search".to_string()])
+        );
+        assert_eq!(
+            merge_tool_whitelists(
+                Some(vec!["user.list".to_string()]),
+                Some(vec!["role.*".to_string()])
+            ),
+            Some(Vec::new()),
+            "无交集表示无工具"
         );
     }
 }

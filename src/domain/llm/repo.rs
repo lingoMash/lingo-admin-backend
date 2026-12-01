@@ -32,6 +32,15 @@ pub trait ConversationRepository: Send + Sync {
     /// 新建会话，标题取初始值。
     async fn create(&self, user_id: i64, title: &str) -> anyhow::Result<Conversation>;
 
+    /// 记录会话默认 Agent；默认实现不处理。
+    async fn set_agent(
+        &self,
+        _conversation_id: i64,
+        _agent_id: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// 删除调用者名下的会话；消息、附件、运行记录与会话级记忆一并清理。
     async fn delete(&self, user_id: i64, id: i64) -> anyhow::Result<bool>;
 

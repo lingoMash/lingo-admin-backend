@@ -4,7 +4,9 @@ use crate::bus::Bus;
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::crypto::Crypto;
-use crate::domain::llm::{ChatModel, ConversationRepository, MemoryRepository, RunRepository};
+use crate::domain::llm::{
+    AgentRepository, ChatModel, ConversationRepository, MemoryRepository, RunRepository,
+};
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
     FinanceRepository, KnowledgeRepository, LogRepository, MenuRepository, PostRepository,
@@ -56,6 +58,8 @@ pub struct Repositories {
     pub prompts: Arc<dyn PromptRepository>,
     /// 知识库仓储（空间、目录、文档与空间授权）
     pub knowledge: Arc<dyn KnowledgeRepository>,
+    /// Agent 仓储（身份、不可变版本与当前指针）
+    pub agents: Arc<dyn AgentRepository>,
 }
 
 /// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。

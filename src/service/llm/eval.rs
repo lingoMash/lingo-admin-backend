@@ -157,6 +157,7 @@ impl ConversationRepository for EvalRepo {
     async fn create(&self, _user_id: i64, title: &str) -> anyhow::Result<Conversation> {
         Ok(Conversation {
             id: 1,
+            agent_id: None,
             title: title.to_string(),
             last_message_at: Utc::now(),
         })
@@ -421,6 +422,7 @@ async fn run_tasks(
             prompt_version: prompt.version_id,
             working_state_enabled: llm.working_state_enabled,
             last_error: None,
+            model_name: None,
             temperature: llm.temperature,
             max_tokens: llm.max_tokens,
             trace_id: None,
@@ -1082,6 +1084,8 @@ async fn finance_report_baseline() {
         runs: store.clone(),
         memories: store.clone(),
         prompts: store.clone(),
+        knowledge: store.clone(),
+        agents: store.clone(),
     });
     let cache: Arc<Cache> = Arc::new(Cache::Memory(MemoryCache::new()));
     let storage_policy = Arc::new(StoragePolicy {
@@ -1222,6 +1226,7 @@ async fn finance_report_baseline() {
             prompt_version: rendered.version_id,
             working_state_enabled: llm.working_state_enabled,
             last_error: None,
+            model_name: None,
             temperature: llm.temperature,
             max_tokens: llm.max_tokens,
             trace_id: None,

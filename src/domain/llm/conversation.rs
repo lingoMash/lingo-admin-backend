@@ -16,6 +16,8 @@ pub const MAX_ATTACHMENT_NAME_CHARS: usize = 120;
 pub struct Conversation {
     /// 会话 id
     pub id: i64,
+    /// 会话默认 Agent；为空表示使用全局默认
+    pub agent_id: Option<i64>,
     /// 会话标题
     pub title: String,
     /// 最后一条消息的时间

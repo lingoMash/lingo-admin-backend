@@ -16,6 +16,7 @@ const CONVERSATION_LIST_LIMIT: i64 = 50;
 #[derive(Debug, FromRow)]
 struct ConversationRow {
     id: i64,
+    agent_id: Option<i64>,
     title: String,
     last_message_at: DateTime<Utc>,
 }
@@ -24,6 +25,7 @@ impl From<ConversationRow> for Conversation {
     fn from(row: ConversationRow) -> Self {
         Self {
             id: row.id,
+            agent_id: row.agent_id,
             title: row.title,
             last_message_at: row.last_message_at,
         }
@@ -90,7 +92,7 @@ impl From<AttachmentRow> for MessageAttachment {
 impl ConversationRepository for PgStore {
     async fn list_by_user(&self, user_id: i64) -> anyhow::Result<Vec<Conversation>> {
         let rows = sqlx::query_as::<_, ConversationRow>(
-            "SELECT id, title, last_message_at
+            "SELECT id, agent_id, title, last_message_at
              FROM llm_conversation
              WHERE user_id = $1
              ORDER BY last_message_at DESC, id DESC
@@ -105,7 +107,7 @@ impl ConversationRepository for PgStore {
 
     async fn find(&self, user_id: i64, id: i64) -> anyhow::Result<Option<Conversation>> {
         let row = sqlx::query_as::<_, ConversationRow>(
-            "SELECT id, title, last_message_at
+            "SELECT id, agent_id, title, last_message_at
              FROM llm_conversation
              WHERE id = $1 AND user_id = $2",
         )
@@ -121,7 +123,7 @@ impl ConversationRepository for PgStore {
         let row = sqlx::query_as::<_, ConversationRow>(
             "INSERT INTO llm_conversation (id, user_id, title)
              VALUES ($1, $2, $3)
-             RETURNING id, title, last_message_at",
+             RETURNING id, agent_id, title, last_message_at",
         )
         .bind(id)
         .bind(user_id)
@@ -129,6 +131,15 @@ impl ConversationRepository for PgStore {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.into())
+    }
+
+    async fn set_agent(&self, conversation_id: i64, agent_id: Option<i64>) -> anyhow::Result<bool> {
+        let result = sqlx::query("UPDATE llm_conversation SET agent_id = $2 WHERE id = $1")
+            .bind(conversation_id)
+            .bind(agent_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn delete(&self, user_id: i64, id: i64) -> anyhow::Result<bool> {

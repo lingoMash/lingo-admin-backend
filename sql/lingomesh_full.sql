@@ -5044,6 +5044,52 @@ CREATE INDEX IF NOT EXISTS idx_kb_query_log_user_time
 CREATE INDEX IF NOT EXISTS idx_kb_query_log_spaces
     ON public.kb_query_log USING GIN (space_ids);
 
+-- LLM Agent 版本化（L4）：与 sql/agent_versioning.sql 保持一致
+CREATE TABLE IF NOT EXISTS public.llm_agent (
+    id bigint NOT NULL,
+    code character varying(64) NOT NULL,
+    name character varying(128) NOT NULL,
+    description character varying(512),
+    status smallint DEFAULT 0 NOT NULL,
+    current_version_id bigint,
+    created_by bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by bigint,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_llm_agent PRIMARY KEY (id),
+    CONSTRAINT uq_llm_agent_code UNIQUE (code),
+    CONSTRAINT ck_llm_agent_status CHECK (status IN (0, 1, 2))
+);
+
+COMMENT ON TABLE public.llm_agent IS 'LLM Agent：稳定身份与当前发布版本指针';
+
+CREATE TABLE IF NOT EXISTS public.llm_agent_version (
+    id bigint NOT NULL,
+    agent_id bigint NOT NULL REFERENCES public.llm_agent(id),
+    version_no integer NOT NULL,
+    prompt_version_id bigint NOT NULL REFERENCES public.sys_prompt_history(id),
+    tool_whitelist jsonb,
+    kb_space_ids bigint[],
+    model_config jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status smallint DEFAULT 0 NOT NULL,
+    published_by bigint,
+    published_at timestamp with time zone,
+    created_by bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_llm_agent_version PRIMARY KEY (id),
+    CONSTRAINT uq_llm_agent_version_no UNIQUE (agent_id, version_no),
+    CONSTRAINT ck_llm_agent_version_status CHECK (status IN (0, 1, 2))
+);
+
+COMMENT ON TABLE public.llm_agent_version IS 'Agent 版本：提示词引用、工具白名单、知识空间与模型参数';
+
+CREATE INDEX IF NOT EXISTS idx_llm_agent_version_agent
+    ON public.llm_agent_version (agent_id, version_no DESC);
+
+ALTER TABLE public.llm_run ADD COLUMN IF NOT EXISTS agent_id bigint;
+ALTER TABLE public.llm_run ADD COLUMN IF NOT EXISTS agent_version_id bigint;
+ALTER TABLE public.llm_conversation ADD COLUMN IF NOT EXISTS agent_id bigint;
+
 --
 -- PostgreSQL database dump complete
 --
