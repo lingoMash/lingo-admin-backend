@@ -385,6 +385,7 @@ mod tests {
                 content: String::new(),
                 usage: TokenUsage::default(),
                 finish_reason: Some("stop".to_string()),
+                citations: Vec::new(),
             },
         ));
         sink.emit(RunEvent::Error {

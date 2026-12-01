@@ -133,6 +133,7 @@ impl RunSink for WsSink {
                         output: outcome.usage.output,
                         total: outcome.usage.total,
                     },
+                    citations: outcome.citations.clone(),
                 }),
             )
             .with_request_id(&self.request_id),
@@ -816,6 +817,7 @@ mod tests {
                 total: 3,
             },
             finish_reason: Some("stop".to_string()),
+            citations: Vec::new(),
         }));
         sink.emit(RunEvent::Error {
             error: ModelError::new(ModelErrorKind::Auth, "API Key 不可用"),

@@ -445,6 +445,8 @@ pub struct DonePayload {
     pub finish_reason: Option<String>,
     /// 本次运行的累计用量
     pub usage: UsagePayload,
+    /// 知识库引用；无引用时为空数组
+    pub citations: Vec<serde_json::Value>,
 }
 
 #[cfg(test)]

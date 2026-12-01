@@ -66,6 +66,8 @@ pub struct RunOutcome {
     pub usage: TokenUsage,
     /// 提供方结束原因
     pub finish_reason: Option<String>,
+    /// 本次 run 产生的知识库引用（来自 kb.search / kb.ask 工具结果）
+    pub citations: Vec<serde_json::Value>,
 }
 
 /// 事件出口：实现方负责按用户维度投递，失败只记录不中断 run。
@@ -174,6 +176,8 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
         now: Utc::now(),
         intent: understand_intent(&job.user_text),
     });
+    // 知识库引用：恢复时从已完成工具步骤重建，运行中随工具结果累加
+    let mut citations: Vec<serde_json::Value> = Vec::new();
 
     // 落库模式：先接管 run（排队 → 执行 / 租约过期接管），再从已完成步骤还原状态
     if let Some(repo) = job.run_repo.as_ref() {
@@ -204,6 +208,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
             tool_results,
             rounds,
         } = rebuild_from_steps(&steps);
+        collect_citations(&tool_results, &mut citations);
         state.restore(completion, tool_results, rounds);
     }
 
@@ -229,7 +234,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
 
         match state.decide(&job.limits) {
             NextAction::Finish(stop) => {
-                return finish(&job, state.snapshot(), stop, state.completion()).await;
+                return finish(&job, state.snapshot(), stop, state.completion(), &citations).await;
             }
             NextAction::RetryWithPrompt => state.begin_retry(),
             NextAction::ExecuteTools(calls) => {
@@ -277,6 +282,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         None => state.count_local_tool_step(),
                     }
                 }
+                collect_citations(&results, &mut citations);
                 state.record_tool_batch(&calls, results);
                 renew_lease(&job).await;
             }
@@ -656,6 +662,7 @@ async fn finish(
     snapshot: &RunSnapshot,
     stop: StopReason,
     completion: Option<&Completion>,
+    citations: &[serde_json::Value],
 ) -> Result<RunOutcome, ModelError> {
     let content = completion
         .map(|completion| completion.content.clone())
@@ -713,9 +720,41 @@ async fn finish(
         content: if persisted { content } else { String::new() },
         usage,
         finish_reason,
+        citations: citations.to_vec(),
     };
     job.sink.emit(RunEvent::Finished(outcome.clone()));
     Ok(outcome)
+}
+
+/// 从工具结果中提取知识库引用：按 chunkId 去重，最多保留 20 条。
+fn collect_citations(results: &[ToolResult], citations: &mut Vec<serde_json::Value>) {
+    const MAX_CITATIONS: usize = 20;
+    for result in results {
+        if !matches!(result.call.name.as_str(), "kb.search" | "kb.ask") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&result.output) else {
+            continue;
+        };
+        let Some(hits) = value.get("hits").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for hit in hits {
+            let Some(chunk_id) = hit.get("chunkId").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let duplicate = citations.iter().any(|existing| {
+                existing.get("chunkId").and_then(serde_json::Value::as_str) == Some(chunk_id)
+            });
+            if duplicate {
+                continue;
+            }
+            citations.push(hit.clone());
+            if citations.len() >= MAX_CITATIONS {
+                return;
+            }
+        }
+    }
 }
 
 /// 标题总结：失败保持初始标题，不影响本次回复的回执。
@@ -1856,5 +1895,60 @@ mod tests {
 
         assert_eq!(error.kind, ModelErrorKind::Upstream);
         assert_eq!(model.call_count(), 1, "已下发增量后不得重放");
+    }
+
+    #[test]
+    fn collects_and_dedupes_knowledge_citations() {
+        let hit = |chunk: &str| {
+            serde_json::json!({
+                "spaceId": "1",
+                "folderId": "2",
+                "docId": "3",
+                "chunkId": chunk,
+                "title": "主板维修",
+                "path": "售后手册 / 主板",
+                "snippet": "先检查供电",
+                "score": 5.0
+            })
+        };
+        let results = vec![
+            ToolResult {
+                call: ToolCall {
+                    id: "a".to_string(),
+                    name: "kb.search".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+                output: serde_json::json!({
+                    "hits": [hit("10"), hit("11")],
+                    "noAnswer": false
+                })
+                .to_string(),
+            },
+            ToolResult {
+                call: ToolCall {
+                    id: "b".to_string(),
+                    name: "kb.ask".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+                output: serde_json::json!({
+                    "hits": [hit("11"), hit("12")],
+                    "noAnswer": false
+                })
+                .to_string(),
+            },
+            ToolResult {
+                call: ToolCall {
+                    id: "c".to_string(),
+                    name: "user.list".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+                output: "[]".to_string(),
+            },
+        ];
+        let mut citations = Vec::new();
+        collect_citations(&results, &mut citations);
+        assert_eq!(citations.len(), 3, "按 chunkId 去重且忽略非知识库工具");
+        assert_eq!(citations[0]["chunkId"], "10");
+        assert_eq!(citations[2]["chunkId"], "12");
     }
 }
