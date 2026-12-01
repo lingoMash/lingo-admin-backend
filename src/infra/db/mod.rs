@@ -52,14 +52,16 @@ pub async fn connect(cfg: &DatabaseConfig, log_sql: bool) -> anyhow::Result<PgPo
     Ok(pool)
 }
 
-/// 启动初始化脚本：完整数据库快照，编译期嵌入。
+/// 启动初始化脚本：完整建库脚本，编译期嵌入。
 ///
-/// 脚本为 `pg_dump` 输出，含 `COPY ... FROM stdin` 数据块与 psql 元命令，
-/// 不能交给 `sqlx::migrate!` 处理（文件名无版本号前缀，且 psql 元命令不是 SQL），
-/// 因此按 COPY 协议逐块发送，运行期只在空库执行一次。
-const INIT_SCRIPT: &str = include_str!("../../../sql/lingomesh_full.sql");
+/// 脚本为 `pg_dump` 输出的结构加基础数据，测试数据已剔除，仅保留部门、用户、角色
+/// 及其授权关系与菜单、字典、工具、岗位、存储等系统配置。脚本含
+/// `COPY ... FROM stdin` 数据块与 psql 元命令，不能交给 `sqlx::migrate!` 处理
+/// （文件名无版本号前缀，且 psql 元命令不是 SQL），因此按 COPY 协议逐块发送，
+/// 运行期只在空库执行一次。
+const INIT_SCRIPT: &str = include_str!("../../../sql/lingomesh_init.sql");
 
-/// 空库判定的哨兵表：快照包含全部业务表，`sys_user` 存在即视为已初始化。
+/// 空库判定的哨兵表：初始化脚本包含全部业务表，`sys_user` 存在即视为已初始化。
 const SENTINEL_TABLE: &str = "public.sys_user";
 
 /// 执行数据库初始化。
@@ -76,14 +78,14 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         tracing::info!("数据库已按初始化脚本完成建库");
     }
 
-    // 存量库增量补齐：快照之后建表，空库与既有库走同一路径
+    // 存量库增量补齐：初始化脚本之后建表，空库与既有库走同一路径
     finance::ensure_schema(pool).await?;
     knowledge::ensure_schema(pool).await?;
     llm_agent::ensure_schema(pool).await?;
     Ok(())
 }
 
-/// 快照包含 `vector(1024)` 列与 hnsw 索引，缺少扩展时直接失败并给出指引。
+/// 初始化脚本包含 `vector(1024)` 列与 hnsw 索引，缺少扩展时直接失败并给出指引。
 async fn ensure_pgvector_available(pool: &PgPool) -> anyhow::Result<()> {
     let available: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')",

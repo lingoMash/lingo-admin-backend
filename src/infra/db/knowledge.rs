@@ -32,7 +32,10 @@ pub(crate) async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
                           AND column_name = 'folder_id')
             AND EXISTS (SELECT 1 FROM information_schema.columns
                         WHERE table_schema = 'public' AND table_name = 'kb_chunk'
-                          AND column_name = 'embedding')",
+                          AND column_name = 'embedding')
+            AND EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid = 'public.kb_folder'::regclass
+                          AND conname = 'ck_kb_folder_summary_source')",
     )
     .fetch_one(pool)
     .await?;
