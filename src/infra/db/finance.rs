@@ -128,9 +128,9 @@ impl From<DeptReportRow> for DeptFinanceReport {
     }
 }
 
-/// 财务表结构：存量库增量补齐；空库在快照之后同样执行一次。
+/// 财务表结构：存量库增量补齐；空库由初始化脚本建表。
 ///
-/// 只建表与索引，不写业务数据；种子数据由 `sql/finance_module.sql` 幂等脚本负责。
+/// 只建表与索引，不写业务数据。
 pub(crate) async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
     // 并行测试会同时触发迁移：用事务级 advisory lock 串行化建表，避免 IF NOT EXISTS 竞态
     let mut tx = pool.begin().await?;
