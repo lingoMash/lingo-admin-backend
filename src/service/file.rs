@@ -143,7 +143,9 @@ impl<'a> FileService<'a> {
             let storage = storages
                 .iter()
                 .find(|storage| storage.id == record.storage_id)
-                .ok_or_else(|| AppError::BadRequest("文件所属存储连接不存在".into()))?;
+                .ok_or_else(|| {
+                    AppError::bad_request("file.storage_missing", "文件所属存储连接不存在")
+                })?;
             views.push(self.build_view(record, storage).await?);
         }
         Ok((page.total, views))
@@ -156,7 +158,7 @@ impl<'a> FileService<'a> {
             .files
             .find_scoped(id, &caller.scope)
             .await?
-            .ok_or_else(|| AppError::NotFound("文件不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("file.not_found", "文件不存在"))?;
         let storage = self.storage_of(&record).await?;
         self.build_view(&record, &storage).await
     }
@@ -186,22 +188,24 @@ impl<'a> FileService<'a> {
     /// 上传落库：校验、去重与写入存储。
     async fn store(&self, caller: &CallerContext, draft: &FileDraft) -> Result<FileView, AppError> {
         if draft.content.is_empty() {
-            return Err(AppError::BadRequest("不能上传空文件".into()));
+            return Err(AppError::bad_request("file.empty", "不能上传空文件"));
         }
         let max_upload_bytes = self.upload_limit_bytes().await?;
         if draft.content.len() > max_upload_bytes {
-            return Err(AppError::BadRequest(format!(
-                "文件大小不能超过 {} MB",
-                max_upload_bytes / (1024 * 1024)
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("文件大小不能超过 {} MB", max_upload_bytes / (1024 * 1024)),
+            ));
         }
         // 类型以内容魔数为准：拒绝 SVG，活动内容类型回落为八位字节流
         let mime =
             crate::utils::mime::upload_mime(&draft.name, draft.mime.as_deref(), &draft.content)
-                .map_err(|message| AppError::BadRequest(message.to_string()))?;
+                .map_err(|message| {
+                    AppError::bad_request("file.invalid_mime", message.to_string())
+                })?;
         let dept_id = caller
             .dept_id
-            .ok_or_else(|| AppError::Forbidden("当前用户未归属部门".into()))?;
+            .ok_or_else(|| AppError::forbidden("user.dept_missing", "当前用户未归属部门"))?;
 
         // 先校验目标连接，再按内容哈希判定是否为重复上传
         let storage = self.resolve_storage(draft.storage_id).await?;
@@ -245,24 +249,25 @@ impl<'a> FileService<'a> {
             Some(record) => record,
             None => {
                 return if self.files.find(id).await?.is_some() {
-                    Err(AppError::Forbidden("无权操作该文件".into()))
+                    Err(AppError::forbidden("file.forbidden", "无权操作该文件"))
                 } else {
-                    Err(AppError::NotFound("文件不存在".into()))
+                    Err(AppError::not_found("file.not_found", "文件不存在"))
                 };
             }
         };
 
         // 业务引用优先于同哈希清理：消息附件或未删除的知识文档仍指向该行时禁止删除
         if self.guard.file_referenced(record.id).await? {
-            return Err(AppError::BadRequest(
-                "文件已被会话消息或知识库文档引用，无法删除".into(),
+            return Err(AppError::bad_request(
+                "file.referenced",
+                "文件已被会话消息或知识库文档引用，无法删除",
             ));
         }
         // 软删的知识文档仍持有 file_id 外键：先释放悬挂引用再删除，避免外键约束报错
         self.guard.release_soft_deleted(record.id).await?;
 
         if !self.files.delete_scoped(id, &caller.scope).await? {
-            return Err(AppError::NotFound("文件不存在".into()));
+            return Err(AppError::not_found("file.not_found", "文件不存在"));
         }
         if self
             .files
@@ -289,7 +294,7 @@ impl<'a> FileService<'a> {
             .files
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("文件不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("file.not_found", "文件不存在"))?;
         let storage = self.storage_of(&record).await?;
         let driver = storage::build(&storage)?;
         let bytes = driver
@@ -313,19 +318,25 @@ impl<'a> FileService<'a> {
             .files
             .find_scoped(id, &caller.scope)
             .await?
-            .ok_or_else(|| AppError::NotFound("文件不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("file.not_found", "文件不存在"))?;
 
         if !is_text_file(&record.name, record.mime.as_deref()) {
-            return Err(AppError::BadRequest(format!(
-                "文件不是文本类型（mime={}），无法按文本读取",
-                record.mime.as_deref().unwrap_or("未知")
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!(
+                    "文件不是文本类型（mime={}），无法按文本读取",
+                    record.mime.as_deref().unwrap_or("未知")
+                ),
+            ));
         }
         if record.size > TEXT_READ_MAX_BYTES {
-            return Err(AppError::BadRequest(format!(
-                "文件超过 {} MB，不支持按文本读取",
-                TEXT_READ_MAX_BYTES / (1024 * 1024)
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!(
+                    "文件超过 {} MB，不支持按文本读取",
+                    TEXT_READ_MAX_BYTES / (1024 * 1024)
+                ),
+            ));
         }
 
         let storage = self.storage_of(&record).await?;
@@ -366,13 +377,13 @@ impl<'a> FileService<'a> {
     ) -> Result<FileView, AppError> {
         ensure_tool(caller, self.tools, "file.text.create").await?;
         if content.is_empty() {
-            return Err(AppError::BadRequest("文本内容不能为空".into()));
+            return Err(AppError::bad_request("file.text_empty", "文本内容不能为空"));
         }
         if content.len() > TEXT_CREATE_MAX_BYTES {
-            return Err(AppError::BadRequest(format!(
-                "文本内容不能超过 {} KB",
-                TEXT_CREATE_MAX_BYTES / 1024
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("文本内容不能超过 {} KB", TEXT_CREATE_MAX_BYTES / 1024),
+            ));
         }
         let draft = FileDraft {
             name: name.to_string(),
@@ -386,11 +397,11 @@ impl<'a> FileService<'a> {
     /// 校验本地存储临时链接：有效期 + HMAC 签名。
     pub fn verify_local_url(&self, id: i64, expires: i64, signature: &str) -> Result<(), AppError> {
         if expires < Utc::now().timestamp() {
-            return Err(AppError::Forbidden("链接已过期".into()));
+            return Err(AppError::forbidden("file.link_expired", "链接已过期"));
         }
         let expected = sign_file_url(&self.policy.url_secret, id, expires);
         if expected != signature {
-            return Err(AppError::Forbidden("链接签名无效".into()));
+            return Err(AppError::forbidden("file.link_invalid", "链接签名无效"));
         }
         Ok(())
     }
@@ -412,10 +423,13 @@ impl<'a> FileService<'a> {
             None => self.storages.find_default().await?,
         };
         let storage = storage.ok_or_else(|| {
-            AppError::BadRequest("未配置存储连接，请先在文件管理中新增并设置默认连接".into())
+            AppError::bad_request(
+                "storage.not_configured",
+                "未配置存储连接，请先在文件管理中新增并设置默认连接",
+            )
         })?;
         if storage.status != 1 {
-            return Err(AppError::BadRequest("存储连接已停用".into()));
+            return Err(AppError::bad_request("storage.disabled", "存储连接已停用"));
         }
         Ok(storage)
     }
@@ -424,7 +438,7 @@ impl<'a> FileService<'a> {
         self.storages
             .find(record.storage_id)
             .await?
-            .ok_or_else(|| AppError::BadRequest("文件所属存储连接不存在".into()))
+            .ok_or_else(|| AppError::bad_request("file.storage_missing", "文件所属存储连接不存在"))
     }
 
     /// 生成临时下载链接：S3 走 SigV4 预签名，本地由服务端签发。
@@ -572,13 +586,16 @@ fn is_text_file(name: &str, mime: Option<&str>) -> bool {
 pub(crate) fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), AppError> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let text = std::str::from_utf8(rest)
-            .map_err(|_| AppError::BadRequest("文本不是合法 UTF-8".into()))?;
+            .map_err(|_| AppError::bad_request("file.text_invalid", "文本不是合法 UTF-8"))?;
         return Ok((text.to_string(), "utf-8"));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (text, had_errors) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
         return if had_errors {
-            Err(AppError::BadRequest("UTF-16LE 文本解码失败".into()))
+            Err(AppError::bad_request(
+                "file.text_invalid",
+                "UTF-16LE 文本解码失败",
+            ))
         } else {
             Ok((text.into_owned(), "utf-16le"))
         };
@@ -586,14 +603,18 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), AppErr
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let (text, had_errors) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
         return if had_errors {
-            Err(AppError::BadRequest("UTF-16BE 文本解码失败".into()))
+            Err(AppError::bad_request(
+                "file.text_invalid",
+                "UTF-16BE 文本解码失败",
+            ))
         } else {
             Ok((text.into_owned(), "utf-16be"))
         };
     }
     if bytes.contains(&0) {
-        return Err(AppError::BadRequest(
-            "文件含二进制字节，无法按文本读取".into(),
+        return Err(AppError::bad_request(
+            "file.binary_content",
+            "文件含二进制字节，无法按文本读取",
         ));
     }
     match std::str::from_utf8(bytes) {
@@ -601,8 +622,9 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), AppErr
         Err(_) => {
             let (text, _, had_errors) = encoding_rs::GBK.decode(bytes);
             if had_errors {
-                Err(AppError::BadRequest(
-                    "文本编码无法识别（仅支持 UTF-8 / UTF-16 / GBK）".into(),
+                Err(AppError::bad_request(
+                    "file.encoding_unsupported",
+                    "文本编码无法识别（仅支持 UTF-8 / UTF-16 / GBK）",
                 ))
             } else {
                 Ok((text.into_owned(), "gbk"))

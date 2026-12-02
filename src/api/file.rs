@@ -70,10 +70,10 @@ pub async fn upload(
         .and_then(|value| value.parse::<u64>().ok())
         && length > (limit as u64).saturating_add(1024 * 1024)
     {
-        return Err(AppError::BadRequest(format!(
-            "文件大小不能超过 {} MB",
-            limit / (1024 * 1024)
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("文件大小不能超过 {} MB", limit / (1024 * 1024)),
+        ));
     }
 
     let mut name = String::new();
@@ -81,11 +81,9 @@ pub async fn upload(
     let mut content = None;
     let mut storage_id = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| AppError::BadRequest(format!("解析上传内容失败: {error}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|error| {
+        AppError::bad_request("common.invalid_param", format!("解析上传内容失败: {error}"))
+    })? {
         match field.name() {
             Some("file") => {
                 name = field.file_name().unwrap_or("未命名文件").to_string();
@@ -95,29 +93,34 @@ pub async fn upload(
                         .bytes()
                         .await
                         .map_err(|error| {
-                            AppError::BadRequest(format!("读取上传文件失败: {error}"))
+                            AppError::bad_request(
+                                "common.invalid_param",
+                                format!("读取上传文件失败: {error}"),
+                            )
                         })?
                         .to_vec(),
                 );
             }
             Some("storageId") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|error| AppError::BadRequest(format!("读取存储连接失败: {error}")))?;
+                let text = field.text().await.map_err(|error| {
+                    AppError::bad_request(
+                        "common.invalid_param",
+                        format!("读取存储连接失败: {error}"),
+                    )
+                })?;
                 let text = text.trim();
                 if !text.is_empty() {
-                    storage_id = Some(
-                        text.parse::<i64>()
-                            .map_err(|_| AppError::BadRequest("storageId 必须是雪花 id".into()))?,
-                    );
+                    storage_id = Some(text.parse::<i64>().map_err(|_| {
+                        AppError::bad_request("storage.id_invalid", "storageId 必须是雪花 id")
+                    })?);
                 }
             }
             _ => {}
         }
     }
 
-    let content = content.ok_or_else(|| AppError::BadRequest("缺少上传文件字段 file".into()))?;
+    let content = content
+        .ok_or_else(|| AppError::bad_request("file.missing_field", "缺少上传文件字段 file"))?;
     let view = files
         .upload(
             &caller,

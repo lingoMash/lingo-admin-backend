@@ -47,9 +47,10 @@ pub use role::{Role, RoleGrants, RoleInput, RoleRepository, UserRole};
 pub use scope::ScopeCondition;
 pub use storage::{Storage, StorageInput, StorageRepository, StorageSetting};
 pub use tool::{
-    Tool, ToolModuleGroup, ToolModulePage, ToolPageQuery, ToolQuery, ToolRegistryEntry,
-    ToolRepository, ToolSpec, plan_reconcile,
+    Tool, ToolModuleGroup, ToolModulePage, ToolPageQuery, ToolQuery, ToolRepository, ToolSpec,
 };
+#[cfg(test)]
+pub use tool::{ToolRegistryEntry, plan_reconcile};
 pub use user::{
     User, UserAuthState, UserCreateInput, UserLabel, UserPage, UserPageQuery, UserProfileInput,
     UserRepository, UserUpdateInput,

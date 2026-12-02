@@ -14,7 +14,7 @@ use super::PgStore;
 const RUN_COLUMNS: &str = "id, conversation_id, user_id, dept_id, status, step_count, \
      tool_call_count, input_tokens, output_tokens, cost_micros, trace_id, max_steps, \
      max_tool_calls, deadline_at, cancel_requested, last_error, attempt, prompt_version_id, \
-     agent_id, agent_version_id";
+     agent_id, agent_version_id, locale";
 
 #[derive(Debug, FromRow)]
 struct RunRow {
@@ -38,6 +38,7 @@ struct RunRow {
     prompt_version_id: Option<i64>,
     agent_id: Option<i64>,
     agent_version_id: Option<i64>,
+    locale: Option<String>,
 }
 
 impl TryFrom<RunRow> for RunRecord {
@@ -67,6 +68,7 @@ impl TryFrom<RunRow> for RunRecord {
             prompt_version_id: row.prompt_version_id,
             agent_id: row.agent_id,
             agent_version_id: row.agent_version_id,
+            locale: row.locale,
         })
     }
 }
@@ -202,8 +204,9 @@ impl RunRepository for PgStore {
         let row = sqlx::query_as::<_, RunRow>(&format!(
             "INSERT INTO llm_run
                  (id, conversation_id, user_id, dept_id, trace_id, max_steps, max_tool_calls,
-                  max_attempts, deadline_at, prompt_version_id, agent_id, agent_version_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  max_attempts, deadline_at, prompt_version_id, agent_id, agent_version_id,
+                  locale)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              RETURNING {RUN_COLUMNS}"
         ))
         .bind(id)
@@ -218,6 +221,7 @@ impl RunRepository for PgStore {
         .bind(input.prompt_version_id)
         .bind(input.agent_id)
         .bind(input.agent_version_id)
+        .bind(input.locale)
         .fetch_one(&self.pool)
         .await?;
         row.try_into()
@@ -235,9 +239,9 @@ impl RunRepository for PgStore {
             "INSERT INTO llm_run
                  (id, conversation_id, user_id, status, dept_id, trace_id, max_steps,
                   max_tool_calls, max_attempts, deadline_at, lease_owner, lease_until,
-                  attempt, started_at, prompt_version_id, agent_id, agent_version_id)
+                  attempt, started_at, prompt_version_id, agent_id, agent_version_id, locale)
              VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8, $9, $10,
-                     now() + ($11::bigint * interval '1 second'), 1, now(), $12, $13, $14)
+                     now() + ($11::bigint * interval '1 second'), 1, now(), $12, $13, $14, $15)
              RETURNING {RUN_COLUMNS}"
         ))
         .bind(id)
@@ -254,6 +258,7 @@ impl RunRepository for PgStore {
         .bind(input.prompt_version_id)
         .bind(input.agent_id)
         .bind(input.agent_version_id)
+        .bind(input.locale)
         .fetch_one(&self.pool)
         .await?;
         row.try_into()
@@ -620,6 +625,7 @@ mod pg_tests {
                 prompt_version_id: None,
                 agent_id: None,
                 agent_version_id: None,
+                locale: None,
             })
             .await
             .unwrap()
@@ -885,6 +891,7 @@ mod pg_tests {
             prompt_version_id: None,
             agent_id: None,
             agent_version_id: None,
+            locale: None,
         };
 
         // 在线直驱：新建即 running，周期 worker 不应看到
@@ -949,6 +956,7 @@ mod pg_tests {
                     prompt_version_id: None,
                     agent_id: None,
                     agent_version_id: None,
+                    locale: None,
                 },
                 "snapshot-test",
                 60,
@@ -1029,15 +1037,22 @@ mod pg_tests {
                 prompt_version_id: Some(42),
                 agent_id: Some(7),
                 agent_version_id: Some(8),
+                locale: Some("en-US".to_string()),
             })
             .await
             .unwrap();
         assert_eq!(created.prompt_version_id, Some(42));
         assert_eq!(created.agent_id, Some(7));
         assert_eq!(created.agent_version_id, Some(8));
+        assert_eq!(created.locale.as_deref(), Some("en-US"));
         let loaded = store.load(created.id).await.unwrap().unwrap();
         assert_eq!(loaded.prompt_version_id, Some(42), "版本锚点需往返一致");
         assert_eq!(loaded.agent_id, Some(7));
+        assert_eq!(
+            loaded.locale.as_deref(),
+            Some("en-US"),
+            "界面语言需往返一致"
+        );
         assert_eq!(loaded.agent_version_id, Some(8), "Agent 版本锚点需往返一致");
     }
 }

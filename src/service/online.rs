@@ -184,7 +184,10 @@ impl<'a> OnlineService<'a> {
         ensure_tool(caller, self.tools, ONLINE_KICK_TOOL).await?;
 
         if target_id == caller.user_id {
-            return Err(AppError::BadRequest("不能强制自己下线".into()));
+            return Err(AppError::bad_request(
+                "online.cannot_force_self",
+                "不能强制自己下线",
+            ));
         }
 
         let target = if caller.is_super {
@@ -194,16 +197,23 @@ impl<'a> OnlineService<'a> {
                 .find_by_id_scoped(target_id, &caller.scope)
                 .await?
         }
-        .ok_or_else(|| AppError::Forbidden("目标用户不存在或超出数据范围".into()))?;
+        .ok_or_else(|| {
+            AppError::forbidden("online.target_forbidden", "目标用户不存在或超出数据范围")
+        })?;
 
         if !caller.is_super && self.roles.has_role_code(target_id, SUPER_ROLE_CODE).await? {
-            return Err(AppError::Forbidden("无权操作超级管理员".into()));
+            return Err(AppError::forbidden(
+                "user.forbidden_super",
+                "无权操作超级管理员",
+            ));
         }
 
         self.users
             .bump_token_version(target_id, caller.user_id, &caller.scope)
             .await?
-            .ok_or_else(|| AppError::Forbidden("目标用户不存在或超出数据范围".into()))?;
+            .ok_or_else(|| {
+                AppError::forbidden("online.target_forbidden", "目标用户不存在或超出数据范围")
+            })?;
 
         let operator_name = self
             .users

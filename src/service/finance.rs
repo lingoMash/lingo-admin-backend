@@ -52,7 +52,7 @@ impl<'a> FinanceService<'a> {
         self.finance
             .voucher(id, &caller.scope)
             .await?
-            .ok_or_else(|| AppError::NotFound("凭证不存在".into()))
+            .ok_or_else(|| AppError::not_found("finance.credential_not_found", "凭证不存在"))
     }
 
     /// 部门预算清单：范围条件由仓储注入。
@@ -122,8 +122,9 @@ fn normalize_voucher_query(query: &FinVoucherQuery) -> Result<FinVoucherQuery, A
     if let Some(category) = category.as_deref()
         && !FINANCE_CATEGORIES.contains(&category)
     {
-        return Err(AppError::BadRequest(
-            "科目类别只能为 revenue 或 expense".into(),
+        return Err(AppError::bad_request(
+            "finance.category_invalid",
+            "科目类别只能为 revenue 或 expense",
         ));
     }
     let period = match query.period.as_deref() {
@@ -157,7 +158,10 @@ pub fn normalize_period(period: Option<&str>) -> Result<String, AppError> {
             (1..=12).contains(&month)
         };
     if !valid_month {
-        return Err(AppError::BadRequest("会计期间格式应为 YYYY-MM".into()));
+        return Err(AppError::bad_request(
+            "finance.period_invalid",
+            "会计期间格式应为 YYYY-MM",
+        ));
     }
     Ok(value)
 }
@@ -327,7 +331,8 @@ mod tests {
         ids: &std::sync::Arc<crate::utils::id::Snowflake>,
     ) {
         let system = SystemChannel::new(pool.clone(), ids.clone());
-        crate::bootstrap::reconcile_tools(&system, &tool_catalog::catalog())
+        system
+            .reconcile_tools(&tool_catalog::catalog())
             .await
             .expect("工具对账失败");
     }

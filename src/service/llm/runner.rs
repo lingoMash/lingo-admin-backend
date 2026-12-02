@@ -121,6 +121,8 @@ pub struct RunJob {
     pub timeout: Duration,
     /// 静态系统提示
     pub system_prompt: String,
+    /// 调用者界面语言（BCP 47）；用于追加回答语言约束
+    pub locale: Option<String>,
     /// 用户提示：每轮前置拼接到最后一条用户消息，仅本次调用生效
     pub user_prompt: Option<String>,
     /// 提示词版本 id；提示词管理未接线时为空
@@ -312,6 +314,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         conversation_id: job.conversation_id,
                         token_budget: job.context_token_budget,
                         system_prompt: &job.system_prompt,
+                        locale: job.locale.as_deref(),
                         tool_hint: tool_hint.as_deref(),
                         user_prompt: job.user_prompt.as_deref(),
                         prompt_version: job.prompt_version,
@@ -1068,6 +1071,7 @@ mod tests {
                 prompt_version_id: None,
                 agent_id: None,
                 agent_version_id: None,
+                locale: None,
             }))
         }
 
@@ -1190,6 +1194,7 @@ mod tests {
             limits,
             timeout: Duration::from_secs(1),
             system_prompt: "你是助手".to_string(),
+            locale: None,
             user_prompt: None,
             prompt_version: None,
             working_state_enabled: true,

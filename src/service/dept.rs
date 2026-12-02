@@ -69,9 +69,9 @@ impl<'a> DeptService<'a> {
             .depts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("部门不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("dept.not_found", "部门不存在"))?;
         if !in_dept_subtree(caller, dept.id) {
-            return Err(AppError::NotFound("部门不存在".into()));
+            return Err(AppError::not_found("dept.not_found", "部门不存在"));
         }
         Ok(dept)
     }
@@ -99,19 +99,26 @@ impl<'a> DeptService<'a> {
             .depts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("部门不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("dept.not_found", "部门不存在"))?;
 
         if !caller.is_super && !in_dept_subtree(caller, id) {
-            return Err(AppError::Forbidden("无权修改该部门".into()));
+            return Err(AppError::forbidden(
+                "dept.forbidden_modify",
+                "无权修改该部门",
+            ));
         }
 
         if let Some(pid) = draft.pid {
             if pid == id {
-                return Err(AppError::BadRequest("父级部门不能是自身".into()));
+                return Err(AppError::bad_request(
+                    "dept.parent_self",
+                    "父级部门不能是自身",
+                ));
             }
             if self.depts.is_descendant_of(pid, id).await? {
-                return Err(AppError::BadRequest(
-                    "不能把部门移动到自己的子部门下".into(),
+                return Err(AppError::bad_request(
+                    "dept.move_to_descendant",
+                    "不能把部门移动到自己的子部门下",
                 ));
             }
         }
@@ -122,40 +129,47 @@ impl<'a> DeptService<'a> {
         self.depts
             .update(id, &input)
             .await?
-            .ok_or_else(|| AppError::NotFound("部门不存在".into()))
+            .ok_or_else(|| AppError::not_found("dept.not_found", "部门不存在"))
     }
 
     /// 删除部门，存在下级节点或用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dept.delete").await?;
         if self.depts.find(id).await?.is_none() {
-            return Err(AppError::NotFound("部门不存在".into()));
+            return Err(AppError::not_found("dept.not_found", "部门不存在"));
         }
         if !caller.is_super && !in_dept_subtree(caller, id) {
-            return Err(AppError::Forbidden("无权删除该部门".into()));
+            return Err(AppError::forbidden(
+                "dept.forbidden_delete",
+                "无权删除该部门",
+            ));
         }
         if self.depts.count_children(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "该部门存在下级节点，请先移除下级节点".into(),
+            return Err(AppError::bad_request(
+                "dept.has_children",
+                "该部门存在下级节点，请先移除下级节点",
             ));
         }
         if self.depts.count_users(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "该部门下仍有用户（含已删除账号），请先调整用户归属".into(),
+            return Err(AppError::bad_request(
+                "dept.has_users",
+                "该部门下仍有用户（含已删除账号），请先调整用户归属",
             ));
         }
         if !self.depts.delete(id).await? {
             if self.depts.count_children(id).await? > 0 {
-                return Err(AppError::BadRequest(
-                    "该部门存在下级节点，请先移除下级节点".into(),
+                return Err(AppError::bad_request(
+                    "dept.has_children",
+                    "该部门存在下级节点，请先移除下级节点",
                 ));
             }
             if self.depts.count_users(id).await? > 0 {
-                return Err(AppError::BadRequest(
-                    "该部门下仍有用户（含已删除账号），请先调整用户归属".into(),
+                return Err(AppError::bad_request(
+                    "dept.has_users",
+                    "该部门下仍有用户（含已删除账号），请先调整用户归属",
                 ));
             }
-            return Err(AppError::NotFound("部门不存在".into()));
+            return Err(AppError::not_found("dept.not_found", "部门不存在"));
         }
         Ok(())
     }
@@ -176,8 +190,9 @@ impl<'a> DeptService<'a> {
             match draft.pid {
                 Some(pid) if in_dept_subtree(caller, pid) => {}
                 _ => {
-                    return Err(AppError::Forbidden(
-                        "只能在本人所在部门子树内维护部门".into(),
+                    return Err(AppError::forbidden(
+                        "dept.scope_forbidden",
+                        "只能在本人所在部门子树内维护部门",
                     ));
                 }
             }
@@ -186,11 +201,14 @@ impl<'a> DeptService<'a> {
         if let Some(pid) = draft.pid
             && self.depts.find(pid).await?.is_none()
         {
-            return Err(AppError::NotFound("父级部门不存在".into()));
+            return Err(AppError::not_found("dept.parent_missing", "父级部门不存在"));
         }
 
         if self.depts.name_exists(draft.pid, &name, exclude_id).await? {
-            return Err(AppError::BadRequest("同级部门名称已存在".into()));
+            return Err(AppError::bad_request(
+                "dept.name_exists",
+                "同级部门名称已存在",
+            ));
         }
 
         Ok(DeptInput {
@@ -207,23 +225,34 @@ impl<'a> DeptService<'a> {
 /// 字段校验：类型必须在四种标签内，父子组合不做限制。
 pub fn validate_dept(draft: &DeptDraft) -> Result<(), AppError> {
     if draft.name.trim().is_empty() {
-        return Err(AppError::BadRequest("部门名称不能为空".into()));
+        return Err(AppError::bad_request(
+            "dept.name_required",
+            "部门名称不能为空",
+        ));
     }
     if draft.name.trim().chars().count() > NAME_MAX {
-        return Err(AppError::BadRequest(format!(
-            "部门名称长度不能超过 {NAME_MAX} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("部门名称长度不能超过 {NAME_MAX} 个字符"),
+        ));
     }
     if !DEPT_TYPES.contains(&draft.dept_type.trim()) {
-        return Err(AppError::BadRequest(
-            "部门类型只能为 group / department / project / team".into(),
+        return Err(AppError::bad_request(
+            "dept.type_invalid",
+            "部门类型只能为 group / department / project / team",
         ));
     }
     if draft.status != 0 && draft.status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
     if draft.sort < 0 {
-        return Err(AppError::BadRequest("排序值不能为负数".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_sort",
+            "排序值不能为负数",
+        ));
     }
     if draft
         .leader
@@ -231,9 +260,10 @@ pub fn validate_dept(draft: &DeptDraft) -> Result<(), AppError> {
         .map(str::trim)
         .is_some_and(|leader| leader.chars().count() > LEADER_MAX)
     {
-        return Err(AppError::BadRequest(format!(
-            "负责人长度不能超过 {LEADER_MAX} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("负责人长度不能超过 {LEADER_MAX} 个字符"),
+        ));
     }
     Ok(())
 }

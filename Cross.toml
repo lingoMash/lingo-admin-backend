@@ -1,0 +1,19 @@
+# 可选：使用 cross 在任意宿主机上交叉编译 Linux 目标（依赖 Docker）。
+#
+# 安装：cargo install cross --git https://github.com/cross-rs/cross
+# 构建：
+#   cross build --release --locked --target x86_64-unknown-linux-gnu --features nats-bus,llm-genai
+#   cross build --release --locked --target aarch64-unknown-linux-gnu --features nats-bus,llm-genai
+#
+# aws-lc-sys（reqwest 的 rustls 后端）经 CMake 编译 C 代码，cross 镜像默认未安装 cmake，
+# 故在 pre-build 阶段补齐。
+
+[target.x86_64-unknown-linux-gnu]
+pre-build = [
+    "apt-get update && apt-get install -y --no-install-recommends cmake",
+]
+
+[target.aarch64-unknown-linux-gnu]
+pre-build = [
+    "apt-get update && apt-get install -y --no-install-recommends cmake",
+]

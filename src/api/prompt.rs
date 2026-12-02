@@ -202,7 +202,7 @@ pub async fn update(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let version_no = req
         .version_no
-        .ok_or_else(|| AppError::BadRequest("缺少提示词版本号".into()))?;
+        .ok_or_else(|| AppError::bad_request("prompt.version_missing", "缺少提示词版本号"))?;
     let caller = super::resolve_caller(&state, current.id).await?;
     let prompt = service(&state)
         .update(&caller, id, version_no, req.into_patch())
@@ -367,12 +367,17 @@ pub async fn eval(
     let service = service(&state);
     service.ensure_eval(&caller).await?;
     let Some(model) = state.llm.clone() else {
-        return Err(AppError::BadRequest("模型调用未启用，无法运行评测".into()));
+        return Err(AppError::bad_request(
+            "llm.disabled",
+            "模型调用未启用，无法运行评测",
+        ));
     };
     let (prompt, version, rendered) = service.render_current(&caller, id).await?;
     let report = crate::service::llm::eval::run_eval(&state.config.llm, model, &rendered)
         .await
-        .map_err(|error| AppError::BadRequest(format!("评测执行失败：{error}")))?;
+        .map_err(|error| {
+            AppError::bad_request("common.invalid_param", format!("评测执行失败：{error}"))
+        })?;
     let archived = service
         .save_eval(&caller, &prompt, &version, &report)
         .await?;

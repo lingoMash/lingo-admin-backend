@@ -30,8 +30,9 @@ pub use conversation::{
     MAX_TITLE_CHARS, MessageAttachment,
 };
 pub use intent::{
-    CONTEXT_DATA_POLICY, IntentHint, IntentKind, Relevance, TOOL_DATA_SAFETY_NOTICE,
-    compose_system_prompt, is_relevant_completion, understand_intent,
+    CONTEXT_DATA_POLICY, EN_US_LANGUAGE_DIRECTIVE, IntentHint, IntentKind, Relevance,
+    TOOL_DATA_SAFETY_NOTICE, ZH_CN_LANGUAGE_DIRECTIVE, compose_system_prompt,
+    is_relevant_completion, language_directive, understand_intent,
 };
 pub use memory::{
     MemoryKind, MemoryRecord, MemoryRejection, MemoryRepository, MemoryScopeKind, MemorySource,

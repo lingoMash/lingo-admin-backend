@@ -72,13 +72,16 @@ pub async fn test(
     ensure_super(&state, current.id).await?;
 
     if req.prompt.trim().is_empty() {
-        return Err(AppError::BadRequest("prompt 不能为空".to_string()));
+        return Err(AppError::bad_request(
+            "llm.prompt_required",
+            "prompt 不能为空",
+        ));
     }
 
     let model = state
         .llm
         .as_ref()
-        .ok_or_else(|| AppError::BadRequest("LLM 能力未启用".to_string()))?;
+        .ok_or_else(|| AppError::bad_request("llm.disabled", "LLM 能力未启用"))?;
 
     let system = req.system.or_else(|| {
         let prompt = state.config.llm.system_prompt.trim();
@@ -149,18 +152,22 @@ pub async fn attachment_links(
         }
         let id: i64 = raw
             .parse()
-            .map_err(|_| AppError::BadRequest("文件标识不合法".into()))?;
+            .map_err(|_| AppError::bad_request("file.identifier_invalid", "文件标识不合法"))?;
         if id <= 0 {
-            return Err(AppError::BadRequest("文件标识不合法".into()));
+            return Err(AppError::bad_request(
+                "file.identifier_invalid",
+                "文件标识不合法",
+            ));
         }
         if !ids.contains(&id) {
             ids.push(id);
         }
     }
     if ids.len() > MAX_LINK_REFRESH {
-        return Err(AppError::BadRequest(format!(
-            "一次最多刷新 {MAX_LINK_REFRESH} 个附件"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("一次最多刷新 {MAX_LINK_REFRESH} 个附件"),
+        ));
     }
 
     // 只对调用者数据范围内的文件签发；范围外或已删除的项不返回
@@ -201,8 +208,9 @@ pub async fn attachment_links(
 async fn ensure_super(state: &AppState, user_id: i64) -> Result<(), AppError> {
     let caller = super::resolve_caller(state, user_id).await?;
     if !caller.is_super {
-        return Err(AppError::Forbidden(
-            "仅超级管理员可操作模型配置".to_string(),
+        return Err(AppError::forbidden(
+            "llm.config_forbidden",
+            "仅超级管理员可操作模型配置",
         ));
     }
     Ok(())
@@ -214,7 +222,9 @@ fn llm_error(error: ModelError) -> AppError {
         ModelErrorKind::Auth
         | ModelErrorKind::InvalidRequest
         | ModelErrorKind::ContextLength
-        | ModelErrorKind::NotImplemented => AppError::BadRequest(error.message),
+        | ModelErrorKind::NotImplemented => {
+            AppError::bad_request("llm.invalid_request", error.message)
+        }
         ModelErrorKind::RateLimited
         | ModelErrorKind::Timeout
         | ModelErrorKind::Upstream

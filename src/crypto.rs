@@ -87,7 +87,7 @@ impl Crypto {
     /// 解密请求头中的 SM4 密钥与 IV。
     fn key_material(&self, cipher_hex: &str) -> Result<(Vec<u8>, Vec<u8>), AppError> {
         let cipher = hex::decode(cipher_hex)
-            .map_err(|_| AppError::BadRequest("加密密钥头格式非法".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密密钥头格式非法"))?;
         // 前端 sm-crypto 输出省略 SEC1 的 04 前缀，这里补齐后再做 C1C3C2 解析
         let mut payload = Vec::with_capacity(cipher.len() + 1);
         if cipher.first() != Some(&0x04) {
@@ -97,15 +97,18 @@ impl Crypto {
         let plain = self
             .decrypting
             .decrypt(&payload)
-            .map_err(|_| AppError::BadRequest("加密密钥头解密失败".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密密钥头解密失败"))?;
         let material: KeyMaterial = serde_json::from_slice(&plain)
-            .map_err(|_| AppError::BadRequest("加密密钥头内容非法".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密密钥头内容非法"))?;
         let key = hex::decode(material.key)
-            .map_err(|_| AppError::BadRequest("加密密钥格式非法".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密密钥格式非法"))?;
         let iv = hex::decode(material.iv)
-            .map_err(|_| AppError::BadRequest("加密 IV 格式非法".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密 IV 格式非法"))?;
         if key.len() != 16 || iv.len() != 16 {
-            return Err(AppError::BadRequest("加密密钥或 IV 长度非法".into()));
+            return Err(AppError::bad_request(
+                "common.crypto_failed",
+                "加密密钥或 IV 长度非法",
+            ));
         }
         Ok((key, iv))
     }
@@ -113,13 +116,13 @@ impl Crypto {
     /// 解密请求体信封并还原明文 JSON。
     fn decrypt_body(&self, key: &[u8], iv: &[u8], body: &[u8]) -> Result<Vec<u8>, AppError> {
         let envelope: EncryptedBody = serde_json::from_slice(body)
-            .map_err(|_| AppError::BadRequest("加密请求体格式非法".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密请求体格式非法"))?;
         let cipher = hex::decode(envelope.data)
-            .map_err(|_| AppError::BadRequest("加密请求体格式非法".into()))?;
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密请求体格式非法"))?;
         Sm4CbcDecryptor::new_from_slices(key, iv)
-            .map_err(|_| AppError::BadRequest("加密请求体解析失败".into()))?
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密请求体解析失败"))?
             .decrypt_padded_vec::<Pkcs7>(&cipher)
-            .map_err(|_| AppError::BadRequest("加密请求体解密失败".into()))
+            .map_err(|_| AppError::bad_request("common.crypto_failed", "加密请求体解密失败"))
     }
 
     /// 加密响应明文，返回（IV hex, 密文 hex）。
@@ -146,7 +149,8 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     let encrypted = req.headers().contains_key(HEADER_ENCRYPTED);
     let Some(crypto) = state.crypto.as_deref() else {
         if encrypted {
-            return AppError::BadRequest("服务端未启用加密通信".into()).into_response();
+            return AppError::bad_request("common.crypto_failed", "服务端未启用加密通信")
+                .into_response();
         }
         return next.run(req).await;
     };
@@ -169,7 +173,9 @@ async fn decrypt_request(crypto: &Crypto, req: Request) -> Result<(Request, Vec<
         .get(HEADER_KEY)
         .and_then(|value| value.to_str().ok())
     else {
-        return Err(AppError::BadRequest("缺少加密密钥头".into()).into_response());
+        return Err(
+            AppError::bad_request("common.crypto_failed", "缺少加密密钥头").into_response(),
+        );
     };
     let (key, iv) = crypto
         .key_material(key_hex)
@@ -180,7 +186,9 @@ async fn decrypt_request(crypto: &Crypto, req: Request) -> Result<(Request, Vec<
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(error = %error, "读取加密请求体失败");
-            return Err(AppError::BadRequest("请求体读取失败".into()).into_response());
+            return Err(
+                AppError::bad_request("common.invalid_param", "请求体读取失败").into_response(),
+            );
         }
     };
     let plain = if bytes.is_empty() {

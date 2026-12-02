@@ -109,7 +109,10 @@ fn requested_space_ids(params: &Value) -> Result<Option<Vec<i64>>, AppError> {
         return Ok(None);
     }
     let Some(items) = value.as_array() else {
-        return Err(AppError::BadRequest("spaceIds 必须是数组".into()));
+        return Err(AppError::bad_request(
+            "knowledge.space_ids_invalid",
+            "spaceIds 必须是数组",
+        ));
     };
     if items.is_empty() {
         return Ok(None);
@@ -121,7 +124,9 @@ fn requested_space_ids(params: &Value) -> Result<Option<Vec<i64>>, AppError> {
             Value::String(text) => text.trim().parse::<i64>().ok(),
             _ => None,
         }
-        .ok_or_else(|| AppError::BadRequest("spaceIds 元素必须是雪花 id".into()))?;
+        .ok_or_else(|| {
+            AppError::bad_request("knowledge.space_ids_invalid", "spaceIds 元素必须是雪花 id")
+        })?;
         ids.push(id);
     }
     Ok(Some(ids))
@@ -803,7 +808,7 @@ fn error_message(error: &AppError) -> String {
         | AppError::Unauthorized(message)
         | AppError::Forbidden(message)
         | AppError::NotFound(message)
-        | AppError::Conflict(message) => message.clone(),
+        | AppError::Conflict(message) => message.to_string(),
         AppError::Cache(_) => "缓存不可用".to_string(),
         AppError::Internal(error) => format!("{error}"),
     }
@@ -954,7 +959,7 @@ mod tests {
             AppError::BadRequest(message) => AppError::BadRequest(message.clone()),
             AppError::Forbidden(message) => AppError::Forbidden(message.clone()),
             AppError::Internal(error) => AppError::Internal(anyhow::anyhow!("{error}")),
-            _ => AppError::BadRequest("桩错误".to_string()),
+            _ => AppError::bad_request("tool.stub_error", "桩错误"),
         }
     }
 
@@ -1127,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn classifies_gateway_errors() {
         let invoker = Arc::new(StubInvoker {
-            error: Some(AppError::Forbidden("无权执行该操作".to_string())),
+            error: Some(AppError::forbidden("common.forbidden", "无权执行该操作")),
             ..StubInvoker::default()
         });
         let bridge = bridge(

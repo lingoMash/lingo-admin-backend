@@ -312,8 +312,14 @@ impl ChatSession {
         content: String,
         attachments: Vec<AttachmentRefPayload>,
         agent_id: Option<i64>,
+        locale: Option<String>,
     ) {
         self.reap_finished();
+
+        // 只固化短语言标识：异常上行值既不写入运行记录，也不进入提示词
+        let locale = locale
+            .map(|value| value.trim().chars().take(16).collect::<String>())
+            .filter(|value| !value.is_empty());
 
         if self.active.is_some() {
             self.fail(&request_id, "chat_busy", "上一条回复尚未结束");
@@ -456,6 +462,8 @@ impl ChatSession {
                     prompt_version_id: rendered.version_id,
                     agent_id: agent_snapshot.as_ref().map(|agent| agent.agent_id),
                     agent_version_id: agent_snapshot.as_ref().map(|agent| agent.agent_version_id),
+                    // 固化界面语言：重试与恢复 run 时沿用同一回答语言
+                    locale: locale.clone(),
                 },
                 &worker_id,
                 lease_seconds,
@@ -499,6 +507,7 @@ impl ChatSession {
             lease_seconds,
             rendered_prompt: Some(rendered),
             agent: agent_snapshot,
+            locale,
         });
         let semaphore = self.state.llm_semaphore.clone();
         let handle = tokio::spawn(async move {

@@ -42,7 +42,7 @@ impl<'a> PostService<'a> {
         self.posts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("岗位不存在".into()))
+            .ok_or_else(|| AppError::not_found("post.not_found", "岗位不存在"))
     }
 
     /// 新增岗位，名称全局唯一。
@@ -54,7 +54,7 @@ impl<'a> PostService<'a> {
         ensure_tool(caller, self.tools, "post.create").await?;
         let input = normalize(draft)?;
         if self.posts.name_exists(&input.name, None).await? {
-            return Err(AppError::BadRequest("岗位名称已存在".into()));
+            return Err(AppError::bad_request("post.name_exists", "岗位名称已存在"));
         }
         Ok(self.posts.create(&input).await?)
     }
@@ -69,27 +69,28 @@ impl<'a> PostService<'a> {
         ensure_tool(caller, self.tools, "post.update").await?;
         let input = normalize(draft)?;
         if self.posts.name_exists(&input.name, Some(id)).await? {
-            return Err(AppError::BadRequest("岗位名称已存在".into()));
+            return Err(AppError::bad_request("post.name_exists", "岗位名称已存在"));
         }
         self.posts
             .update(id, &input)
             .await?
-            .ok_or_else(|| AppError::NotFound("岗位不存在".into()))
+            .ok_or_else(|| AppError::not_found("post.not_found", "岗位不存在"))
     }
 
     /// 删除岗位，存在关联用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "post.delete").await?;
         if self.posts.find(id).await?.is_none() {
-            return Err(AppError::NotFound("岗位不存在".into()));
+            return Err(AppError::not_found("post.not_found", "岗位不存在"));
         }
         if self.posts.count_users(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "该岗位下仍有用户（含已删除账号），请先调整用户岗位".into(),
+            return Err(AppError::bad_request(
+                "post.has_users",
+                "该岗位下仍有用户（含已删除账号），请先调整用户岗位",
             ));
         }
         if !self.posts.delete(id).await? {
-            return Err(AppError::NotFound("岗位不存在".into()));
+            return Err(AppError::not_found("post.not_found", "岗位不存在"));
         }
         Ok(())
     }
@@ -99,29 +100,43 @@ impl<'a> PostService<'a> {
 fn normalize(draft: &PostDraft) -> Result<PostInput, AppError> {
     let name = draft.name.trim();
     if name.is_empty() {
-        return Err(AppError::BadRequest("岗位名称不能为空".into()));
+        return Err(AppError::bad_request(
+            "post.name_required",
+            "岗位名称不能为空",
+        ));
     }
     if name.chars().count() > NAME_MAX {
-        return Err(AppError::BadRequest(format!(
-            "岗位名称长度不能超过 {NAME_MAX} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("岗位名称长度不能超过 {NAME_MAX} 个字符"),
+        ));
     }
 
     let description = draft.description.trim();
     if description.is_empty() {
-        return Err(AppError::BadRequest("岗位说明不能为空".into()));
+        return Err(AppError::bad_request(
+            "post.description_required",
+            "岗位说明不能为空",
+        ));
     }
     if description.chars().count() > DESCRIPTION_MAX {
-        return Err(AppError::BadRequest(format!(
-            "岗位说明长度不能超过 {DESCRIPTION_MAX} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("岗位说明长度不能超过 {DESCRIPTION_MAX} 个字符"),
+        ));
     }
 
     if draft.status != 0 && draft.status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
     if draft.sort < 0 {
-        return Err(AppError::BadRequest("排序值不能为负数".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_sort",
+            "排序值不能为负数",
+        ));
     }
 
     Ok(PostInput {

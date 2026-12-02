@@ -2,9 +2,9 @@ use serde_json::{Value, json};
 
 use crate::domain::ToolSpec;
 
-/// 代码注册表：以声明方式描述全部工具能力，启动时由系统通道对账入库。
+/// 代码注册表：以声明方式描述全部工具能力，是 `sql/lingomesh_init.sql` 工具种子的生成依据。
 ///
-/// 注册只描述能力，不产生任何授权；工具实现与入口在统一网关中挂接。
+/// 运行时以数据库 `sys_tool` 为准；本模块供测试校验与配置脚本维护，不再在启动时对账入库。
 pub fn catalog() -> Vec<ToolSpec> {
     let mut tools = Vec::new();
     tools.extend(management_tools());

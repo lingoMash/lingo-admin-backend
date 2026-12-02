@@ -121,11 +121,17 @@ impl<'a> KnowledgeSearchService<'a> {
         ensure_tool(caller, self.tools, tool_name).await?;
         let query = query.trim();
         if query.is_empty() {
-            return Err(AppError::BadRequest("检索内容不能为空".into()));
+            return Err(AppError::bad_request(
+                "knowledge.query_required",
+                "检索内容不能为空",
+            ));
         }
         let terms = tokenize_terms(query);
         if terms.is_empty() {
-            return Err(AppError::BadRequest("请输入有效的检索词".into()));
+            return Err(AppError::bad_request(
+                "knowledge.query_invalid",
+                "请输入有效的检索词",
+            ));
         }
         let limit = if limit <= 0 {
             DEFAULT_LIMIT

@@ -252,6 +252,8 @@ pub struct ChatMessagePayload {
         deserialize_with = "crate::utils::id_json::deserialize_opt_id"
     )]
     pub agent_id: Option<i64>,
+    /// 调用者界面语言（BCP 47，如 zh-CN / en-US）；用于约束模型回答语言
+    pub locale: Option<String>,
 }
 
 /// 上行附件引用：只传文件 id 与可选展示路径。

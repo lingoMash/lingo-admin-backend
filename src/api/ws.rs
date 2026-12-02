@@ -62,7 +62,7 @@ pub async fn connect(
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
     if !state.config.ws.enabled {
-        return Err(AppError::NotFound("接口不存在".into()));
+        return Err(AppError::not_found("common.not_found", "接口不存在"));
     }
 
     let origin = headers
@@ -73,7 +73,10 @@ pub async fn connect(
         effective_host(&headers),
         &state.config.ws.allowed_origins,
     ) {
-        return Err(AppError::Forbidden("WebSocket 来源不被允许".into()));
+        return Err(AppError::forbidden(
+            "auth.ws_origin_forbidden",
+            "WebSocket 来源不被允许",
+        ));
     }
 
     let protocols: Vec<&str> = ws
@@ -81,13 +84,13 @@ pub async fn connect(
         .filter_map(|value| value.to_str().ok())
         .collect();
     if !realtime::supports_protocol(protocols.iter().copied()) {
-        return Err(AppError::BadRequest(format!(
-            "缺少 WebSocket 子协议 {}",
-            protocol::SUBPROTOCOL
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("缺少 WebSocket 子协议 {}", protocol::SUBPROTOCOL),
+        ));
     }
     let token = realtime::ticket_from_protocols(protocols.iter().copied())
-        .ok_or_else(|| AppError::Unauthorized("缺少连接票据".into()))?;
+        .ok_or_else(|| AppError::unauthorized("auth.ws_ticket_missing", "缺少连接票据"))?;
 
     let store =
         realtime::TicketStore::new(state.cache.as_ref(), state.config.ws.ticket_ttl_seconds);
@@ -95,7 +98,7 @@ pub async fn connect(
         .consume(&token)
         .await
         .map_err(AppError::Cache)?
-        .ok_or_else(|| AppError::Unauthorized("连接票据无效或已过期".into()))?;
+        .ok_or_else(|| AppError::unauthorized("auth.ws_ticket_invalid", "连接票据无效或已过期"))?;
 
     // 票据签发后账号可能被停用、令牌可能被登出撤销：升级前全部复核一次
     let revoked: Option<bool> = state
@@ -104,22 +107,28 @@ pub async fn connect(
         .await
         .map_err(AppError::Cache)?;
     if revoked.unwrap_or(false) {
-        return Err(AppError::Unauthorized("令牌已失效".into()));
+        return Err(AppError::unauthorized("auth.token_invalid", "令牌已失效"));
     }
     let auth = state
         .repos
         .users
         .auth_state(ticket.user_id)
         .await?
-        .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+        .ok_or_else(|| AppError::unauthorized("user.not_found", "用户不存在"))?;
     if auth.status != 1 {
-        return Err(AppError::Forbidden("账号已禁用".into()));
+        return Err(AppError::forbidden("auth.account_disabled", "账号已禁用"));
     }
     if auth.token_version != ticket.token_version {
-        return Err(AppError::Unauthorized("令牌已失效，请重新登录".into()));
+        return Err(AppError::unauthorized(
+            "auth.token_invalid",
+            "令牌已失效，请重新登录",
+        ));
     }
     if ticket.exp <= Utc::now().timestamp() {
-        return Err(AppError::Unauthorized("访问令牌已过期".into()));
+        return Err(AppError::unauthorized(
+            "auth.token_expired",
+            "访问令牌已过期",
+        ));
     }
 
     let mut upgrade = ws

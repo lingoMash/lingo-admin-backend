@@ -79,6 +79,8 @@ pub struct RunInput {
     pub rendered_prompt: Option<crate::domain::RenderedPrompt>,
     /// 固定的 Agent 版本快照；为空表示旧路径
     pub agent: Option<AgentVersionSnapshot>,
+    /// 调用者界面语言（BCP 47）；用于追加回答语言约束
+    pub locale: Option<String>,
 }
 
 /// run 装配器：把稳定依赖与单次输入合成为 [`RunJob`]。
@@ -110,6 +112,7 @@ impl RunAssembler {
             lease_seconds,
             rendered_prompt,
             agent,
+            locale,
         } = input;
         let config = self.deps.config.as_ref();
         // 入口未提供渲染结果时回退配置；提示词管理未接线时的默认行为
@@ -184,6 +187,7 @@ impl RunAssembler {
             limits: record.apply_limits(chat::run_limits(config)),
             timeout: Duration::from_secs(config.timeout_seconds.max(1)),
             system_prompt: rendered.system,
+            locale,
             user_prompt: rendered.user,
             prompt_version: rendered.version_id,
             working_state_enabled: config.working_state_enabled,
@@ -561,6 +565,7 @@ mod tests {
             prompt_version_id: None,
             agent_id: None,
             agent_version_id: None,
+            locale: None,
         }
     }
 
@@ -603,6 +608,7 @@ mod tests {
             lease_seconds: 60,
             rendered_prompt: None,
             agent: None,
+            locale: None,
         }
     }
 
@@ -624,6 +630,14 @@ mod tests {
     async fn default_title_marks_title_pending() {
         let job = assembler(false).assemble(input(conversation(DEFAULT_CONVERSATION_TITLE)));
         assert!(job.title_pending);
+    }
+
+    #[tokio::test]
+    async fn locale_flows_from_input_to_job() {
+        let mut value = input(conversation("会话"));
+        value.locale = Some("en-US".to_string());
+        let job = assembler(false).assemble(value);
+        assert_eq!(job.locale.as_deref(), Some("en-US"));
     }
 
     #[tokio::test]

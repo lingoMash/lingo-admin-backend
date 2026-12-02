@@ -70,7 +70,7 @@ impl<'a> StorageService<'a> {
         self.storages
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))
     }
 
     /// 新增连接：首个启用的连接自动成为默认连接。
@@ -82,7 +82,10 @@ impl<'a> StorageService<'a> {
         ensure_tool(caller, self.tools, "storage.create").await?;
         let input = self.normalize(draft, None)?;
         if self.storages.name_exists(&input.name, None).await? {
-            return Err(AppError::BadRequest("存储连接名称已存在".into()));
+            return Err(AppError::bad_request(
+                "storage.name_exists",
+                "存储连接名称已存在",
+            ));
         }
         let mut storage = self.storages.create(&input).await?;
         // 首个连接自动成为默认连接，保证上传无需额外配置即可用
@@ -105,7 +108,7 @@ impl<'a> StorageService<'a> {
             .storages
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))?;
         let input = self.normalize(draft, Some(&existing))?;
 
         if self.storages.count_files(id).await? > 0
@@ -115,20 +118,27 @@ impl<'a> StorageService<'a> {
                 || input.region != existing.region
                 || input.bucket != existing.bucket)
         {
-            return Err(AppError::BadRequest(
-                "该连接下已有文件，不能修改存储类型、根目录、端点或存储桶".into(),
+            return Err(AppError::bad_request(
+                "storage.in_use_immutable",
+                "该连接下已有文件，不能修改存储类型、根目录、端点或存储桶",
             ));
         }
         if existing.is_default && input.status != 1 {
-            return Err(AppError::BadRequest("默认连接不能停用".into()));
+            return Err(AppError::bad_request(
+                "storage.default_no_disable",
+                "默认连接不能停用",
+            ));
         }
         if self.storages.name_exists(&input.name, Some(id)).await? {
-            return Err(AppError::BadRequest("存储连接名称已存在".into()));
+            return Err(AppError::bad_request(
+                "storage.name_exists",
+                "存储连接名称已存在",
+            ));
         }
         self.storages
             .update(id, &input)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))
     }
 
     /// 删除连接：默认连接与仍有文件的连接不可删除。
@@ -138,19 +148,21 @@ impl<'a> StorageService<'a> {
             .storages
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))?;
         if existing.is_default {
-            return Err(AppError::BadRequest(
-                "默认连接不能删除，请先将其它连接设为默认".into(),
+            return Err(AppError::bad_request(
+                "storage.default_no_delete",
+                "默认连接不能删除，请先将其它连接设为默认",
             ));
         }
         if self.storages.count_files(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "该连接下仍有文件，请先清理文件".into(),
+            return Err(AppError::bad_request(
+                "storage.has_files",
+                "该连接下仍有文件，请先清理文件",
             ));
         }
         if !self.storages.delete(id).await? {
-            return Err(AppError::NotFound("存储连接不存在".into()));
+            return Err(AppError::not_found("storage.not_found", "存储连接不存在"));
         }
         Ok(())
     }
@@ -162,12 +174,15 @@ impl<'a> StorageService<'a> {
             .storages
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))?;
         if existing.status != 1 {
-            return Err(AppError::BadRequest("停用的连接不能设为默认".into()));
+            return Err(AppError::bad_request(
+                "storage.disabled_no_default",
+                "停用的连接不能设为默认",
+            ));
         }
         if !self.storages.set_default(id).await? {
-            return Err(AppError::NotFound("存储连接不存在".into()));
+            return Err(AppError::not_found("storage.not_found", "存储连接不存在"));
         }
         self.get_unchecked(id).await
     }
@@ -187,9 +202,10 @@ impl<'a> StorageService<'a> {
         ensure_tool(caller, self.tools, "storage.settings.update").await?;
         let max_upload_mb = usize::try_from(max_upload_mb).unwrap_or(0);
         if max_upload_mb == 0 || max_upload_mb > MAX_UPLOAD_MB as usize {
-            return Err(AppError::BadRequest(format!(
-                "上传上限须为 1-{MAX_UPLOAD_MB} MB"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("上传上限须为 1-{MAX_UPLOAD_MB} MB"),
+            ));
         }
         Ok(self
             .storages
@@ -204,19 +220,18 @@ impl<'a> StorageService<'a> {
             .storages
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))?;
         let driver = storage::build(&storage)?;
-        driver
-            .health()
-            .await
-            .map_err(|error| AppError::BadRequest(format!("连接测试失败: {error}")))
+        driver.health().await.map_err(|error| {
+            AppError::bad_request("common.invalid_param", format!("连接测试失败: {error}"))
+        })
     }
 
     async fn get_unchecked(&self, id: i64) -> Result<Storage, AppError> {
         self.storages
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("存储连接不存在".into()))
+            .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))
     }
 
     /// 读取全局设置；未初始化时回退到配置默认值，保证首次启动即可读。
@@ -249,19 +264,29 @@ impl<'a> StorageService<'a> {
     fn validate_common(&self, draft: &StorageDraft) -> Result<NormalizedCommon, AppError> {
         let name = draft.name.trim();
         if name.is_empty() {
-            return Err(AppError::BadRequest("存储连接名称不能为空".into()));
+            return Err(AppError::bad_request(
+                "storage.name_required",
+                "存储连接名称不能为空",
+            ));
         }
         if name.chars().count() > NAME_MAX {
-            return Err(AppError::BadRequest(format!(
-                "存储连接名称长度不能超过 {NAME_MAX} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("存储连接名称长度不能超过 {NAME_MAX} 个字符"),
+            ));
         }
         if draft.status != 0 && draft.status != 1 {
-            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+            return Err(AppError::bad_request(
+                "user.status_invalid",
+                "状态只能为 0 或 1",
+            ));
         }
         let driver = draft.driver.trim().to_lowercase();
         if driver != "local" && driver != "s3" {
-            return Err(AppError::BadRequest("存储类型只能为 local 或 s3".into()));
+            return Err(AppError::bad_request(
+                "storage.type_invalid",
+                "存储类型只能为 local 或 s3",
+            ));
         }
 
         let remark = draft
@@ -270,9 +295,10 @@ impl<'a> StorageService<'a> {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         if remark.is_some_and(|value| value.chars().count() > REMARK_MAX) {
-            return Err(AppError::BadRequest(format!(
-                "备注长度不能超过 {REMARK_MAX} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("备注长度不能超过 {REMARK_MAX} 个字符"),
+            ));
         }
 
         let secret_key = draft
@@ -324,14 +350,18 @@ impl<'a> StorageService<'a> {
     ) -> Result<StorageInput, AppError> {
         let endpoint = required(draft.endpoint.as_deref(), "对象存储端点")?;
         if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-            return Err(AppError::BadRequest(
-                "对象存储端点必须以 http:// 或 https:// 开头".into(),
+            return Err(AppError::bad_request(
+                "storage.endpoint_invalid",
+                "对象存储端点必须以 http:// 或 https:// 开头",
             ));
         }
         let bucket = required(draft.bucket.as_deref(), "存储桶名称")?;
         let access_key = required(draft.access_key.as_deref(), "AccessKey")?;
         if common.secret_key.is_none() && existing.is_none() {
-            return Err(AppError::BadRequest("SecretKey 不能为空".into()));
+            return Err(AppError::bad_request(
+                "storage.secret_required",
+                "SecretKey 不能为空",
+            ));
         }
         let region = draft
             .region
@@ -370,7 +400,7 @@ fn required(value: Option<&str>, label: &str) -> Result<String, AppError> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| AppError::BadRequest(format!("{label}不能为空")))
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", format!("{label}不能为空")))
 }
 
 /// 存储连接对外视图：SecretKey 只暴露是否已配置。

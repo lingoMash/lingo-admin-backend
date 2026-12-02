@@ -209,7 +209,7 @@ impl<'a> UserService<'a> {
             .users
             .find_by_id_scoped(id, &caller.scope)
             .await?
-            .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("user.not_found", "用户不存在"))?;
 
         let roles = self.roles.roles_of_users(&[id]).await?;
         let dept_name = self.depts.find(user.dept_id).await?.map(|dept| dept.name);
@@ -237,10 +237,16 @@ impl<'a> UserService<'a> {
         let user_name = validate_user_name(&draft.user_name)?;
         validate_password(&draft.password)?;
         if self.users.user_name_taken(&user_name).await? {
-            return Err(AppError::BadRequest("用户名已存在".into()));
+            return Err(AppError::bad_request(
+                "user.username_exists",
+                "用户名已存在",
+            ));
         }
         if draft.status != 0 && draft.status != 1 {
-            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+            return Err(AppError::bad_request(
+                "user.status_invalid",
+                "状态只能为 0 或 1",
+            ));
         }
 
         let profile = normalize_profile(&UserProfileInput {
@@ -294,10 +300,16 @@ impl<'a> UserService<'a> {
         }
         if let Some(status) = draft.status {
             if status != 0 && status != 1 {
-                return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+                return Err(AppError::bad_request(
+                    "user.status_invalid",
+                    "状态只能为 0 或 1",
+                ));
             }
             if id == caller.user_id && status == 0 {
-                return Err(AppError::BadRequest("不能禁用当前登录账号".into()));
+                return Err(AppError::bad_request(
+                    "user.cannot_disable_self",
+                    "不能禁用当前登录账号",
+                ));
             }
             if status == 0 {
                 self.ensure_not_last_active_super(id).await?;
@@ -337,7 +349,7 @@ impl<'a> UserService<'a> {
                 &caller.scope,
             )
             .await?
-            .ok_or_else(|| AppError::Forbidden("无权修改该用户".into()))
+            .ok_or_else(|| AppError::forbidden("user.forbidden_modify", "无权修改该用户"))
     }
 
     /// 启停用户。
@@ -349,10 +361,16 @@ impl<'a> UserService<'a> {
     ) -> Result<(), AppError> {
         self.ensure_can_manage(caller, id, TOOL_USER_UPDATE).await?;
         if status != 0 && status != 1 {
-            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+            return Err(AppError::bad_request(
+                "user.status_invalid",
+                "状态只能为 0 或 1",
+            ));
         }
         if id == caller.user_id && status == 0 {
-            return Err(AppError::BadRequest("不能禁用当前登录账号".into()));
+            return Err(AppError::bad_request(
+                "user.cannot_disable_self",
+                "不能禁用当前登录账号",
+            ));
         }
         if status == 0 {
             self.ensure_not_last_active_super(id).await?;
@@ -362,7 +380,10 @@ impl<'a> UserService<'a> {
             .update_status(id, status, caller.user_id, &caller.scope)
             .await?
         {
-            return Err(AppError::Forbidden("无权修改该用户".into()));
+            return Err(AppError::forbidden(
+                "user.forbidden_modify",
+                "无权修改该用户",
+            ));
         }
         Ok(())
     }
@@ -371,7 +392,10 @@ impl<'a> UserService<'a> {
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         self.ensure_can_manage(caller, id, TOOL_USER_DELETE).await?;
         if id == caller.user_id {
-            return Err(AppError::BadRequest("不能删除当前登录账号".into()));
+            return Err(AppError::bad_request(
+                "user.cannot_delete_self",
+                "不能删除当前登录账号",
+            ));
         }
         self.ensure_not_last_active_super(id).await?;
         if !self
@@ -379,7 +403,10 @@ impl<'a> UserService<'a> {
             .soft_delete(id, caller.user_id, &caller.scope)
             .await?
         {
-            return Err(AppError::Forbidden("无权删除该用户".into()));
+            return Err(AppError::forbidden(
+                "user.forbidden_delete",
+                "无权删除该用户",
+            ));
         }
         Ok(())
     }
@@ -400,7 +427,10 @@ impl<'a> UserService<'a> {
             .update_password(id, &password_hash, caller.user_id, &caller.scope)
             .await?
         {
-            return Err(AppError::Forbidden("无权修改该用户".into()));
+            return Err(AppError::forbidden(
+                "user.forbidden_modify",
+                "无权修改该用户",
+            ));
         }
         Ok(())
     }
@@ -411,13 +441,14 @@ impl<'a> UserService<'a> {
             .users
             .find_by_id(target_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("user.not_found", "用户不存在"))?;
         if target.status != 1 || !self.roles.has_role_code(target_id, SUPER_ROLE_CODE).await? {
             return Ok(());
         }
         if self.roles.count_active_supers().await? <= 1 {
-            return Err(AppError::Forbidden(
-                "系统必须保留至少一个可用的超级管理员".into(),
+            return Err(AppError::forbidden(
+                "user.super_required",
+                "系统必须保留至少一个可用的超级管理员",
             ));
         }
         Ok(())
@@ -433,7 +464,7 @@ impl<'a> UserService<'a> {
         self.users
             .find_by_id(target_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("user.not_found", "用户不存在"))?;
 
         if !caller.is_super {
             // 先判能力授权，避免无权用户通过错误差异探测目标是否存在/是否在范围内
@@ -444,10 +475,16 @@ impl<'a> UserService<'a> {
                 .await?
                 .is_none()
             {
-                return Err(AppError::Forbidden("无权操作该用户".into()));
+                return Err(AppError::forbidden(
+                    "user.forbidden_operate",
+                    "无权操作该用户",
+                ));
             }
             if self.roles.has_role_code(target_id, SUPER_ROLE_CODE).await? {
-                return Err(AppError::Forbidden("无权修改超级管理员".into()));
+                return Err(AppError::forbidden(
+                    "user.forbidden_super",
+                    "无权修改超级管理员",
+                ));
             }
             self.ensure_target_within_authority(caller, target_id)
                 .await?;
@@ -474,7 +511,10 @@ impl<'a> UserService<'a> {
             .iter()
             .any(|role| !assignable.contains(&role.id))
         {
-            return Err(AppError::Forbidden("无权管理权限高于自己的用户".into()));
+            return Err(AppError::forbidden(
+                "user.forbidden_manage_higher",
+                "无权管理权限高于自己的用户",
+            ));
         }
         Ok(())
     }
@@ -485,17 +525,20 @@ impl<'a> UserService<'a> {
         dept_id: i64,
     ) -> Result<(), AppError> {
         if self.depts.find(dept_id).await?.is_none() {
-            return Err(AppError::BadRequest("部门不存在".into()));
+            return Err(AppError::bad_request("dept.not_found", "部门不存在"));
         }
         if !caller.is_super && !in_dept_subtree(caller, dept_id) {
-            return Err(AppError::Forbidden("无权把用户调整到该部门".into()));
+            return Err(AppError::forbidden(
+                "user.dept_forbidden",
+                "无权把用户调整到该部门",
+            ));
         }
         Ok(())
     }
 
     async fn ensure_post_exists(&self, post_id: i64) -> Result<(), AppError> {
         if self.posts.find(post_id).await?.is_none() {
-            return Err(AppError::BadRequest("岗位不存在".into()));
+            return Err(AppError::bad_request("post.not_found", "岗位不存在"));
         }
         Ok(())
     }
@@ -510,7 +553,10 @@ impl<'a> UserService<'a> {
         }
         let assignable = assignable_role_ids(self.roles, caller).await?;
         if role_ids.iter().any(|id| !assignable.contains(id)) {
-            return Err(AppError::Forbidden("存在不可分配的角色".into()));
+            return Err(AppError::forbidden(
+                "user.roles_unassignable",
+                "存在不可分配的角色",
+            ));
         }
         Ok(())
     }
@@ -520,16 +566,18 @@ impl<'a> UserService<'a> {
 fn validate_user_name(value: &str) -> Result<String, AppError> {
     let user_name = value.trim();
     if !(USER_NAME_MIN..=USER_NAME_MAX).contains(&user_name.chars().count()) {
-        return Err(AppError::BadRequest(format!(
-            "用户名长度须为 {USER_NAME_MIN}-{USER_NAME_MAX} 位"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("用户名长度须为 {USER_NAME_MIN}-{USER_NAME_MAX} 位"),
+        ));
     }
     if !user_name
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
     {
-        return Err(AppError::BadRequest(
-            "用户名只能由字母、数字与下划线组成".into(),
+        return Err(AppError::bad_request(
+            "user.username_invalid",
+            "用户名只能由字母、数字与下划线组成",
         ));
     }
     Ok(user_name.to_string())
@@ -540,7 +588,10 @@ fn normalize_profile(input: &UserProfileInput) -> Result<UserProfileInput, AppEr
     if let Some(gender) = input.gender
         && !(0..=1).contains(&gender)
     {
-        return Err(AppError::BadRequest("性别取值只能是 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.gender_invalid",
+            "性别取值只能是 0 或 1",
+        ));
     }
 
     Ok(UserProfileInput {
@@ -561,18 +612,20 @@ fn normalize_text(
         return Ok(None);
     };
     if text.chars().count() > max {
-        return Err(AppError::BadRequest(format!(
-            "{field}长度不能超过 {max} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("{field}长度不能超过 {max} 个字符"),
+        ));
     }
     Ok(Some(text.to_string()))
 }
 
 fn validate_password(password: &str) -> Result<(), AppError> {
     if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&password.chars().count()) {
-        return Err(AppError::BadRequest(format!(
-            "密码长度须为 {PASSWORD_MIN}-{PASSWORD_MAX} 位"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("密码长度须为 {PASSWORD_MIN}-{PASSWORD_MAX} 位"),
+        ));
     }
     Ok(())
 }
@@ -830,7 +883,7 @@ mod pg_tests {
         };
         assert!(matches!(
             service.reset_password(&caller, target_id, "123456").await,
-            Err(AppError::Forbidden(ref message)) if message == "无权管理权限高于自己的用户"
+            Err(AppError::Forbidden(ref message)) if message.as_str() == "无权管理权限高于自己的用户"
         ));
 
         // 移除高权限角色后即可管理

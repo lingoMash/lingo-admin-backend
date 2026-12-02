@@ -95,7 +95,10 @@ impl ToolGateway<'_> {
         if let Err(error) = validate_params(&tool.input_schema, params) {
             let result = format!("400: 参数校验失败: {error}");
             self.record(caller, name, params, result, started).await;
-            return Err(AppError::BadRequest(format!("参数校验失败: {error}")));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("参数校验失败: {error}"),
+            ));
         }
 
         let outcome = self.dispatch(caller, &tool.name, params).await;
@@ -117,7 +120,7 @@ impl ToolGateway<'_> {
     ) -> Result<Value, AppError> {
         self.record(caller, name, params, format!("403: {reason}"), started)
             .await;
-        Err(AppError::Forbidden("无权执行该操作".into()))
+        Err(AppError::forbidden("common.forbidden", "无权执行该操作"))
     }
 
     /// 审计失败不改变调用结果，只记录错误。
@@ -269,13 +272,16 @@ fn dict_item_draft(params: &Value) -> Result<DictItemDraft, AppError> {
 fn as_object(params: &Value) -> Result<&Map<String, Value>, AppError> {
     params
         .as_object()
-        .ok_or_else(|| AppError::BadRequest("工具入参必须是 JSON 对象".into()))
+        .ok_or_else(|| AppError::bad_request("tool.params_not_object", "工具入参必须是 JSON 对象"))
 }
 
 fn required_str(params: &Value, key: &str) -> Result<String, AppError> {
     match as_object(params)?.get(key) {
         Some(Value::String(value)) => Ok(value.clone()),
-        _ => Err(AppError::BadRequest(format!("缺少参数 {key}"))),
+        _ => Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("缺少参数 {key}"),
+        )),
     }
 }
 
@@ -283,7 +289,10 @@ fn opt_str(params: &Value, key: &str) -> Result<Option<String>, AppError> {
     match as_object(params)?.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        _ => Err(AppError::BadRequest(format!("参数 {key} 必须是字符串"))),
+        _ => Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("参数 {key} 必须是字符串"),
+        )),
     }
 }
 
@@ -294,7 +303,9 @@ fn opt_i16(params: &Value, key: &str) -> Result<Option<i16>, AppError> {
             .as_i64()
             .and_then(|number| i16::try_from(number).ok())
             .map(Some)
-            .ok_or_else(|| AppError::BadRequest(format!("参数 {key} 必须是整数"))),
+            .ok_or_else(|| {
+                AppError::bad_request("common.invalid_param", format!("参数 {key} 必须是整数"))
+            }),
     }
 }
 
@@ -305,7 +316,9 @@ fn opt_i32(params: &Value, key: &str) -> Result<Option<i32>, AppError> {
             .as_i64()
             .and_then(|number| i32::try_from(number).ok())
             .map(Some)
-            .ok_or_else(|| AppError::BadRequest(format!("参数 {key} 必须是整数"))),
+            .ok_or_else(|| {
+                AppError::bad_request("common.invalid_param", format!("参数 {key} 必须是整数"))
+            }),
     }
 }
 
@@ -319,15 +332,15 @@ fn required_id(params: &Value, key: &str) -> Result<i64, AppError> {
     as_object(params)?
         .get(key)
         .and_then(id_value)
-        .ok_or_else(|| AppError::BadRequest(format!("缺少参数 {key}")))
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", format!("缺少参数 {key}")))
 }
 
 fn opt_id(params: &Value, key: &str) -> Result<Option<i64>, AppError> {
     match as_object(params)?.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => id_value(value)
-            .map(Some)
-            .ok_or_else(|| AppError::BadRequest(format!("参数 {key} 必须是雪花 id"))),
+        Some(value) => id_value(value).map(Some).ok_or_else(|| {
+            AppError::bad_request("common.invalid_param", format!("参数 {key} 必须是雪花 id"))
+        }),
     }
 }
 
@@ -337,10 +350,15 @@ fn opt_ids(params: &Value, key: &str) -> Result<Vec<i64>, AppError> {
         Some(Value::Array(items)) => items
             .iter()
             .map(|item| {
-                id_value(item).ok_or_else(|| AppError::BadRequest(format!("参数 {key} 含非法 id")))
+                id_value(item).ok_or_else(|| {
+                    AppError::bad_request("common.invalid_param", format!("参数 {key} 含非法 id"))
+                })
             })
             .collect(),
-        _ => Err(AppError::BadRequest(format!("参数 {key} 必须是数组"))),
+        _ => Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("参数 {key} 必须是数组"),
+        )),
     }
 }
 
@@ -348,7 +366,10 @@ fn opt_opt_ids(params: &Value, key: &str) -> Result<Option<Vec<i64>>, AppError> 
     match as_object(params)?.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(_)) => Ok(Some(opt_ids(params, key)?)),
-        _ => Err(AppError::BadRequest(format!("参数 {key} 必须是数组"))),
+        _ => Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("参数 {key} 必须是数组"),
+        )),
     }
 }
 
@@ -521,7 +542,9 @@ mod pg_tests {
         let missing = gateway
             .invoke(&super_caller, "no.such_tool", &json!({}))
             .await;
-        assert!(matches!(missing, Err(AppError::Forbidden(ref m)) if m == "无权执行该操作"));
+        assert!(
+            matches!(missing, Err(AppError::Forbidden(ref m)) if m.as_str() == "无权执行该操作")
+        );
 
         // 非 super 且无任何角色授权：默认拒绝，并记录未授权原因
         let no_role_caller = CallerContext {
@@ -539,7 +562,9 @@ mod pg_tests {
                 &json!({"id": menu_id.to_string()}),
             )
             .await;
-        assert!(matches!(denied, Err(AppError::Forbidden(ref m)) if m == "无权执行该操作"));
+        assert!(
+            matches!(denied, Err(AppError::Forbidden(ref m)) if m.as_str() == "无权执行该操作")
+        );
         let reason = latest_tool_audit(&pool, "menu.delete").await.unwrap();
         assert!(reason.starts_with("403:"), "拒绝同样留痕: {reason}");
 
@@ -558,7 +583,9 @@ mod pg_tests {
         let disabled = gateway
             .invoke(&super_caller, &disabled_tool, &json!({}))
             .await;
-        assert!(matches!(disabled, Err(AppError::Forbidden(ref m)) if m == "无权执行该操作"));
+        assert!(
+            matches!(disabled, Err(AppError::Forbidden(ref m)) if m.as_str() == "无权执行该操作")
+        );
 
         // 已授权但范围外：范围条件按调用者解析结果注入工具执行
         let caller_id = ids.next_id().unwrap();
@@ -619,7 +646,7 @@ mod pg_tests {
             )
             .await;
         assert!(
-            matches!(out_of_scope, Err(AppError::Forbidden(ref m)) if m == "无权操作该用户"),
+            matches!(out_of_scope, Err(AppError::Forbidden(ref m)) if m.as_str() == "无权操作该用户"),
             "范围外的目标必须被数据范围拦下"
         );
         let (exists,): (i64,) =

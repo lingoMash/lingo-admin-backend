@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
+use sqlx::{FromRow, Postgres, QueryBuilder};
 
 use crate::domain::{
     DeptFinanceReport, FinAccount, FinBudget, FinVoucher, FinVoucherPage, FinVoucherQuery,
@@ -126,58 +126,6 @@ impl From<DeptReportRow> for DeptFinanceReport {
             voucher_count: row.voucher_count,
         }
     }
-}
-
-/// 财务表结构：存量库增量补齐；空库由初始化脚本建表。
-///
-/// 只建表与索引，不写业务数据。
-pub(crate) async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
-    // 并行测试会同时触发迁移：用事务级 advisory lock 串行化建表，避免 IF NOT EXISTS 竞态
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(20261129)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::raw_sql(
-        "CREATE TABLE IF NOT EXISTS public.fin_account (
-             id bigint PRIMARY KEY,
-             code text NOT NULL UNIQUE,
-             name text NOT NULL,
-             category text NOT NULL CHECK (category = ANY (ARRAY['revenue'::text, 'expense'::text])),
-             status smallint NOT NULL DEFAULT 1,
-             created_at timestamptz NOT NULL DEFAULT now()
-         );
-         CREATE TABLE IF NOT EXISTS public.fin_voucher (
-             id bigint PRIMARY KEY,
-             voucher_no text NOT NULL UNIQUE,
-             dept_id bigint NOT NULL REFERENCES public.sys_dept (id),
-             period text NOT NULL,
-             voucher_date date NOT NULL,
-             account_id bigint NOT NULL REFERENCES public.fin_account (id),
-             summary text NOT NULL,
-             debit_cents bigint NOT NULL DEFAULT 0,
-             credit_cents bigint NOT NULL DEFAULT 0,
-             created_by bigint NOT NULL,
-             created_at timestamptz NOT NULL DEFAULT now()
-         );
-         CREATE INDEX IF NOT EXISTS idx_fin_voucher_period_dept
-             ON public.fin_voucher (period, dept_id);
-         CREATE INDEX IF NOT EXISTS idx_fin_voucher_created_by
-             ON public.fin_voucher (created_by);
-         CREATE TABLE IF NOT EXISTS public.fin_budget (
-             id bigint PRIMARY KEY,
-             dept_id bigint NOT NULL REFERENCES public.sys_dept (id),
-             period text NOT NULL,
-             category text NOT NULL CHECK (category = ANY (ARRAY['revenue'::text, 'expense'::text])),
-             amount_cents bigint NOT NULL DEFAULT 0,
-             created_at timestamptz NOT NULL DEFAULT now()
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS uq_fin_budget_dept_period_category
-             ON public.fin_budget (dept_id, period, category);",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 fn push_voucher_filters(

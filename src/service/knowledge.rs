@@ -110,13 +110,14 @@ impl<'a> KnowledgeService<'a> {
             .knowledge
             .find_space(&access, space_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("知识空间不存在或无权访问".into()))?;
+            .ok_or_else(|| {
+                AppError::not_found("knowledge.space_forbidden", "知识空间不存在或无权访问")
+            })?;
         if space.grant_level < level {
-            return Err(AppError::Forbidden(format!(
-                "需要知识空间「{}」的{}权限",
-                space.name,
-                level.label()
-            )));
+            return Err(AppError::forbidden(
+                "common.forbidden",
+                format!("需要知识空间「{}」的{}权限", space.name, level.label()),
+            ));
         }
         Ok((space, access))
     }
@@ -158,10 +159,13 @@ impl<'a> KnowledgeService<'a> {
         if self.quota.max_spaces_per_user > 0 {
             let owned = self.knowledge.count_spaces_by_owner(caller.user_id).await?;
             if owned >= self.quota.max_spaces_per_user {
-                return Err(AppError::BadRequest(format!(
-                    "已拥有的知识库数量达到上限 {}",
-                    self.quota.max_spaces_per_user
-                )));
+                return Err(AppError::bad_request(
+                    "common.invalid_param",
+                    format!(
+                        "已拥有的知识库数量达到上限 {}",
+                        self.quota.max_spaces_per_user
+                    ),
+                ));
             }
         }
         let (space_type, dept_id) = match draft.space_type {
@@ -171,12 +175,13 @@ impl<'a> KnowledgeService<'a> {
             }
             KbSpaceType::Department => {
                 ensure_tool(caller, self.tools, "kb.space.manage").await?;
-                let dept_id = draft
-                    .dept_id
-                    .ok_or_else(|| AppError::BadRequest("部门空间必须指定部门".into()))?;
+                let dept_id = draft.dept_id.ok_or_else(|| {
+                    AppError::bad_request("knowledge.dept_required", "部门空间必须指定部门")
+                })?;
                 if !caller.is_super && !in_dept_subtree(caller, dept_id) {
-                    return Err(AppError::Forbidden(
-                        "只能在本人部门及下级创建部门空间".into(),
+                    return Err(AppError::forbidden(
+                        "knowledge.dept_scope_forbidden",
+                        "只能在本人部门及下级创建部门空间",
                     ));
                 }
                 (KbSpaceType::Department, Some(dept_id))
@@ -216,7 +221,7 @@ impl<'a> KnowledgeService<'a> {
         self.knowledge
             .update_space(space_id, &name, description.as_deref(), caller.user_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("知识空间不存在".into()))
+            .ok_or_else(|| AppError::not_found("knowledge.space_not_found", "知识空间不存在"))
     }
 
     /// 启用 / 归档空间。
@@ -228,8 +233,9 @@ impl<'a> KnowledgeService<'a> {
     ) -> Result<KbSpace, AppError> {
         ensure_tool(caller, self.tools, "kb.space.manage").await?;
         if status != 1 && status != 2 {
-            return Err(AppError::BadRequest(
-                "空间状态只能为 1（启用）或 2（归档）".into(),
+            return Err(AppError::bad_request(
+                "knowledge.space_status_invalid",
+                "空间状态只能为 1（启用）或 2（归档）",
             ));
         }
         self.space_at(caller, space_id, KbGrantLevel::Manage)
@@ -237,7 +243,7 @@ impl<'a> KnowledgeService<'a> {
         self.knowledge
             .set_space_status(space_id, status, caller.user_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("知识空间不存在".into()))
+            .ok_or_else(|| AppError::not_found("knowledge.space_not_found", "知识空间不存在"))
     }
 
     /// 删除空间：同步软删目录、文档并清空授权。
@@ -254,7 +260,10 @@ impl<'a> KnowledgeService<'a> {
             .delete_space(space_id, caller.user_id)
             .await?
         {
-            return Err(AppError::NotFound("知识空间不存在".into()));
+            return Err(AppError::not_found(
+                "knowledge.space_not_found",
+                "知识空间不存在",
+            ));
         }
         Ok(())
     }
@@ -291,7 +300,10 @@ impl<'a> KnowledgeService<'a> {
                 .await?
                 .is_none()
         {
-            return Err(AppError::BadRequest("父目录不存在".into()));
+            return Err(AppError::bad_request(
+                "knowledge.dir_parent_missing",
+                "父目录不存在",
+            ));
         }
         self.ensure_folder_name(space_id, parent_id, &name, None)
             .await?;
@@ -326,16 +338,21 @@ impl<'a> KnowledgeService<'a> {
             .knowledge
             .find_folder(space_id, folder_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("knowledge.dir_not_found", "目录不存在"))?;
         let name = normalize_name(name, "目录名称", FOLDER_NAME_MAX_CHARS)?;
         if let Some(parent_id) = parent_id {
             let parent = self
                 .knowledge
                 .find_folder(space_id, parent_id)
                 .await?
-                .ok_or_else(|| AppError::BadRequest("父目录不存在".into()))?;
+                .ok_or_else(|| {
+                    AppError::bad_request("knowledge.dir_parent_missing", "父目录不存在")
+                })?;
             if parent_id == folder_id || parent.ancestors.contains(&format!("/{folder_id}/")) {
-                return Err(AppError::BadRequest("不能移动到自身或下级目录".into()));
+                return Err(AppError::bad_request(
+                    "knowledge.dir_move_invalid",
+                    "不能移动到自身或下级目录",
+                ));
             }
         }
         if current.name != name || current.parent_id != parent_id {
@@ -354,7 +371,7 @@ impl<'a> KnowledgeService<'a> {
                 caller.user_id,
             )
             .await?
-            .ok_or_else(|| AppError::NotFound("目录不存在".into()))
+            .ok_or_else(|| AppError::not_found("knowledge.dir_not_found", "目录不存在"))
     }
 
     /// 删除空目录：存在子目录或文档时拒绝。
@@ -373,7 +390,7 @@ impl<'a> KnowledgeService<'a> {
             .await?
             .is_none()
         {
-            return Err(AppError::NotFound("目录不存在".into()));
+            return Err(AppError::not_found("knowledge.dir_not_found", "目录不存在"));
         }
         if self
             .knowledge
@@ -381,7 +398,10 @@ impl<'a> KnowledgeService<'a> {
             .await?
             > 0
         {
-            return Err(AppError::Conflict("目录下仍有子目录，不能删除".into()));
+            return Err(AppError::conflict(
+                "knowledge.dir_has_children",
+                "目录下仍有子目录，不能删除",
+            ));
         }
         if self
             .knowledge
@@ -389,14 +409,17 @@ impl<'a> KnowledgeService<'a> {
             .await?
             > 0
         {
-            return Err(AppError::Conflict("目录下仍有文档，不能删除".into()));
+            return Err(AppError::conflict(
+                "knowledge.dir_has_docs",
+                "目录下仍有文档，不能删除",
+            ));
         }
         if !self
             .knowledge
             .delete_folder(space_id, folder_id, caller.user_id)
             .await?
         {
-            return Err(AppError::NotFound("目录不存在".into()));
+            return Err(AppError::not_found("knowledge.dir_not_found", "目录不存在"));
         }
         Ok(())
     }
@@ -418,7 +441,7 @@ impl<'a> KnowledgeService<'a> {
                 .await?
                 .is_none()
         {
-            return Err(AppError::NotFound("目录不存在".into()));
+            return Err(AppError::not_found("knowledge.dir_not_found", "目录不存在"));
         }
         Ok(self.knowledge.page_documents(space_id, &query).await?)
     }
@@ -435,7 +458,7 @@ impl<'a> KnowledgeService<'a> {
         self.knowledge
             .find_document(space_id, document_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("文档不存在".into()))
+            .ok_or_else(|| AppError::not_found("knowledge.doc_not_found", "文档不存在"))
     }
 
     /// 新建文档记录；正文解析与索引由 L2 摄取任务完成。
@@ -456,7 +479,10 @@ impl<'a> KnowledgeService<'a> {
             .await?
             .is_none()
         {
-            return Err(AppError::BadRequest("目录不存在".into()));
+            return Err(AppError::bad_request(
+                "knowledge.dir_not_found",
+                "目录不存在",
+            ));
         }
         let source_type = draft.source_type.trim();
         let source_type = if source_type.is_empty() {
@@ -499,7 +525,7 @@ impl<'a> KnowledgeService<'a> {
             .await?
             .is_none()
         {
-            return Err(AppError::NotFound("文档不存在".into()));
+            return Err(AppError::not_found("knowledge.doc_not_found", "文档不存在"));
         }
         if self
             .knowledge
@@ -507,7 +533,10 @@ impl<'a> KnowledgeService<'a> {
             .await?
             .is_none()
         {
-            return Err(AppError::BadRequest("目录不存在".into()));
+            return Err(AppError::bad_request(
+                "knowledge.dir_not_found",
+                "目录不存在",
+            ));
         }
         self.knowledge
             .update_document(
@@ -517,7 +546,7 @@ impl<'a> KnowledgeService<'a> {
                 caller.user_id,
             )
             .await?
-            .ok_or_else(|| AppError::NotFound("文档不存在".into()))
+            .ok_or_else(|| AppError::not_found("knowledge.doc_not_found", "文档不存在"))
     }
 
     /// 删除文档：同步删除切片并回写目录计数。
@@ -535,7 +564,7 @@ impl<'a> KnowledgeService<'a> {
             .delete_document(space_id, document_id, caller.user_id)
             .await?
         {
-            return Err(AppError::NotFound("文档不存在".into()));
+            return Err(AppError::not_found("knowledge.doc_not_found", "文档不存在"));
         }
         Ok(())
     }
@@ -560,46 +589,56 @@ impl<'a> KnowledgeService<'a> {
             .await?
             .is_none()
         {
-            return Err(AppError::BadRequest("目录不存在".into()));
+            return Err(AppError::bad_request(
+                "knowledge.dir_not_found",
+                "目录不存在",
+            ));
         }
         if self.quota.max_documents_per_space > 0 {
             let documents = self.knowledge.count_documents_in_space(space_id).await?;
             if documents >= self.quota.max_documents_per_space {
-                return Err(AppError::BadRequest(format!(
-                    "空间文档数量达到上限 {}",
-                    self.quota.max_documents_per_space
-                )));
+                return Err(AppError::bad_request(
+                    "common.invalid_param",
+                    format!(
+                        "空间文档数量达到上限 {}",
+                        self.quota.max_documents_per_space
+                    ),
+                ));
             }
         }
         let file = self
             .files
             .find_scoped(file_id, &caller.scope)
             .await?
-            .ok_or_else(|| AppError::NotFound("文件不存在或无权访问".into()))?;
+            .ok_or_else(|| {
+                AppError::not_found("file.not_found_or_forbidden", "文件不存在或无权访问")
+            })?;
         let doc_type = match doc_type.map(str::trim).filter(|value| !value.is_empty()) {
             Some(value) => normalize_name(value, "文档类型", DOCUMENT_TYPE_MAX_CHARS)?,
             None => infer_doc_type(&file.name, file.mime.as_deref())
                 .ok_or_else(|| {
-                    AppError::BadRequest(
-                        "仅支持 Markdown / TXT / PDF / DOCX / XLSX 文件入库".into(),
+                    AppError::bad_request(
+                        "knowledge.doc_type_invalid",
+                        "仅支持 Markdown / TXT / PDF / DOCX / XLSX 文件入库",
                     )
                 })?
                 .to_string(),
         };
         if !is_supported_doc_type(&doc_type) {
-            return Err(AppError::BadRequest(format!(
-                "暂不支持文档类型 {doc_type}，当前支持 Markdown / TXT / PDF / DOCX / XLSX"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("暂不支持文档类型 {doc_type}，当前支持 Markdown / TXT / PDF / DOCX / XLSX"),
+            ));
         }
         if let Some(existing) = self
             .knowledge
             .find_document_by_hash(space_id, &file.content_hash)
             .await?
         {
-            return Err(AppError::Conflict(format!(
-                "相同内容的文档已存在：{}",
-                existing.title
-            )));
+            return Err(AppError::conflict(
+                "common.conflict",
+                format!("相同内容的文档已存在：{}", existing.title),
+            ));
         }
         let title = match title.map(str::trim).filter(|value| !value.is_empty()) {
             Some(value) => normalize_name(value, "文档标题", DOCUMENT_TITLE_MAX_CHARS)?,
@@ -655,9 +694,12 @@ impl<'a> KnowledgeService<'a> {
             .knowledge
             .find_document(space_id, document_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("文档不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("knowledge.doc_not_found", "文档不存在"))?;
         if document.file_id.is_none() {
-            return Err(AppError::BadRequest("文档未关联文件，无法重建切片".into()));
+            return Err(AppError::bad_request(
+                "knowledge.doc_file_missing",
+                "文档未关联文件，无法重建切片",
+            ));
         }
         self.knowledge
             .set_document_status(document_id, 0, None)
@@ -697,7 +739,7 @@ impl<'a> KnowledgeService<'a> {
         self.knowledge
             .find_folder(space_id, folder_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("knowledge.dir_not_found", "目录不存在"))?;
         let summary = normalize_name(summary, "目录概要", SUMMARY_MAX_CHARS)?;
         self.knowledge
             .save_folder_summary(
@@ -714,7 +756,9 @@ impl<'a> KnowledgeService<'a> {
                 Some(caller.user_id),
             )
             .await?
-            .ok_or_else(|| AppError::Conflict("目录概要已被修改，请刷新后重试".into()))
+            .ok_or_else(|| {
+                AppError::conflict("knowledge.doc_conflict", "目录概要已被修改，请刷新后重试")
+            })
     }
 
     /// 管理员重建目录概要：入队异步编译。
@@ -730,7 +774,7 @@ impl<'a> KnowledgeService<'a> {
         self.knowledge
             .find_folder(space_id, folder_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("目录不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("knowledge.dir_not_found", "目录不存在"))?;
         self.knowledge.set_summary_status(folder_id, 1).await?;
         let job = self
             .knowledge
@@ -763,7 +807,10 @@ impl<'a> KnowledgeService<'a> {
             .space_at(caller, space_id, KbGrantLevel::Manage)
             .await?;
         if space.space_type == KbSpaceType::Personal {
-            return Err(AppError::BadRequest("个人空间不允许授权".into()));
+            return Err(AppError::bad_request(
+                "knowledge.personal_grant_forbidden",
+                "个人空间不允许授权",
+            ));
         }
         Ok(self.knowledge.list_grants(space_id).await?)
     }
@@ -780,33 +827,38 @@ impl<'a> KnowledgeService<'a> {
             .space_at(caller, space_id, KbGrantLevel::Manage)
             .await?;
         if space.space_type == KbSpaceType::Personal {
-            return Err(AppError::BadRequest("个人空间不允许授权".into()));
+            return Err(AppError::bad_request(
+                "knowledge.personal_grant_forbidden",
+                "个人空间不允许授权",
+            ));
         }
 
         let mut normalized: Vec<(i64, i16)> = Vec::with_capacity(grants.len());
         let registered = self.tools.list_registered().await?;
         for (role_id, level) in grants {
-            let level = KbGrantLevel::from_i16(*level)
-                .ok_or_else(|| AppError::BadRequest("授权等级只能为 1..4".into()))?;
+            let level = KbGrantLevel::from_i16(*level).ok_or_else(|| {
+                AppError::bad_request("knowledge.grant_level_invalid", "授权等级只能为 1..4")
+            })?;
             if level > space.grant_level {
-                return Err(AppError::Forbidden(format!(
-                    "不能授予高于自身的{}等级",
-                    space.grant_level.label()
-                )));
+                return Err(AppError::forbidden(
+                    "common.forbidden",
+                    format!("不能授予高于自身的{}等级", space.grant_level.label()),
+                ));
             }
             if normalized.iter().any(|(existing, _)| existing == role_id) {
-                return Err(AppError::BadRequest("同一角色只能授权一次".into()));
+                return Err(AppError::bad_request(
+                    "knowledge.grant_duplicate",
+                    "同一角色只能授权一次",
+                ));
             }
-            let role = self
-                .roles
-                .find(*role_id)
-                .await?
-                .ok_or_else(|| AppError::BadRequest(format!("角色 {role_id} 不存在")))?;
+            let role = self.roles.find(*role_id).await?.ok_or_else(|| {
+                AppError::bad_request("common.invalid_param", format!("角色 {role_id} 不存在"))
+            })?;
             if role.status != 1 {
-                return Err(AppError::BadRequest(format!(
-                    "角色「{}」已停用，不能授权",
-                    role.name
-                )));
+                return Err(AppError::bad_request(
+                    "common.invalid_param",
+                    format!("角色「{}」已停用，不能授权", role.name),
+                ));
             }
             let role_tools = self.roles.grants(*role_id).await?.tool_ids;
             for tool_name in level.required_tools() {
@@ -814,14 +866,20 @@ impl<'a> KnowledgeService<'a> {
                     .iter()
                     .find(|tool| tool.name == *tool_name)
                     .ok_or_else(|| {
-                        AppError::BadRequest(format!("工具 {tool_name} 尚未注册，无法授权"))
+                        AppError::bad_request(
+                            "common.invalid_param",
+                            format!("工具 {tool_name} 尚未注册，无法授权"),
+                        )
                     })?;
                 if !role_tools.contains(&tool.id) {
-                    return Err(AppError::BadRequest(format!(
-                        "角色「{}」缺少工具 {tool_name}，不能授予{}等级",
-                        role.name,
-                        level.label()
-                    )));
+                    return Err(AppError::bad_request(
+                        "common.invalid_param",
+                        format!(
+                            "角色「{}」缺少工具 {tool_name}，不能授予{}等级",
+                            role.name,
+                            level.label()
+                        ),
+                    ));
                 }
             }
             normalized.push((*role_id, level.as_i16()));
@@ -865,7 +923,10 @@ impl<'a> KnowledgeService<'a> {
             .folder_name_exists(space_id, parent_id, name, exclude_id)
             .await?
         {
-            return Err(AppError::Conflict(format!("同级目录已存在「{name}」")));
+            return Err(AppError::conflict(
+                "common.conflict",
+                format!("同级目录已存在「{name}」"),
+            ));
         }
         Ok(())
     }
@@ -929,12 +990,16 @@ pub fn build_folder_tree(folders: Vec<KbFolder>) -> Vec<KbFolderNode> {
 fn normalize_name(value: &str, label: &str, max: usize) -> Result<String, AppError> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(AppError::BadRequest(format!("{label}不能为空")));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("{label}不能为空"),
+        ));
     }
     if value.chars().count() > max {
-        return Err(AppError::BadRequest(format!(
-            "{label}长度不能超过 {max} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("{label}长度不能超过 {max} 个字符"),
+        ));
     }
     Ok(value.to_string())
 }
@@ -949,9 +1014,10 @@ fn normalize_optional(
         return Ok(None);
     };
     if value.chars().count() > max {
-        return Err(AppError::BadRequest(format!(
-            "{label}长度不能超过 {max} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("{label}长度不能超过 {max} 个字符"),
+        ));
     }
     Ok(Some(value.to_string()))
 }

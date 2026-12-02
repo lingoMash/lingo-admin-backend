@@ -35,6 +35,13 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::load(std::env::var_os("APP_CONFIG").as_deref().map(Path::new))?;
     // 日志守卫需持有到进程退出，保证文件写入线程把缓冲刷盘
     let _log_guard = logging::init(&config.log)?;
+    // 启动即暴露编译特性：配置启用但未编译对应实现时，下方装配根会直接报错退出
+    tracing::info!(
+        redis_cache = cfg!(feature = "redis-cache"),
+        nats_bus = cfg!(feature = "nats-bus"),
+        llm_genai = cfg!(feature = "llm-genai"),
+        "编译特性"
+    );
 
     let cache = build_cache(&config).await?;
     let bus = build_bus(&config).await?;
@@ -44,10 +51,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // 数据访问层：连接池、破坏性迁移前备份、迁移、启动引导
+    // 数据访问层：连接池、初始化校验、启动引导（仅创建初始管理员）
     let pool = infra::db::connect(&config.database, config.log.mode.is_debug()).await?;
-    infra::backup::before_migrations(&pool).await?;
-    infra::db::migrate(&pool).await?;
+    infra::db::ensure_initialized(&pool).await?;
     let ids = Arc::new(id::Snowflake::new(
         config.snowflake.worker_id,
         config.snowflake.datacenter_id,
@@ -80,15 +86,8 @@ async fn main() -> anyhow::Result<()> {
         repos.users.as_ref(),
         repos.depts.as_ref(),
         repos.posts.as_ref(),
-        repos.storages.as_ref(),
-        &config.storage.local_root,
-        config.storage.max_upload_mb as i64,
     )
     .await?;
-    bootstrap::reconcile_tools(&system, &service::tool_catalog::catalog()).await?;
-    bootstrap::ensure_prompt_menus(&system).await?;
-    bootstrap::ensure_kb_menus(&system).await?;
-    bootstrap::ensure_agents(repos.agents.as_ref(), repos.prompts.as_ref()).await?;
     let audit = Arc::new(AuditService::new(system));
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));

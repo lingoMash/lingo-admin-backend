@@ -56,7 +56,7 @@ impl<'a> DictService<'a> {
         self.dicts
             .find_dict_type(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
+            .ok_or_else(|| AppError::not_found("dict.not_found", "字典类型不存在"))
     }
 
     /// 新增字典类型，编码与名称校验后落库。
@@ -71,7 +71,7 @@ impl<'a> DictService<'a> {
         validate_status(draft.status)?;
 
         if self.dicts.find_dict_type_by_code(&code).await?.is_some() {
-            return Err(AppError::BadRequest("字典编码已存在".into()));
+            return Err(AppError::bad_request("dict.code_exists", "字典编码已存在"));
         }
 
         Ok(self
@@ -94,14 +94,14 @@ impl<'a> DictService<'a> {
         self.dicts
             .update_dict_type(id, &name, draft.status, draft.remark.as_deref())
             .await?
-            .ok_or_else(|| AppError::NotFound("字典类型不存在".into()))
+            .ok_or_else(|| AppError::not_found("dict.not_found", "字典类型不存在"))
     }
 
     /// 删除字典类型。
     pub async fn delete_type(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dict.type.delete").await?;
         if !self.dicts.delete_dict_type(id).await? {
-            return Err(AppError::NotFound("字典类型不存在".into()));
+            return Err(AppError::not_found("dict.not_found", "字典类型不存在"));
         }
         Ok(())
     }
@@ -116,7 +116,7 @@ impl<'a> DictService<'a> {
         let code = code
             .map(str::trim)
             .filter(|code| !code.is_empty())
-            .ok_or_else(|| AppError::BadRequest("字典编码不能为空".into()))?;
+            .ok_or_else(|| AppError::bad_request("dict.code_required", "字典编码不能为空"))?;
         Ok(self.dicts.list_enabled_dict_items(code).await?)
     }
 
@@ -128,7 +128,7 @@ impl<'a> DictService<'a> {
     ) -> Result<Vec<DictItem>, AppError> {
         ensure_tool(caller, self.tools, "dict.item.list").await?;
         if self.dicts.find_dict_type(type_id).await?.is_none() {
-            return Err(AppError::NotFound("字典类型不存在".into()));
+            return Err(AppError::not_found("dict.not_found", "字典类型不存在"));
         }
         Ok(self.dicts.list_dict_items(type_id).await?)
     }
@@ -146,14 +146,17 @@ impl<'a> DictService<'a> {
         validate_sort(draft.sort)?;
 
         if self.dicts.find_dict_type(draft.type_id).await?.is_none() {
-            return Err(AppError::NotFound("字典类型不存在".into()));
+            return Err(AppError::not_found("dict.not_found", "字典类型不存在"));
         }
         if self
             .dicts
             .dict_item_value_exists(draft.type_id, &value, None)
             .await?
         {
-            return Err(AppError::BadRequest("该字典类型下字典值已存在".into()));
+            return Err(AppError::bad_request(
+                "dict.item_exists",
+                "该字典类型下字典值已存在",
+            ));
         }
 
         Ok(self
@@ -187,7 +190,10 @@ impl<'a> DictService<'a> {
             .dict_item_value_exists(draft.type_id, &value, Some(id))
             .await?
         {
-            return Err(AppError::BadRequest("该字典类型下字典值已存在".into()));
+            return Err(AppError::bad_request(
+                "dict.item_exists",
+                "该字典类型下字典值已存在",
+            ));
         }
 
         self.dicts
@@ -200,14 +206,14 @@ impl<'a> DictService<'a> {
                 draft.remark.as_deref(),
             )
             .await?
-            .ok_or_else(|| AppError::NotFound("字典项不存在".into()))
+            .ok_or_else(|| AppError::not_found("dict.item_not_found", "字典项不存在"))
     }
 
     /// 删除字典项。
     pub async fn delete_item(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dict.item.delete").await?;
         if !self.dicts.delete_dict_item(id).await? {
-            return Err(AppError::NotFound("字典项不存在".into()));
+            return Err(AppError::not_found("dict.item_not_found", "字典项不存在"));
         }
         Ok(())
     }
@@ -216,7 +222,10 @@ impl<'a> DictService<'a> {
 fn validate_required(raw: &str, field: &str) -> Result<String, AppError> {
     let value = raw.trim();
     if value.is_empty() {
-        return Err(AppError::BadRequest(format!("{field}不能为空")));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("{field}不能为空"),
+        ));
     }
     Ok(value.to_string())
 }
@@ -228,14 +237,16 @@ fn validate_code(raw: &str) -> Result<String, AppError> {
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() => {}
         _ => {
-            return Err(AppError::BadRequest(
-                "字典编码需以字母开头，仅可包含字母、数字、下划线、点与短横线".into(),
+            return Err(AppError::bad_request(
+                "dict.code_invalid",
+                "字典编码需以字母开头，仅可包含字母、数字、下划线、点与短横线",
             ));
         }
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
-        return Err(AppError::BadRequest(
-            "字典编码需以字母开头，仅可包含字母、数字、下划线、点与短横线".into(),
+        return Err(AppError::bad_request(
+            "dict.code_invalid",
+            "字典编码需以字母开头，仅可包含字母、数字、下划线、点与短横线",
         ));
     }
     Ok(code.to_string())
@@ -243,14 +254,20 @@ fn validate_code(raw: &str) -> Result<String, AppError> {
 
 fn validate_status(status: i16) -> Result<(), AppError> {
     if status != 0 && status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
     Ok(())
 }
 
 fn validate_sort(sort: i32) -> Result<(), AppError> {
     if sort < 0 {
-        return Err(AppError::BadRequest("排序值不能为负数".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_sort",
+            "排序值不能为负数",
+        ));
     }
     Ok(())
 }

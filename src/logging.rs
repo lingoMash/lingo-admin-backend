@@ -88,7 +88,7 @@ pub async fn http_access(State(state): State<AppState>, req: Request, next: Next
         Err(error) => {
             // 请求体已在读取时消费，无法再交给处理器
             tracing::warn!(error = %error, %method, %uri, "读取请求体失败");
-            return AppError::BadRequest("请求体读取失败".to_string()).into_response();
+            return AppError::bad_request("common.invalid_param", "请求体读取失败").into_response();
         }
     };
     tracing::debug!(

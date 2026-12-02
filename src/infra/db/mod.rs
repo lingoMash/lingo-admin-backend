@@ -52,57 +52,61 @@ pub async fn connect(cfg: &DatabaseConfig, log_sql: bool) -> anyhow::Result<PgPo
     Ok(pool)
 }
 
-/// 启动初始化脚本：完整建库脚本，编译期嵌入。
-///
-/// 脚本为 `pg_dump` 输出的结构加基础数据，测试数据已剔除，仅保留部门、用户、角色
-/// 及其授权关系与菜单、字典、工具、岗位、存储等系统配置。脚本含
-/// `COPY ... FROM stdin` 数据块与 psql 元命令，不能交给 `sqlx::migrate!` 处理
-/// （文件名无版本号前缀，且 psql 元命令不是 SQL），因此按 COPY 协议逐块发送，
-/// 运行期只在空库执行一次。
-const INIT_SCRIPT: &str = include_str!("../../../sql/lingomesh_init.sql");
+/// 人工导入脚本目录（文档与报错提示使用）。
+const SQL_DIR: &str = "backend/sql";
 
-/// 空库判定的哨兵表：初始化脚本包含全部业务表，`sys_user` 存在即视为已初始化。
-const SENTINEL_TABLE: &str = "public.sys_user";
-
-/// 执行数据库初始化。
+/// 启动校验：确认数据库已按单一初始化脚本人工初始化。
 ///
-/// 迁移脚本只由数据访问层读取，装配根不得直接依赖 sqlx（规范 01）。
-pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
-    let initialized: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(SENTINEL_TABLE)
-        .fetch_one(pool)
-        .await?;
-    if !initialized {
-        ensure_pgvector_available(pool).await?;
-        apply_snapshot(pool, INIT_SCRIPT).await?;
-        tracing::info!("数据库已按初始化脚本完成建库");
+/// 应用启动不再自动建表或写入种子配置；建表、模块增量与可配置项全部收敛在
+/// `lingomesh_init.sql`，由运维手工导入。这里只做存在性检查，缺表时直接失败。
+pub async fn ensure_initialized(pool: &PgPool) -> anyhow::Result<()> {
+    const REQUIRED_TABLES: [&str; 5] = [
+        "public.sys_user",
+        "public.sys_tool",
+        "public.kb_space",
+        "public.llm_agent",
+        "public.fin_account",
+    ];
+    let mut missing = Vec::new();
+    for table in REQUIRED_TABLES {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await?;
+        if !exists {
+            missing.push(table);
+        }
     }
-
-    // 存量库增量补齐：初始化脚本之后建表，空库与既有库走同一路径
-    finance::ensure_schema(pool).await?;
-    knowledge::ensure_schema(pool).await?;
-    llm_agent::ensure_schema(pool).await?;
-    Ok(())
-}
-
-/// 初始化脚本包含 `vector(1024)` 列与 hnsw 索引，缺少扩展时直接失败并给出指引。
-async fn ensure_pgvector_available(pool: &PgPool) -> anyhow::Result<()> {
-    let available: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')",
-    )
-    .fetch_one(pool)
-    .await?;
-    if !available {
+    if !missing.is_empty() {
         anyhow::bail!(
-            "初始化脚本包含 pgvector 表与索引，但当前 PostgreSQL 未安装 vector 扩展；\
-             请先安装 pgvector 后重试"
+            "数据库未初始化或缺少模块表：{}；请先人工导入 {SQL_DIR}/lingomesh_init.sql\
+             （已包含模块增量建表与可配置项种子）",
+            missing.join(", ")
         );
     }
     Ok(())
 }
 
-/// 在一个事务内执行整个快照：普通 SQL 累积后整段提交，`COPY` 数据块按协议发送。
-async fn apply_snapshot(pool: &PgPool, script: &str) -> anyhow::Result<()> {
+/// 测试库初始化：仅测试使用，生产启动不执行任何建表或种子写入。
+#[cfg(test)]
+pub(crate) async fn init_test_database(pool: &PgPool) -> anyhow::Result<()> {
+    // 并行用例会同时触发初始化：进程内串行化，避免 COPY 与 DDL 竞态
+    static INIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = INIT_LOCK.lock().await;
+
+    let initialized: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind("public.sys_user")
+        .fetch_one(pool)
+        .await?;
+    if !initialized {
+        apply_script(pool, include_str!("../../../sql/lingomesh_init.sql")).await?;
+    }
+    Ok(())
+}
+
+/// 在测试事务内执行脚本：普通 SQL 累积后整段提交，`COPY` 数据块按协议发送。
+#[cfg(test)]
+async fn apply_script(pool: &PgPool, script: &str) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     let mut sql = String::new();
     let mut lines = script.lines();
@@ -110,7 +114,7 @@ async fn apply_snapshot(pool: &PgPool, script: &str) -> anyhow::Result<()> {
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
 
-        // psql 元命令（\restrict / \unrestrict）不是 SQL，直接忽略
+        // psql 元命令（\set / \restrict / \unrestrict）不是 SQL，直接忽略
         if trimmed.starts_with('\\') {
             continue;
         }
@@ -122,7 +126,7 @@ async fn apply_snapshot(pool: &PgPool, script: &str) -> anyhow::Result<()> {
             let mut copy = (&mut *tx).copy_in_raw(&statement).await?;
             loop {
                 let data = lines.next().ok_or_else(|| {
-                    anyhow::anyhow!("初始化脚本的 COPY 数据缺少结束标记: {statement}")
+                    anyhow::anyhow!("SQL 脚本的 COPY 数据缺少结束标记: {statement}")
                 })?;
                 if data == "\\." {
                     break;
@@ -148,6 +152,7 @@ async fn apply_snapshot(pool: &PgPool, script: &str) -> anyhow::Result<()> {
 }
 
 /// 冲刷累积的普通 SQL；空内容直接跳过。
+#[cfg(test)]
 async fn flush_sql(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     sql: &mut String,

@@ -166,12 +166,12 @@ impl<'a> RoleService<'a> {
             .roles
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))?;
         if !caller.is_super && role.code == SUPER_ROLE_CODE {
-            return Err(AppError::NotFound("角色不存在".into()));
+            return Err(AppError::not_found("role.not_found", "角色不存在"));
         }
         if !role_visible(self.roles, caller, &role).await? {
-            return Err(AppError::NotFound("角色不存在".into()));
+            return Err(AppError::not_found("role.not_found", "角色不存在"));
         }
 
         let grants = self.roles.grants(id).await?;
@@ -198,15 +198,19 @@ impl<'a> RoleService<'a> {
         let data_scope = draft.data_scope.trim().to_string();
 
         if code == SUPER_ROLE_CODE && !caller.is_super {
-            return Err(AppError::Forbidden(
-                "只有超级管理员可创建 super 角色".into(),
+            return Err(AppError::forbidden(
+                "role.super_create_forbidden",
+                "只有超级管理员可创建 super 角色",
             ));
         }
         if !caller.is_super && rank_data_scope(&data_scope) > caller.scope_rank {
-            return Err(AppError::Forbidden("不能创建数据范围超过自身的角色".into()));
+            return Err(AppError::forbidden(
+                "role.scope_exceed",
+                "不能创建数据范围超过自身的角色",
+            ));
         }
         if self.roles.code_exists(&code, None).await? {
-            return Err(AppError::BadRequest("角色编码已存在".into()));
+            return Err(AppError::bad_request("role.code_exists", "角色编码已存在"));
         }
 
         // 非默认数据范围与授权段各自需要对应工具授权
@@ -266,9 +270,12 @@ impl<'a> RoleService<'a> {
             .roles
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))?;
         if existing.code == SUPER_ROLE_CODE {
-            return Err(AppError::Forbidden("超级管理员角色不可编辑".into()));
+            return Err(AppError::forbidden(
+                "role.super_immutable",
+                "超级管理员角色不可编辑",
+            ));
         }
         self.ensure_visible(caller, &existing).await?;
 
@@ -278,15 +285,19 @@ impl<'a> RoleService<'a> {
 
         if code != existing.code {
             if BUILTIN_ROLE_CODES.contains(&existing.code.as_str()) {
-                return Err(AppError::BadRequest("内置角色编码不可修改".into()));
+                return Err(AppError::bad_request(
+                    "role.builtin_code_immutable",
+                    "内置角色编码不可修改",
+                ));
             }
             if code == SUPER_ROLE_CODE && !caller.is_super {
-                return Err(AppError::Forbidden(
-                    "只有超级管理员可创建 super 角色".into(),
+                return Err(AppError::forbidden(
+                    "role.super_create_forbidden",
+                    "只有超级管理员可创建 super 角色",
                 ));
             }
             if self.roles.code_exists(&code, Some(id)).await? {
-                return Err(AppError::BadRequest("角色编码已存在".into()));
+                return Err(AppError::bad_request("role.code_exists", "角色编码已存在"));
             }
         }
 
@@ -336,7 +347,7 @@ impl<'a> RoleService<'a> {
         self.roles
             .update_with_config(id, &input, grants_ref, scope_ref)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))
     }
 
     /// 新建角色弹窗的候选菜单与部门树。
@@ -359,23 +370,28 @@ impl<'a> RoleService<'a> {
             .roles
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))?;
         if BUILTIN_ROLE_CODES.contains(&role.code.as_str()) {
-            return Err(AppError::Forbidden("内置角色不可删除".into()));
+            return Err(AppError::forbidden(
+                "role.builtin_delete_forbidden",
+                "内置角色不可删除",
+            ));
         }
         self.ensure_visible(caller, &role).await?;
         if self.roles.count_users(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "角色已分配给用户，请先解除关联".into(),
+            return Err(AppError::bad_request(
+                "role.assigned",
+                "角色已分配给用户，请先解除关联",
             ));
         }
         if !self.roles.delete(id).await? {
             if self.roles.count_users(id).await? > 0 {
-                return Err(AppError::BadRequest(
-                    "角色已分配给用户，请先解除关联".into(),
+                return Err(AppError::bad_request(
+                    "role.assigned",
+                    "角色已分配给用户，请先解除关联",
                 ));
             }
-            return Err(AppError::NotFound("角色不存在".into()));
+            return Err(AppError::not_found("role.not_found", "角色不存在"));
         }
         Ok(())
     }
@@ -391,7 +407,7 @@ impl<'a> RoleService<'a> {
             .roles
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))?;
         self.ensure_visible(caller, &role).await?;
 
         let candidate = self.candidate_grants(caller).await?;
@@ -435,10 +451,11 @@ impl<'a> RoleService<'a> {
             .roles
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))?;
         if role.code == SUPER_ROLE_CODE {
-            return Err(AppError::Forbidden(
-                "超级管理员角色隐式拥有全部授权，无需配置".into(),
+            return Err(AppError::forbidden(
+                "role.super_implicit_all",
+                "超级管理员角色隐式拥有全部授权，无需配置",
             ));
         }
         self.ensure_visible(caller, &role).await?;
@@ -464,9 +481,12 @@ impl<'a> RoleService<'a> {
             .roles
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))?;
         if role.code == SUPER_ROLE_CODE {
-            return Err(AppError::Forbidden("超级管理员角色隐式拥有全部数据".into()));
+            return Err(AppError::forbidden(
+                "role.super_implicit_all",
+                "超级管理员角色隐式拥有全部数据",
+            ));
         }
         self.ensure_visible(caller, &role).await?;
 
@@ -476,7 +496,7 @@ impl<'a> RoleService<'a> {
         self.roles
             .save_data_scope(id, data_scope, &clean_depts)
             .await?
-            .ok_or_else(|| AppError::NotFound("角色不存在".into()))
+            .ok_or_else(|| AppError::not_found("role.not_found", "角色不存在"))
     }
 
     /// 校验角色在调用者可见范围内（super 视为全部可见）。
@@ -485,7 +505,7 @@ impl<'a> RoleService<'a> {
             return Ok(());
         }
         if role.code == SUPER_ROLE_CODE || !role_visible(self.roles, caller, role).await? {
-            return Err(AppError::Forbidden("无权操作该角色".into()));
+            return Err(AppError::forbidden("role.forbidden", "无权操作该角色"));
         }
         Ok(())
     }
@@ -599,14 +619,18 @@ impl<'a> RoleService<'a> {
         for menu_id in menu_ids {
             let menu = all_menus
                 .get(menu_id)
-                .ok_or_else(|| AppError::BadRequest("菜单节点不存在".into()))?;
+                .ok_or_else(|| AppError::bad_request("menu.not_found", "菜单节点不存在"))?;
             if menu.kind == "button" {
-                return Err(AppError::BadRequest(
-                    "按钮授权请通过工具提交，菜单只提交目录 / 菜单".into(),
+                return Err(AppError::bad_request(
+                    "role.button_grant_invalid",
+                    "按钮授权请通过工具提交，菜单只提交目录 / 菜单",
                 ));
             }
             if !candidate.menu_ids.contains(menu_id) {
-                return Err(AppError::Forbidden("不能授予超出自身范围的菜单".into()));
+                return Err(AppError::forbidden(
+                    "role.grant_menu_exceed",
+                    "不能授予超出自身范围的菜单",
+                ));
             }
             clean_menus.push(*menu_id);
         }
@@ -614,7 +638,10 @@ impl<'a> RoleService<'a> {
         let mut clean_tools = Vec::new();
         for tool_id in tool_ids {
             if !candidate.tool_ids.contains(tool_id) {
-                return Err(AppError::Forbidden("不能授予超出自身范围的工具".into()));
+                return Err(AppError::forbidden(
+                    "role.grant_tool_exceed",
+                    "不能授予超出自身范围的工具",
+                ));
             }
             clean_tools.push(*tool_id);
         }
@@ -635,14 +662,18 @@ impl<'a> RoleService<'a> {
     ) -> Result<Vec<i64>, AppError> {
         let data_scope = data_scope.trim();
         if !DATA_SCOPES.contains(&data_scope) {
-            return Err(AppError::BadRequest(
-                "数据范围只能为 all / dept / dept_and_children / self / custom".into(),
+            return Err(AppError::bad_request(
+                "role.scope_invalid",
+                "数据范围只能为 all / dept / dept_and_children / self / custom",
             ));
         }
 
         let mut clean_depts = if data_scope == "custom" {
             if dept_ids.is_empty() {
-                return Err(AppError::BadRequest("自定义数据范围必须选择部门".into()));
+                return Err(AppError::bad_request(
+                    "role.custom_dept_required",
+                    "自定义数据范围必须选择部门",
+                ));
             }
             let mut ids = dept_ids.to_vec();
             ids.sort_unstable();
@@ -654,11 +685,17 @@ impl<'a> RoleService<'a> {
 
         if !caller.is_super {
             if rank_data_scope(data_scope) > caller.scope_rank {
-                return Err(AppError::Forbidden("不能配置超过自身的数据范围".into()));
+                return Err(AppError::forbidden(
+                    "role.scope_exceed",
+                    "不能配置超过自身的数据范围",
+                ));
             }
             for dept_id in &clean_depts {
                 if !in_dept_subtree(caller, *dept_id) {
-                    return Err(AppError::Forbidden("自定义部门超出本人管理范围".into()));
+                    return Err(AppError::forbidden(
+                        "role.dept_scope_exceed",
+                        "自定义部门超出本人管理范围",
+                    ));
                 }
             }
         }
@@ -666,7 +703,7 @@ impl<'a> RoleService<'a> {
         // 部门必须真实存在，避免写入悬空授权
         let existing = self.depts.list_by_ids(&clean_depts).await?;
         if existing.len() != clean_depts.len() {
-            return Err(AppError::BadRequest("存在无效的部门".into()));
+            return Err(AppError::bad_request("role.dept_invalid", "存在无效的部门"));
         }
         clean_depts = existing.iter().map(|dept| dept.id).collect();
         clean_depts.sort_unstable();
@@ -826,8 +863,9 @@ pub fn validate_role(draft: &RoleDraft) -> Result<(), AppError> {
     validate_code(&draft.code)?;
     validate_name(&draft.name)?;
     if !DATA_SCOPES.contains(&draft.data_scope.trim()) {
-        return Err(AppError::BadRequest(
-            "数据范围只能为 all / dept / dept_and_children / self / custom".into(),
+        return Err(AppError::bad_request(
+            "role.scope_invalid",
+            "数据范围只能为 all / dept / dept_and_children / self / custom",
         ));
     }
     validate_status(draft.status)?;
@@ -845,20 +883,23 @@ pub fn validate_role_edit(draft: &RoleEditDraft) -> Result<(), AppError> {
 fn validate_code(code: &str) -> Result<(), AppError> {
     let code = code.trim();
     if code.is_empty() || code.chars().count() > CODE_MAX {
-        return Err(AppError::BadRequest(format!(
-            "角色编码长度须为 1-{CODE_MAX} 位"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("角色编码长度须为 1-{CODE_MAX} 位"),
+        ));
     }
     let mut chars = code.chars();
     let first = chars.next().unwrap_or('_');
     if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err(AppError::BadRequest(
-            "角色编码只能由小写字母、数字与下划线组成".into(),
+        return Err(AppError::bad_request(
+            "role.code_invalid",
+            "角色编码只能由小写字母、数字与下划线组成",
         ));
     }
     if !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_') {
-        return Err(AppError::BadRequest(
-            "角色编码只能由小写字母、数字与下划线组成".into(),
+        return Err(AppError::bad_request(
+            "role.code_invalid",
+            "角色编码只能由小写字母、数字与下划线组成",
         ));
     }
     Ok(())
@@ -866,19 +907,26 @@ fn validate_code(code: &str) -> Result<(), AppError> {
 
 fn validate_name(name: &str) -> Result<(), AppError> {
     if name.trim().is_empty() {
-        return Err(AppError::BadRequest("角色名称不能为空".into()));
+        return Err(AppError::bad_request(
+            "role.name_required",
+            "角色名称不能为空",
+        ));
     }
     if name.trim().chars().count() > NAME_MAX {
-        return Err(AppError::BadRequest(format!(
-            "角色名称长度不能超过 {NAME_MAX} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("角色名称长度不能超过 {NAME_MAX} 个字符"),
+        ));
     }
     Ok(())
 }
 
 fn validate_status(status: i16) -> Result<(), AppError> {
     if status != 0 && status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
     Ok(())
 }
@@ -888,9 +936,10 @@ fn validate_remark(remark: Option<&str>) -> Result<(), AppError> {
         .map(str::trim)
         .is_some_and(|text| text.chars().count() > REMARK_MAX)
     {
-        return Err(AppError::BadRequest(format!(
-            "备注长度不能超过 {REMARK_MAX} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("备注长度不能超过 {REMARK_MAX} 个字符"),
+        ));
     }
     Ok(())
 }

@@ -194,7 +194,10 @@ impl<'a> CaptchaService<'a> {
             .await?;
 
         if !is_token(challenge_id) {
-            return Err(AppError::BadRequest("安全验证已过期，请刷新".into()));
+            return Err(AppError::bad_request(
+                "auth.captcha_expired",
+                "安全验证已过期，请刷新",
+            ));
         }
 
         let challenge_key = challenge_key(challenge_id);
@@ -203,8 +206,9 @@ impl<'a> CaptchaService<'a> {
             .get(&challenge_key)
             .await
             .map_err(AppError::Cache)?;
-        let challenge =
-            challenge.ok_or_else(|| AppError::BadRequest("安全验证已过期，请刷新".into()))?;
+        let challenge = challenge.ok_or_else(|| {
+            AppError::bad_request("auth.captcha_expired", "安全验证已过期，请刷新")
+        })?;
 
         let attempts_key = attempts_key(challenge_id);
         let attempts = self
@@ -218,7 +222,10 @@ impl<'a> CaptchaService<'a> {
         if attempts > self.config.max_attempts {
             let _ = self.cache.delete(&challenge_key).await;
             let _ = self.cache.delete(&attempts_key).await;
-            return Err(AppError::BadRequest("安全验证已失效，请刷新".into()));
+            return Err(AppError::bad_request(
+                "auth.captcha_invalid",
+                "安全验证已失效，请刷新",
+            ));
         }
 
         let diff = (x as i64 - challenge.answer_x as i64).abs();
@@ -226,9 +233,15 @@ impl<'a> CaptchaService<'a> {
             if attempts >= self.config.max_attempts {
                 let _ = self.cache.delete(&challenge_key).await;
                 let _ = self.cache.delete(&attempts_key).await;
-                return Err(AppError::BadRequest("安全验证已失效，请刷新".into()));
+                return Err(AppError::bad_request(
+                    "auth.captcha_invalid",
+                    "安全验证已失效，请刷新",
+                ));
             }
-            return Err(AppError::BadRequest("安全验证未通过，请重试".into()));
+            return Err(AppError::bad_request(
+                "auth.captcha_failed",
+                "安全验证未通过，请重试",
+            ));
         }
 
         self.cache
@@ -320,7 +333,10 @@ impl<'a> CaptchaService<'a> {
 
     fn ensure_enabled(&self) -> Result<(), AppError> {
         if self.config.trigger.is_off() {
-            return Err(AppError::BadRequest("验证码未启用".into()));
+            return Err(AppError::bad_request(
+                "auth.captcha_disabled",
+                "验证码未启用",
+            ));
         }
         Ok(())
     }
@@ -332,7 +348,10 @@ impl<'a> CaptchaService<'a> {
             .await
             .map_err(AppError::Cache)?;
         if count > limit {
-            return Err(AppError::BadRequest("请求过于频繁，请稍后再试".into()));
+            return Err(AppError::bad_request(
+                "auth.rate_limited",
+                "请求过于频繁，请稍后再试",
+            ));
         }
         Ok(())
     }

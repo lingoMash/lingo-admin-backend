@@ -22,10 +22,14 @@ pub mod prompt;
 pub mod role;
 pub mod storage_admin;
 pub mod tool_admin;
+// 工具规格来源：运行时以数据库注册表为准，本模块供测试校验与生成 sql/lingomesh_init.sql
+#[allow(dead_code)]
 pub mod tool_catalog;
 pub mod tool_gateway;
 pub mod translate;
 pub mod user;
+// OPS 仅被工具规格生成逻辑引用，运行时不再直接使用
+#[allow(dead_code)]
 pub mod util;
 pub mod view;
 pub mod ws;

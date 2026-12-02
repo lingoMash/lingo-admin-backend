@@ -25,8 +25,8 @@ pub async fn connect() -> Option<PgPool> {
             return None;
         }
     };
-    if let Err(error) = super::migrate(&pool).await {
-        panic!("测试库迁移失败: {error}");
+    if let Err(error) = super::init_test_database(&pool).await {
+        panic!("测试库初始化失败: {error}");
     }
     Some(pool)
 }

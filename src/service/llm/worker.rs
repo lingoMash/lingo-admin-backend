@@ -268,6 +268,8 @@ async fn build_job(
     record: RunRecord,
 ) -> anyhow::Result<RunJob> {
     let run_id = record.id;
+    // 语言锚点在创建时固化；恢复 run 沿用同一界面语言
+    let locale = record.locale.clone();
     let conversation = state
         .repos
         .conversations
@@ -347,6 +349,7 @@ async fn build_job(
         lease_seconds,
         rendered_prompt: Some(rendered),
         agent,
+        locale,
     }))
 }
 

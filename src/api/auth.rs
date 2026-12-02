@@ -104,6 +104,7 @@ pub async fn login(
             .await;
             return Ok(Json(ApiResponse {
                 code: 400,
+                error_code: Some("auth.captcha_required"),
                 message: message.to_string(),
                 data: json!({ "captchaRequired": true, "captchaReason": "required" }),
             }));
@@ -126,11 +127,15 @@ pub async fn login(
             {
                 return Ok(Json(ApiResponse {
                     code: 400,
+                    error_code: Some("auth.login_failed"),
                     message: "用户名或密码错误".into(),
                     data: json!({ "captchaRequired": true, "captchaReason": "failed" }),
                 }));
             }
-            return Err(AppError::BadRequest("用户名或密码错误".into()));
+            return Err(AppError::bad_request(
+                "auth.login_failed",
+                "用户名或密码错误",
+            ));
         }
     };
 
@@ -147,11 +152,15 @@ pub async fn login(
         {
             return Ok(Json(ApiResponse {
                 code: 400,
+                error_code: Some("auth.login_failed"),
                 message: "用户名或密码错误".into(),
                 data: json!({ "captchaRequired": true }),
             }));
         }
-        return Err(AppError::BadRequest("用户名或密码错误".into()));
+        return Err(AppError::bad_request(
+            "auth.login_failed",
+            "用户名或密码错误",
+        ));
     }
     if user.status != 1 {
         captcha.record_login_failure(&req.user_name, &ip_text).await;
@@ -167,7 +176,7 @@ pub async fn login(
             ),
         )
         .await;
-        return Err(AppError::Forbidden("账号已禁用".into()));
+        return Err(AppError::forbidden("auth.account_disabled", "账号已禁用"));
     }
 
     captcha.clear_account_failures(&req.user_name).await;
@@ -182,7 +191,7 @@ pub async fn login(
         .users
         .auth_state(user.id)
         .await?
-        .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+        .ok_or_else(|| AppError::unauthorized("user.not_found", "用户不存在"))?;
     let tokens = issue_pair(
         &state.config.auth,
         user.id,
@@ -211,7 +220,10 @@ pub async fn refresh(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let claims = decode_token(&state.config.auth, &req.refresh_token)?;
     if claims.typ != "refresh" {
-        return Err(AppError::Unauthorized("令牌类型错误".into()));
+        return Err(AppError::unauthorized(
+            "auth.token_type_invalid",
+            "令牌类型错误",
+        ));
     }
 
     // 刷新令牌一次性使用：已轮换或已登出的 refresh 一律拒绝
@@ -221,7 +233,10 @@ pub async fn refresh(
         .await
         .map_err(AppError::Cache)?;
     if revoked.unwrap_or(false) {
-        return Err(AppError::Unauthorized("刷新令牌已失效".into()));
+        return Err(AppError::unauthorized(
+            "auth.refresh_invalid",
+            "刷新令牌已失效",
+        ));
     }
 
     let auth = state
@@ -229,12 +244,15 @@ pub async fn refresh(
         .users
         .auth_state(claims.uid)
         .await?
-        .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+        .ok_or_else(|| AppError::unauthorized("user.not_found", "用户不存在"))?;
     if auth.status != 1 {
-        return Err(AppError::Forbidden("账号已禁用".into()));
+        return Err(AppError::forbidden("auth.account_disabled", "账号已禁用"));
     }
     if claims.ver != auth.token_version {
-        return Err(AppError::Unauthorized("令牌已失效，请重新登录".into()));
+        return Err(AppError::unauthorized(
+            "auth.token_invalid",
+            "令牌已失效，请重新登录",
+        ));
     }
 
     revoke(&state, &claims.jti, claims.exp).await?;
@@ -275,7 +293,7 @@ pub async fn profile(
         .users
         .find_by_id(current.id)
         .await?
-        .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+        .ok_or_else(|| AppError::not_found("user.not_found", "用户不存在"))?;
     Ok(Json(ApiResponse::ok(profile_payload(&state, &user).await?)))
 }
 
@@ -292,11 +310,9 @@ pub async fn upload_avatar(
     let mut name = String::new();
     let mut content = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| AppError::BadRequest(format!("解析上传内容失败: {error}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|error| {
+        AppError::bad_request("common.invalid_param", format!("解析上传内容失败: {error}"))
+    })? {
         if field.name() != Some("file") {
             continue;
         }
@@ -305,14 +321,23 @@ pub async fn upload_avatar(
             field
                 .bytes()
                 .await
-                .map_err(|error| AppError::BadRequest(format!("读取头像文件失败: {error}")))?
+                .map_err(|error| {
+                    AppError::bad_request(
+                        "common.invalid_param",
+                        format!("读取头像文件失败: {error}"),
+                    )
+                })?
                 .to_vec(),
         );
     }
 
-    let content = content.ok_or_else(|| AppError::BadRequest("缺少上传文件字段 file".into()))?;
+    let content = content
+        .ok_or_else(|| AppError::bad_request("file.missing_field", "缺少上传文件字段 file"))?;
     let mime = crate::utils::mime::detect_image_mime(&content).ok_or_else(|| {
-        AppError::BadRequest("头像必须是 PNG / JPEG / GIF / WebP / BMP 图片".into())
+        AppError::bad_request(
+            "user.avatar_type_invalid",
+            "头像必须是 PNG / JPEG / GIF / WebP / BMP 图片",
+        )
     })?;
 
     let view = super::file::service(&state)
@@ -333,7 +358,7 @@ pub async fn upload_avatar(
         .update_avatar(current.id, Some(&avatar))
         .await?
     {
-        return Err(AppError::NotFound("用户不存在".into()));
+        return Err(AppError::not_found("user.not_found", "用户不存在"));
     }
     Ok(Json(ApiResponse::ok(json!({
         "avatar": avatar,
@@ -353,9 +378,12 @@ pub async fn change_password(
         .users
         .find_by_id(current.id)
         .await?
-        .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+        .ok_or_else(|| AppError::not_found("user.not_found", "用户不存在"))?;
     if !verify_password(&user.password_hash, &req.old_password) {
-        return Err(AppError::BadRequest("原密码错误".into()));
+        return Err(AppError::bad_request(
+            "user.password_incorrect",
+            "原密码错误",
+        ));
     }
     validate_new_password(&req.new_password)?;
     let password_hash = hash_password(&req.new_password)?;
@@ -373,7 +401,7 @@ pub async fn change_password(
         )
         .await?;
     if !updated {
-        return Err(AppError::NotFound("用户不存在".into()));
+        return Err(AppError::not_found("user.not_found", "用户不存在"));
     }
     Ok(Json(ApiResponse::ok(json!(null))))
 }
@@ -381,7 +409,10 @@ pub async fn change_password(
 /// 新密码长度约束与用户管理保持一致。
 fn validate_new_password(password: &str) -> Result<(), AppError> {
     if !(6..=64).contains(&password.chars().count()) {
-        return Err(AppError::BadRequest("密码长度须为 6-64 位".into()));
+        return Err(AppError::bad_request(
+            "user.password_length",
+            "密码长度须为 6-64 位",
+        ));
     }
     Ok(())
 }

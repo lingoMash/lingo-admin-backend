@@ -55,7 +55,7 @@ impl<'a> MenuService<'a> {
         self.menus
             .find_menu(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))
+            .ok_or_else(|| AppError::not_found("menu.not_found", "菜单节点不存在"))
     }
 
     /// 新增菜单节点，校验父子关系与工具绑定。
@@ -81,13 +81,14 @@ impl<'a> MenuService<'a> {
             .menus
             .find_menu(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("menu.not_found", "菜单节点不存在"))?;
 
         validate_menu_shape(draft)?;
         let next_kind = draft.kind.trim();
         if existing.kind != next_kind && self.menus.count_menu_children(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "该节点存在子节点，不能修改节点类型".into(),
+            return Err(AppError::bad_request(
+                "menu.node_type_change_children",
+                "该节点存在子节点，不能修改节点类型",
             ));
         }
 
@@ -95,22 +96,23 @@ impl<'a> MenuService<'a> {
         self.menus
             .update_menu(id, &input)
             .await?
-            .ok_or_else(|| AppError::NotFound("菜单节点不存在".into()))
+            .ok_or_else(|| AppError::not_found("menu.not_found", "菜单节点不存在"))
     }
 
     /// 删除菜单节点，存在子节点时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "menu.delete").await?;
         if self.menus.find_menu(id).await?.is_none() {
-            return Err(AppError::NotFound("菜单节点不存在".into()));
+            return Err(AppError::not_found("menu.not_found", "菜单节点不存在"));
         }
         if self.menus.count_menu_children(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "该节点存在子节点，请先删除子节点".into(),
+            return Err(AppError::bad_request(
+                "menu.has_children",
+                "该节点存在子节点，请先删除子节点",
             ));
         }
         if !self.menus.delete_menu(id).await? {
-            return Err(AppError::NotFound("菜单节点不存在".into()));
+            return Err(AppError::not_found("menu.not_found", "菜单节点不存在"));
         }
         Ok(())
     }
@@ -127,53 +129,67 @@ impl<'a> MenuService<'a> {
         let title = draft.title.trim().to_string();
 
         if self.menus.menu_name_exists(&name, exclude_id).await? {
-            return Err(AppError::BadRequest("菜单名称已存在".into()));
+            return Err(AppError::bad_request("menu.name_exists", "菜单名称已存在"));
         }
 
         if let Some(pid) = draft.pid {
             if exclude_id == Some(pid) {
-                return Err(AppError::BadRequest("父级节点不能是自身".into()));
+                return Err(AppError::bad_request(
+                    "menu.parent_self",
+                    "父级节点不能是自身",
+                ));
             }
             let parent = self
                 .menus
                 .find_menu(pid)
                 .await?
-                .ok_or_else(|| AppError::NotFound("父级节点不存在".into()))?;
+                .ok_or_else(|| AppError::not_found("menu.parent_missing", "父级节点不存在"))?;
             match kind.as_str() {
                 "button" => {
                     if parent.kind != "menu" {
-                        return Err(AppError::BadRequest("按钮只能挂在菜单节点下".into()));
+                        return Err(AppError::bad_request(
+                            "menu.button_parent_invalid",
+                            "按钮只能挂在菜单节点下",
+                        ));
                     }
                 }
                 _ => {
                     if parent.kind != "dir" {
-                        return Err(AppError::BadRequest("目录/页面只能挂在目录节点下".into()));
+                        return Err(AppError::bad_request(
+                            "menu.node_parent_invalid",
+                            "目录/页面只能挂在目录节点下",
+                        ));
                     }
                 }
             }
         } else if kind == "button" {
-            return Err(AppError::BadRequest("按钮必须挂在菜单节点下".into()));
+            return Err(AppError::bad_request(
+                "menu.button_parent_invalid",
+                "按钮必须挂在菜单节点下",
+            ));
         }
 
         if kind == "button" {
-            let tool_id = draft
-                .tool_id
-                .ok_or_else(|| AppError::BadRequest("按钮必须绑定工具".into()))?;
-            let tool = self
-                .tools
-                .find_tool(tool_id)
-                .await?
-                .ok_or_else(|| AppError::BadRequest("绑定的工具不存在".into()))?;
+            let tool_id = draft.tool_id.ok_or_else(|| {
+                AppError::bad_request("menu.button_requires_tool", "按钮必须绑定工具")
+            })?;
+            let tool =
+                self.tools.find_tool(tool_id).await?.ok_or_else(|| {
+                    AppError::bad_request("tool.bound_not_found", "绑定的工具不存在")
+                })?;
             if tool.status != "registered" {
-                return Err(AppError::BadRequest("绑定的工具已停用".into()));
+                return Err(AppError::bad_request(
+                    "tool.bound_disabled",
+                    "绑定的工具已停用",
+                ));
             }
             if let Some(bound) = self.menus.find_by_tool(tool_id).await?
                 && Some(bound.id) != exclude_id
             {
-                return Err(AppError::BadRequest(format!(
-                    "工具已绑定到菜单「{}」，一个工具只能关联一次",
-                    bound.title
-                )));
+                return Err(AppError::bad_request(
+                    "common.invalid_param",
+                    format!("工具已绑定到菜单「{}」，一个工具只能关联一次", bound.title),
+                ));
             }
         }
 
@@ -197,26 +213,42 @@ impl<'a> MenuService<'a> {
 fn validate_menu_shape(draft: &MenuDraft) -> Result<(), AppError> {
     let kind = draft.kind.trim();
     if !matches!(kind, "dir" | "menu" | "button") {
-        return Err(AppError::BadRequest(
-            "节点类型只能为 dir / menu / button".into(),
+        return Err(AppError::bad_request(
+            "menu.type_invalid",
+            "节点类型只能为 dir / menu / button",
         ));
     }
     if draft.name.trim().is_empty() {
-        return Err(AppError::BadRequest("菜单名称不能为空".into()));
+        return Err(AppError::bad_request(
+            "menu.name_required",
+            "菜单名称不能为空",
+        ));
     }
     if draft.title.trim().is_empty() {
-        return Err(AppError::BadRequest("菜单标题不能为空".into()));
+        return Err(AppError::bad_request(
+            "menu.title_required",
+            "菜单标题不能为空",
+        ));
     }
     if draft.status != 0 && draft.status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
     if draft.sort < 0 {
-        return Err(AppError::BadRequest("排序值不能为负数".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_sort",
+            "排序值不能为负数",
+        ));
     }
     if let Some(meta) = &draft.meta
         && !meta.is_object()
     {
-        return Err(AppError::BadRequest("meta 必须为对象".into()));
+        return Err(AppError::bad_request(
+            "menu.meta_invalid",
+            "meta 必须为对象",
+        ));
     }
 
     let has_path = has_text(draft.path.as_deref());
@@ -225,28 +257,44 @@ fn validate_menu_shape(draft: &MenuDraft) -> Result<(), AppError> {
     match kind {
         "dir" => {
             if has_component {
-                return Err(AppError::BadRequest("目录不能配置组件路径".into()));
+                return Err(AppError::bad_request(
+                    "menu.dir_no_component",
+                    "目录不能配置组件路径",
+                ));
             }
             if draft.tool_id.is_some() {
-                return Err(AppError::BadRequest("目录不能绑定工具".into()));
+                return Err(AppError::bad_request(
+                    "menu.dir_no_tool",
+                    "目录不能绑定工具",
+                ));
             }
         }
         "menu" => {
             if !has_path || !has_component {
-                return Err(AppError::BadRequest(
-                    "菜单必须配置路由路径与组件路径".into(),
+                return Err(AppError::bad_request(
+                    "menu.menu_requires_path",
+                    "菜单必须配置路由路径与组件路径",
                 ));
             }
             if draft.tool_id.is_some() {
-                return Err(AppError::BadRequest("菜单不能绑定工具".into()));
+                return Err(AppError::bad_request(
+                    "menu.menu_no_tool",
+                    "菜单不能绑定工具",
+                ));
             }
         }
         "button" => {
             if has_path || has_component {
-                return Err(AppError::BadRequest("按钮不能配置路由或组件路径".into()));
+                return Err(AppError::bad_request(
+                    "menu.button_no_path",
+                    "按钮不能配置路由或组件路径",
+                ));
             }
             if draft.tool_id.is_none() {
-                return Err(AppError::BadRequest("按钮必须绑定工具".into()));
+                return Err(AppError::bad_request(
+                    "menu.button_requires_tool",
+                    "按钮必须绑定工具",
+                ));
             }
         }
         _ => {}

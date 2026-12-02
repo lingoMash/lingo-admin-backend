@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::domain::llm::{
     ChatMessage, ConversationRepository, Role, ToolDef, ToolResultBudget, ToolRound,
     ToolRoundPrune, compact, compose_system_prompt, estimate_text_tokens, estimate_tokens,
-    prune_tool_rounds,
+    language_directive, prune_tool_rounds,
 };
 use crate::service::llm::conversation::ConversationService;
 
@@ -38,6 +38,8 @@ pub struct ContextInput<'a> {
     pub token_budget: i64,
     /// 静态系统提示
     pub system_prompt: &'a str,
+    /// 调用者界面语言（BCP 47）；用于追加回答语言约束，缺失时不追加
+    pub locale: Option<&'a str>,
     /// 工具目录提示：渐进披露时追加到 system 末尾
     pub tool_hint: Option<&'a str>,
     /// 用户提示：前置拼接到最后一条用户消息
@@ -94,11 +96,16 @@ impl<'a> ContextBuilder<'a> {
     /// 预算按固定优先级分配：pinned > 当前 user > working > 工具结果
     /// > recent 最低保留 > summary > memory；memory 最后让位，空召回合法。
     pub async fn build(&self, input: ContextInput<'_>) -> anyhow::Result<BuiltContext> {
-        let system = compose_system_prompt(
+        let mut system = compose_system_prompt(
             input.system_prompt,
             !input.tools.is_empty(),
             input.tool_hint,
         );
+        // 回答语言约束放在 system 末尾：同一 run 内多次调用前缀保持一致
+        if let Some(directive) = input.locale.and_then(language_directive) {
+            system.push_str("\n\n");
+            system.push_str(directive);
+        }
         let system_tokens = estimate_text_tokens(&system);
         if system_tokens > MAX_PINNED_TOKENS {
             anyhow::bail!("系统提示约 {system_tokens} token，超过 pinned 上限 {MAX_PINNED_TOKENS}");
@@ -417,8 +424,9 @@ mod tests {
 
     use super::*;
     use crate::domain::llm::{
-        AttachmentInput, Conversation, ConversationMessage, MemoryKind, MemoryRecord,
-        MemoryScopeKind, MemorySource, MemoryStatus, ToolCall, ToolResult, render_memory_block,
+        AttachmentInput, Conversation, ConversationMessage, EN_US_LANGUAGE_DIRECTIVE, MemoryKind,
+        MemoryRecord, MemoryScopeKind, MemorySource, MemoryStatus, ToolCall, ToolResult,
+        render_memory_block,
     };
 
     fn message(role: Role, content: &str) -> ChatMessage {
@@ -603,6 +611,7 @@ mod tests {
             conversation_id: 1,
             token_budget: 0,
             system_prompt: "你是助手",
+            locale: None,
             tool_hint: None,
             user_prompt: None,
             prompt_version: None,
@@ -763,6 +772,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                locale: None,
                 tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
@@ -818,6 +828,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                locale: None,
                 tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
@@ -866,6 +877,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: "你是助手",
+                locale: None,
                 tool_hint: None,
                 user_prompt: Some("按表格回答"),
                 prompt_version: Some(42),
@@ -903,6 +915,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 0,
                 system_prompt: &system,
+                locale: None,
                 tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
@@ -941,6 +954,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 200,
                 system_prompt: "你是助手",
+                locale: None,
                 tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
@@ -988,6 +1002,7 @@ mod tests {
                 conversation_id: 1,
                 token_budget: 300,
                 system_prompt: "你是助手",
+                locale: None,
                 tool_hint: None,
                 user_prompt: None,
                 prompt_version: None,
@@ -1014,5 +1029,47 @@ mod tests {
         let truncated = truncate_to_tokens(&"目".repeat(1000), MAX_WORKING_TOKENS);
         assert!(estimate_text_tokens(&truncated) <= MAX_WORKING_TOKENS);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn locale_appends_language_directive_to_system_tail() {
+        let repo = StubRepo {
+            history: Vec::new(),
+        };
+        let input = |locale: Option<&'static str>| ContextInput {
+            conversation_id: 1,
+            token_budget: 0,
+            system_prompt: "你是助手",
+            locale,
+            tool_hint: None,
+            user_prompt: None,
+            prompt_version: None,
+            retry: false,
+            memory_block: None,
+            memory_ids: &[],
+            memory_hash: None,
+            working_state: None,
+            tools: &[],
+            rounds: &[],
+            tool_result_max_tokens: 4000,
+            tool_result_total_tokens: 8000,
+            tool_result_max_rounds: 4,
+        };
+        let builder = ContextBuilder::new(&repo);
+
+        let english = builder.build(input(Some("en-US"))).await.unwrap();
+        let system = english.system.as_deref().unwrap_or_default();
+        assert!(
+            system.ends_with(EN_US_LANGUAGE_DIRECTIVE),
+            "语言约束应追加到 system 末尾"
+        );
+
+        let absent = builder.build(input(None)).await.unwrap();
+        let system = absent.system.as_deref().unwrap_or_default();
+        assert!(!system.contains("Always answer"), "未提供语言时不追加约束");
+        assert!(
+            !system.contains("始终使用简体中文"),
+            "未提供语言时不追加约束"
+        );
     }
 }

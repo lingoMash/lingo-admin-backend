@@ -182,7 +182,7 @@ pub async fn test(
         .tools
         .find_tool(id)
         .await?
-        .ok_or_else(|| AppError::NotFound("工具不存在".into()))?;
+        .ok_or_else(|| AppError::not_found("tool.not_found", "工具不存在"))?;
 
     let gateway = ToolGateway {
         tools: state.repos.tools.as_ref(),

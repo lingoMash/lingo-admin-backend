@@ -78,7 +78,7 @@ impl<'a> PromptService<'a> {
         self.prompts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))
     }
 
     /// 新增：生成 v1 与 create 历史。
@@ -95,9 +95,12 @@ impl<'a> PromptService<'a> {
         let code = draft
             .code
             .clone()
-            .ok_or_else(|| AppError::BadRequest("提示词编码不能为空".into()))?;
+            .ok_or_else(|| AppError::bad_request("prompt.code_required", "提示词编码不能为空"))?;
         if self.prompts.find_by_code(&code).await?.is_some() {
-            return Err(AppError::BadRequest("提示词编码已存在".into()));
+            return Err(AppError::bad_request(
+                "prompt.code_exists",
+                "提示词编码已存在",
+            ));
         }
         Ok(self.prompts.create(&draft, Some(caller.user_id)).await?)
     }
@@ -114,7 +117,7 @@ impl<'a> PromptService<'a> {
             .posts
             .find(post_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("岗位不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("post.not_found", "岗位不存在"))?;
         let candidates = crate::service::agent_template::candidates(
             &post.name,
             &post.description,
@@ -126,7 +129,12 @@ impl<'a> PromptService<'a> {
                     .iter()
                     .find(|candidate| candidate.template.code == code)
                     .cloned()
-                    .ok_or_else(|| AppError::BadRequest("模板不存在或与岗位不匹配".into()))?,
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "prompt.template_mismatch",
+                            "模板不存在或与岗位不匹配",
+                        )
+                    })?,
             ),
             None => candidates.first().cloned(),
         };
@@ -143,7 +151,10 @@ impl<'a> PromptService<'a> {
         if let Some(post_id) = draft.post_id
             && self.posts.find(post_id).await?.is_none()
         {
-            return Err(AppError::BadRequest("绑定岗位不存在".into()));
+            return Err(AppError::bad_request(
+                "prompt.post_missing",
+                "绑定岗位不存在",
+            ));
         }
         let Some(entries) = draft.tool_whitelist.as_deref() else {
             return Ok(());
@@ -161,9 +172,10 @@ impl<'a> PromptService<'a> {
                 None => registered.iter().any(|tool| tool.name == *entry),
             };
             if !exists {
-                return Err(AppError::BadRequest(format!(
-                    "工具白名单条目 {entry} 不存在"
-                )));
+                return Err(AppError::bad_request(
+                    "common.invalid_param",
+                    format!("工具白名单条目 {entry} 不存在"),
+                ));
             }
         }
         Ok(())
@@ -182,10 +194,10 @@ impl<'a> PromptService<'a> {
         if let Some(existing) = self.prompts.find_for_post(post_id).await?
             && Some(existing.id) != exclude_id
         {
-            return Err(AppError::Conflict(format!(
-                "该岗位已绑定启用中的提示词「{}」",
-                existing.name
-            )));
+            return Err(AppError::conflict(
+                "common.conflict",
+                format!("该岗位已绑定启用中的提示词「{}」", existing.name),
+            ));
         }
         Ok(())
     }
@@ -206,7 +218,7 @@ impl<'a> PromptService<'a> {
             .prompts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
         let mut draft = patch.draft;
         draft.post_id = patch.post_id.unwrap_or(existing.post_id);
         draft.tool_whitelist = patch
@@ -215,8 +227,9 @@ impl<'a> PromptService<'a> {
         let draft = normalize(&draft, false)?;
         // 全局默认与岗位绑定互斥：默认项一旦绑定岗位，find_default 将不再返回它
         if existing.is_default && draft.post_id.is_some() && draft.status == 1 {
-            return Err(AppError::BadRequest(
-                "全局默认提示词不能绑定岗位，请先取消默认".into(),
+            return Err(AppError::bad_request(
+                "prompt.global_default_bind_forbidden",
+                "全局默认提示词不能绑定岗位，请先取消默认",
             ));
         }
         self.validate_post_and_whitelist(&draft).await?;
@@ -225,17 +238,22 @@ impl<'a> PromptService<'a> {
         self.prompts
             .update(id, &draft, version_no, Some(caller.user_id))
             .await?
-            .ok_or_else(|| AppError::Conflict("提示词已被其他管理员修改，请刷新后重试".into()))
+            .ok_or_else(|| {
+                AppError::conflict(
+                    "prompt.version_conflict",
+                    "提示词已被其他管理员修改，请刷新后重试",
+                )
+            })
     }
 
     /// 删除主表并保留历史。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "prompt.delete").await?;
         if self.prompts.find(id).await?.is_none() {
-            return Err(AppError::NotFound("提示词不存在".into()));
+            return Err(AppError::not_found("prompt.not_found", "提示词不存在"));
         }
         if !self.prompts.delete(id, Some(caller.user_id)).await? {
-            return Err(AppError::NotFound("提示词不存在".into()));
+            return Err(AppError::not_found("prompt.not_found", "提示词不存在"));
         }
         Ok(())
     }
@@ -251,13 +269,17 @@ impl<'a> PromptService<'a> {
             .prompts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
         if prompt.status != 1 {
-            return Err(AppError::BadRequest("停用的提示词不能设为默认".into()));
+            return Err(AppError::bad_request(
+                "prompt.disabled_no_default",
+                "停用的提示词不能设为默认",
+            ));
         }
         if prompt.post_id.is_some() {
-            return Err(AppError::BadRequest(
-                "岗位提示词不能设为全局默认，请直接启用该提示词".into(),
+            return Err(AppError::bad_request(
+                "prompt.post_no_default",
+                "岗位提示词不能设为全局默认，请直接启用该提示词",
             ));
         }
         let warnings = self.check_gate(&prompt).await?;
@@ -265,7 +287,9 @@ impl<'a> PromptService<'a> {
             .prompts
             .set_default(id, Some(caller.user_id))
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在或已停用".into()))?;
+            .ok_or_else(|| {
+                AppError::not_found("prompt.not_found_or_disabled", "提示词不存在或已停用")
+            })?;
         Ok(DefaultOutcome { prompt, warnings })
     }
 
@@ -278,13 +302,16 @@ impl<'a> PromptService<'a> {
     ) -> Result<Prompt, AppError> {
         ensure_tool(caller, self.tools, "prompt.status").await?;
         if status != 0 && status != 1 {
-            return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+            return Err(AppError::bad_request(
+                "user.status_invalid",
+                "状态只能为 0 或 1",
+            ));
         }
         let prompt = self
             .prompts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
         if status == 1 {
             self.ensure_post_slot(prompt.post_id, status, Some(id))
                 .await?;
@@ -292,7 +319,7 @@ impl<'a> PromptService<'a> {
         self.prompts
             .set_status(id, status, Some(caller.user_id))
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))
     }
 
     /// 版本历史：主表删除后仍可查询，供运行锚点追溯。
@@ -314,12 +341,17 @@ impl<'a> PromptService<'a> {
     ) -> Result<Prompt, AppError> {
         ensure_tool(caller, self.tools, "prompt.rollback").await?;
         if target_version_no <= 0 {
-            return Err(AppError::BadRequest("回滚目标版本号不合法".into()));
+            return Err(AppError::bad_request(
+                "prompt.rollback_target_invalid",
+                "回滚目标版本号不合法",
+            ));
         }
         self.prompts
             .rollback(id, target_version_no, Some(caller.user_id))
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词或目标版本不存在".into()))
+            .ok_or_else(|| {
+                AppError::not_found("prompt.target_version_missing", "提示词或目标版本不存在")
+            })
     }
 
     /// 预览：用调用者身份渲染并估算 token。
@@ -389,7 +421,7 @@ impl<'a> PromptService<'a> {
             .prompts
             .find(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("提示词不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
         let version = self
             .prompts
             .versions(id)
@@ -505,9 +537,12 @@ impl<'a> PromptService<'a> {
     /// 按门禁模式处理失败原因。
     fn gate_result(&self, message: String) -> Result<Vec<String>, AppError> {
         if self.eval.is_block() {
-            Err(AppError::BadRequest(format!(
-                "评测门禁未通过：{message}；如需强制切换请先将 llm.eval.mode 调整为 warn 或 off"
-            )))
+            Err(AppError::bad_request(
+                "common.invalid_param",
+                format!(
+                    "评测门禁未通过：{message}；如需强制切换请先将 llm.eval.mode 调整为 warn 或 off"
+                ),
+            ))
         } else {
             tracing::warn!(%message, "提示词评测门禁告警");
             Ok(vec![format!("评测门禁告警：{message}")])
@@ -808,29 +843,38 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     if require_code && code.is_none() {
-        return Err(AppError::BadRequest("提示词编码不能为空".into()));
+        return Err(AppError::bad_request(
+            "prompt.code_required",
+            "提示词编码不能为空",
+        ));
     }
     if let Some(code) = code.as_deref() {
         if code.chars().count() > CODE_MAX_CHARS {
-            return Err(AppError::BadRequest(format!(
-                "提示词编码长度不能超过 {CODE_MAX_CHARS} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("提示词编码长度不能超过 {CODE_MAX_CHARS} 个字符"),
+            ));
         }
         if !valid_custom_key(code) {
-            return Err(AppError::BadRequest(
-                "提示词编码只能包含小写字母、数字与下划线，且以小写字母开头".into(),
+            return Err(AppError::bad_request(
+                "prompt.code_invalid",
+                "提示词编码只能包含小写字母、数字与下划线，且以小写字母开头",
             ));
         }
     }
 
     let name = draft.name.trim();
     if name.is_empty() {
-        return Err(AppError::BadRequest("提示词名称不能为空".into()));
+        return Err(AppError::bad_request(
+            "prompt.name_required",
+            "提示词名称不能为空",
+        ));
     }
     if name.chars().count() > NAME_MAX_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "提示词名称长度不能超过 {NAME_MAX_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("提示词名称长度不能超过 {NAME_MAX_CHARS} 个字符"),
+        ));
     }
 
     let description = draft
@@ -842,13 +886,17 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
     if let Some(description) = description.as_deref()
         && description.chars().count() > DESCRIPTION_MAX_CHARS
     {
-        return Err(AppError::BadRequest(format!(
-            "提示词描述长度不能超过 {DESCRIPTION_MAX_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("提示词描述长度不能超过 {DESCRIPTION_MAX_CHARS} 个字符"),
+        ));
     }
 
     if draft.status != 0 && draft.status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
 
     let custom_variables: BTreeMap<String, String> = draft
@@ -856,10 +904,14 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
         .iter()
         .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
         .collect();
-    validate_custom_variables(&custom_variables).map_err(AppError::BadRequest)?;
+    validate_custom_variables(&custom_variables)
+        .map_err(|message| AppError::bad_request("prompt.invalid_variable", message))?;
 
     if draft.post_id.is_some_and(|id| id <= 0) {
-        return Err(AppError::BadRequest("绑定岗位 id 不合法".into()));
+        return Err(AppError::bad_request(
+            "prompt.post_id_invalid",
+            "绑定岗位 id 不合法",
+        ));
     }
     let tool_whitelist = normalize_tool_whitelist(draft.tool_whitelist.as_deref())?;
 
@@ -868,9 +920,9 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
         &draft.system_content,
         &custom_variables,
     )
-    .map_err(AppError::BadRequest)?;
+    .map_err(|message| AppError::bad_request("prompt.invalid_content", message))?;
     validate_content(PromptSection::User, &draft.user_content, &custom_variables)
-        .map_err(AppError::BadRequest)?;
+        .map_err(|message| AppError::bad_request("prompt.invalid_content", message))?;
 
     Ok(PromptDraft {
         code,
@@ -891,20 +943,27 @@ fn normalize_tool_whitelist(value: Option<&[String]>) -> Result<Option<Vec<Strin
         return Ok(None);
     };
     if entries.len() > TOOL_WHITELIST_MAX {
-        return Err(AppError::BadRequest(format!(
-            "工具白名单最多 {TOOL_WHITELIST_MAX} 项"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("工具白名单最多 {TOOL_WHITELIST_MAX} 项"),
+        ));
     }
     let mut normalized: Vec<String> = Vec::with_capacity(entries.len());
     for raw in entries {
         let entry = raw.trim();
         if entry.is_empty() {
-            return Err(AppError::BadRequest("工具白名单条目不能为空".into()));
+            return Err(AppError::bad_request(
+                "tool.whitelist_empty",
+                "工具白名单条目不能为空",
+            ));
         }
         if entry.chars().count() > TOOL_WHITELIST_ENTRY_MAX_CHARS {
-            return Err(AppError::BadRequest(format!(
-                "工具白名单条目 {entry} 长度不能超过 {TOOL_WHITELIST_ENTRY_MAX_CHARS} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!(
+                    "工具白名单条目 {entry} 长度不能超过 {TOOL_WHITELIST_ENTRY_MAX_CHARS} 个字符"
+                ),
+            ));
         }
         let valid = match entry.strip_suffix(".*") {
             Some(group) => valid_tool_identifier(group),
@@ -917,9 +976,10 @@ fn normalize_tool_whitelist(value: Option<&[String]>) -> Result<Option<Vec<Strin
             }
         };
         if !valid {
-            return Err(AppError::BadRequest(format!(
-                "工具白名单条目 {entry} 不合法：只能是工具名或 group.*"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("工具白名单条目 {entry} 不合法：只能是工具名或 group.*"),
+            ));
         }
         if !normalized.iter().any(|existing| existing == entry) {
             normalized.push(entry.to_string());

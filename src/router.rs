@@ -305,7 +305,7 @@ pub fn build(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(api::health::health))
         .nest("/api/v1", public.merge(protected))
-        .fallback(|| async { AppError::NotFound("接口不存在".into()) })
+        .fallback(|| async { AppError::not_found("common.not_found", "接口不存在") })
         .with_state(state.clone())
         // 出口翻译：在业务之外统一补齐展示字段，业务处理器不感知
         .layer(middleware::from_fn_with_state(

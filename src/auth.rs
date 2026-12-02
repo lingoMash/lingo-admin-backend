@@ -139,7 +139,7 @@ pub fn decode_token(cfg: &AuthConfig, token: &str) -> Result<Claims, AppError> {
         &Validation::new(Algorithm::HS256),
     )
     .map(|data| data.claims)
-    .map_err(|e| AppError::Unauthorized(format!("令牌无效: {e}")))
+    .map_err(|e| AppError::unauthorized("common.unauthorized", format!("令牌无效: {e}")))
 }
 
 /// 将令牌 jti 写入撤销表，直到其自然过期
@@ -170,11 +170,14 @@ pub async fn guard(
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| AppError::Unauthorized("缺少访问令牌".into()))?;
+        .ok_or_else(|| AppError::unauthorized("auth.token_missing", "缺少访问令牌"))?;
 
     let claims = decode_token(&state.config.auth, token)?;
     if claims.typ != "access" {
-        return Err(AppError::Unauthorized("令牌类型错误".into()));
+        return Err(AppError::unauthorized(
+            "auth.token_type_invalid",
+            "令牌类型错误",
+        ));
     }
 
     let revoked: Option<bool> = state
@@ -183,7 +186,7 @@ pub async fn guard(
         .await
         .map_err(AppError::Cache)?;
     if revoked.unwrap_or(false) {
-        return Err(AppError::Unauthorized("令牌已失效".into()));
+        return Err(AppError::unauthorized("auth.token_invalid", "令牌已失效"));
     }
 
     // 账号被删除、停用或令牌版本已提升时，立即失效
@@ -192,12 +195,18 @@ pub async fn guard(
         .users
         .auth_state(claims.uid)
         .await?
-        .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+        .ok_or_else(|| AppError::unauthorized("user.not_found", "用户不存在"))?;
     if auth.status != 1 {
-        return Err(AppError::Unauthorized("账号已禁用".into()));
+        return Err(AppError::unauthorized(
+            "auth.account_disabled",
+            "账号已禁用",
+        ));
     }
     if claims.ver != auth.token_version {
-        return Err(AppError::Unauthorized("令牌已失效，请重新登录".into()));
+        return Err(AppError::unauthorized(
+            "auth.token_invalid",
+            "令牌已失效，请重新登录",
+        ));
     }
 
     let current = CurrentUser {

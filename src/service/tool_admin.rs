@@ -56,7 +56,7 @@ impl<'a> ToolAdminService<'a> {
         self.tools
             .find_tool(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("工具不存在".into()))
+            .ok_or_else(|| AppError::not_found("tool.not_found", "工具不存在"))
     }
 
     /// 启停工具；只接受 registered / disabled。
@@ -68,12 +68,13 @@ impl<'a> ToolAdminService<'a> {
     ) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, TOOL_STATUS).await?;
         if !TOOL_STATUSES.contains(&status) {
-            return Err(AppError::BadRequest(
-                "工具状态只能为 registered / disabled".into(),
+            return Err(AppError::bad_request(
+                "tool.status_invalid",
+                "工具状态只能为 registered / disabled",
             ));
         }
         if !self.tools.update_status(id, status).await? {
-            return Err(AppError::NotFound("工具不存在".into()));
+            return Err(AppError::not_found("tool.not_found", "工具不存在"));
         }
         Ok(())
     }
@@ -85,17 +86,21 @@ impl<'a> ToolAdminService<'a> {
             .tools
             .find_tool(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("工具不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("tool.not_found", "工具不存在"))?;
         if tool.status != "disabled" {
-            return Err(AppError::BadRequest("请先停用工具再删除".into()));
+            return Err(AppError::bad_request(
+                "tool.delete_requires_disabled",
+                "请先停用工具再删除",
+            ));
         }
         if self.menus.count_by_tool(id).await? > 0 {
-            return Err(AppError::BadRequest(
-                "工具仍被菜单按钮引用，请先解除绑定".into(),
+            return Err(AppError::bad_request(
+                "tool.menu_reference",
+                "工具仍被菜单按钮引用，请先解除绑定",
             ));
         }
         if !self.tools.delete(id).await? {
-            return Err(AppError::NotFound("工具不存在".into()));
+            return Err(AppError::not_found("tool.not_found", "工具不存在"));
         }
         Ok(())
     }
@@ -143,13 +148,17 @@ fn validate_query(query: &ToolQuery) -> Result<(), AppError> {
     if let Some(exposure) = query.exposure.as_deref()
         && !TOOL_EXPOSURES.contains(&exposure)
     {
-        return Err(AppError::BadRequest("暴露面只能为 llm / api / both".into()));
+        return Err(AppError::bad_request(
+            "tool.exposure_invalid",
+            "暴露面只能为 llm / api / both",
+        ));
     }
     if let Some(status) = query.status.as_deref()
         && !TOOL_STATUSES.contains(&status)
     {
-        return Err(AppError::BadRequest(
-            "工具状态只能为 registered / disabled".into(),
+        return Err(AppError::bad_request(
+            "tool.status_invalid",
+            "工具状态只能为 registered / disabled",
         ));
     }
     Ok(())

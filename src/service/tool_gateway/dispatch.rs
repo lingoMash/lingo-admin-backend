@@ -68,8 +68,9 @@ impl ToolGateway<'_> {
             "finance" => self.dispatch_finance(caller, name, params).await,
             "kb" => self.dispatch_kb(caller, name, params).await,
             "util" => util::compute(params),
-            "online" => Err(AppError::BadRequest(
-                "在线用户工具请使用 /system/online 专用接口".into(),
+            "online" => Err(AppError::bad_request(
+                "tool.online_use_dedicated_api",
+                "在线用户工具请使用 /system/online 专用接口",
             )),
             _ => Err(unmapped(name)),
         }
@@ -174,7 +175,7 @@ impl ToolGateway<'_> {
                     .users
                     .find_by_id(caller.user_id)
                     .await?
-                    .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+                    .ok_or_else(|| AppError::not_found("user.not_found", "用户不存在"))?;
                 let roles = self.roles.roles_of_users(&[user.id]).await?;
                 let dept_name = self.depts.find(user.dept_id).await?.map(|dept| dept.name);
                 let post_name = match user.post_id {
@@ -413,7 +414,10 @@ impl ToolGateway<'_> {
                     (Some(code), _) => service.list_by_code(Some(&code)).await?,
                     (None, Some(type_id)) => service.list_items(caller, type_id).await?,
                     (None, None) => {
-                        return Err(AppError::BadRequest("请提供 code 或 typeId".into()));
+                        return Err(AppError::bad_request(
+                            "dict.selector_required",
+                            "请提供 code 或 typeId",
+                        ));
                     }
                 };
                 Ok(Value::Array(
@@ -544,7 +548,10 @@ impl ToolGateway<'_> {
             "tool.test" => {
                 let target = required_str(params, "name")?;
                 if target == TOOL_TEST {
-                    return Err(AppError::BadRequest("不能通过工具测试调用自身".into()));
+                    return Err(AppError::bad_request(
+                        "tool.cannot_call_self",
+                        "不能通过工具测试调用自身",
+                    ));
                 }
                 let inner = params
                     .get("params")
@@ -558,7 +565,7 @@ impl ToolGateway<'_> {
                     .tools
                     .find_tool(required_id(params, "id")?)
                     .await?
-                    .ok_or_else(|| AppError::NotFound("工具不存在".into()))?;
+                    .ok_or_else(|| AppError::not_found("tool.not_found", "工具不存在"))?;
                 Ok(tool_json(&tool))
             }
             _ => Err(unmapped(name)),
@@ -640,8 +647,9 @@ impl ToolGateway<'_> {
         params: &Value,
     ) -> Result<Value, AppError> {
         match name {
-            "file.upload" => Err(AppError::BadRequest(
-                "文件上传请使用 POST /api/v1/system/files（multipart）".into(),
+            "file.upload" => Err(AppError::bad_request(
+                "file.upload_use_endpoint",
+                "文件上传请使用 POST /api/v1/system/files（multipart）",
             )),
             "file.list" => {
                 let query = FilePageQuery {
@@ -785,9 +793,9 @@ impl ToolGateway<'_> {
                 Ok(json!({ "ok": true }))
             }
             "storage.settings.update" => {
-                let max_upload_mb = opt_i32(params, "maxUploadMb")?
-                    .ok_or_else(|| AppError::BadRequest("缺少参数 maxUploadMb".into()))?
-                    as i64;
+                let max_upload_mb = opt_i32(params, "maxUploadMb")?.ok_or_else(|| {
+                    AppError::bad_request("tool.missing_input", "缺少参数 maxUploadMb")
+                })? as i64;
                 let setting = StorageService::new(self.storages, self.tools, self.storage_policy)
                     .save_settings(caller, max_upload_mb)
                     .await?;

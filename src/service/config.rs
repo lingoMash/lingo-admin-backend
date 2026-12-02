@@ -109,9 +109,12 @@ impl<'a> ConfigService<'a> {
             .configs
             .find_by_key(&key)
             .await?
-            .ok_or_else(|| AppError::NotFound("参数不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("config.not_found", "参数不存在"))?;
         if item.status != 1 {
-            return Err(AppError::NotFound("参数不存在或已停用".into()));
+            return Err(AppError::not_found(
+                "config.not_found",
+                "参数不存在或已停用",
+            ));
         }
 
         if let Err(error) = self.cache.set(&cache_key(&key), &item, CACHE_TTL).await {
@@ -132,7 +135,7 @@ impl<'a> ConfigService<'a> {
         validate_status(draft.status)?;
 
         if self.configs.key_exists(&key, None).await? {
-            return Err(AppError::BadRequest("参数键已存在".into()));
+            return Err(AppError::bad_request("config.key_exists", "参数键已存在"));
         }
 
         Ok(self
@@ -168,7 +171,7 @@ impl<'a> ConfigService<'a> {
                 draft.status,
             )
             .await?
-            .ok_or_else(|| AppError::NotFound("参数不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("config.not_found", "参数不存在"))?;
 
         self.invalidate(&item.config_key).await;
         Ok(item)
@@ -181,9 +184,9 @@ impl<'a> ConfigService<'a> {
             .configs
             .find_by_id(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("参数不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("config.not_found", "参数不存在"))?;
         if !self.configs.delete(id).await? {
-            return Err(AppError::NotFound("参数不存在".into()));
+            return Err(AppError::not_found("config.not_found", "参数不存在"));
         }
         self.invalidate(&item.config_key).await;
         Ok(())
@@ -226,7 +229,10 @@ pub fn config_page_json(page: &ConfigPage) -> Value {
 fn validate_required(raw: &str, field: &str) -> Result<String, AppError> {
     let value = raw.trim();
     if value.is_empty() {
-        return Err(AppError::BadRequest(format!("{field}不能为空")));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("{field}不能为空"),
+        ));
     }
     Ok(value.to_string())
 }
@@ -238,14 +244,16 @@ fn validate_key(raw: &str) -> Result<String, AppError> {
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() => {}
         _ => {
-            return Err(AppError::BadRequest(
-                "参数键需以字母开头，仅可包含字母、数字、下划线、点与短横线".into(),
+            return Err(AppError::bad_request(
+                "config.key_invalid",
+                "参数键需以字母开头，仅可包含字母、数字、下划线、点与短横线",
             ));
         }
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
-        return Err(AppError::BadRequest(
-            "参数键需以字母开头，仅可包含字母、数字、下划线、点与短横线".into(),
+        return Err(AppError::bad_request(
+            "config.key_invalid",
+            "参数键需以字母开头，仅可包含字母、数字、下划线、点与短横线",
         ));
     }
     Ok(key.to_string())
@@ -253,7 +261,10 @@ fn validate_key(raw: &str) -> Result<String, AppError> {
 
 fn validate_status(status: i16) -> Result<(), AppError> {
     if status != 0 && status != 1 {
-        return Err(AppError::BadRequest("状态只能为 0 或 1".into()));
+        return Err(AppError::bad_request(
+            "user.status_invalid",
+            "状态只能为 0 或 1",
+        ));
     }
     Ok(())
 }

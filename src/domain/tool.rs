@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashSet;
 
 use async_trait::async_trait;
@@ -53,6 +54,7 @@ pub struct ToolSpec {
 }
 
 /// 库内现有工具的对账视图。
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ToolRegistryEntry {
     /// 工具名
@@ -62,6 +64,7 @@ pub struct ToolRegistryEntry {
 }
 
 /// 对账计划：补登代码有库无的工具，刷新已存在工具的描述，停用库有代码无的代码注册工具。
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct ReconcilePlan {
     /// 待补登的工具
@@ -78,6 +81,7 @@ pub struct ReconcilePlan {
 /// - 代码与库都有且来源为代码注册：刷新描述与 schema，保留库内启停状态与授权
 /// - 库有代码无且来源为代码注册：停用
 /// - `source=manual` 的外部工具不由代码注册表管理，始终保留、不被覆盖
+#[cfg(test)]
 pub fn plan_reconcile(code: &[ToolSpec], existing: &[ToolRegistryEntry]) -> ReconcilePlan {
     let existing_names: HashSet<&str> = existing.iter().map(|e| e.name.as_str()).collect();
     let macro_names: HashSet<&str> = existing

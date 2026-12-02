@@ -193,6 +193,27 @@ pub fn compose_system_prompt(base: &str, has_tools: bool, tool_hint: Option<&str
     parts.join("\n\n")
 }
 
+/// 简体中文回答约束：由前端界面语言驱动，避免中文系统提示把回复语言带偏。
+pub const ZH_CN_LANGUAGE_DIRECTIVE: &str = "始终使用简体中文回答，除非用户明确要求使用其他语言。";
+
+/// 英文回答约束。
+pub const EN_US_LANGUAGE_DIRECTIVE: &str =
+    "Always answer in English unless the user explicitly asks for another language.";
+
+/// 按 BCP 47 locale 生成回答语言约束；缺失或不支持的语言返回 `None`，保持原有行为。
+///
+/// 只映射到固定常量，调用方传入的任意摘要串都不会进入提示词，避免提示词注入。
+pub fn language_directive(locale: &str) -> Option<&'static str> {
+    let locale = locale.trim().to_ascii_lowercase();
+    if locale.starts_with("en") {
+        Some(EN_US_LANGUAGE_DIRECTIVE)
+    } else if locale.starts_with("zh") {
+        Some(ZH_CN_LANGUAGE_DIRECTIVE)
+    } else {
+        None
+    }
+}
+
 /// 判断动作词是否被否定前缀修饰。
 fn is_negated_action(text: &str, verb: &str) -> bool {
     NEGATION_PREFIXES
@@ -420,5 +441,18 @@ mod tests {
         let empty = compose_system_prompt("   ", true, None);
         assert!(empty.starts_with(CONTEXT_DATA_POLICY));
         assert!(empty.ends_with(TOOL_DATA_SAFETY_NOTICE));
+    }
+
+    #[test]
+    fn language_directive_maps_supported_locales() {
+        assert_eq!(language_directive("zh-CN"), Some(ZH_CN_LANGUAGE_DIRECTIVE));
+        assert_eq!(language_directive("en-US"), Some(EN_US_LANGUAGE_DIRECTIVE));
+        assert_eq!(language_directive("EN"), Some(EN_US_LANGUAGE_DIRECTIVE));
+        assert_eq!(
+            language_directive(" fr-FR "),
+            None,
+            "不支持的语言不追加约束"
+        );
+        assert_eq!(language_directive(""), None);
     }
 }

@@ -48,7 +48,7 @@ pub fn compute(params: &Value) -> Result<Value, AppError> {
     let op = params
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| AppError::BadRequest("缺少参数 op".into()))?;
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", "缺少参数 op"))?;
     match op {
         "time.now" => time_now(params),
         "time.to_millis" => time_to_millis(params),
@@ -67,7 +67,10 @@ pub fn compute(params: &Value) -> Result<Value, AppError> {
         "codec.hex_decode" => codec_hex_decode(params),
         "hash.sha256" => Ok(json!({"result": sha256_hex(input_text(params)?.as_bytes())})),
         "uuid.v4" => uuid_v4(params),
-        other => Err(AppError::BadRequest(format!("不支持的操作: {other}"))),
+        other => Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("不支持的操作: {other}"),
+        )),
     }
 }
 
@@ -92,11 +95,12 @@ fn time_to_millis(params: &Value) -> Result<Value, AppError> {
         timezone(offset)?
             .from_local_datetime(&naive)
             .single()
-            .ok_or_else(|| AppError::BadRequest("时间无法落位到指定时区".into()))?
+            .ok_or_else(|| AppError::bad_request("common.invalid_param", "时间无法落位到指定时区"))?
             .timestamp_millis()
     } else {
-        return Err(AppError::BadRequest(
-            "时间格式不支持，请使用 RFC3339、YYYY-MM-DD HH:MM:SS 或毫秒时间戳".into(),
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            "时间格式不支持，请使用 RFC3339、YYYY-MM-DD HH:MM:SS 或毫秒时间戳",
         ));
     };
     Ok(json!({"millis": millis, "offsetMinutes": offset}))
@@ -110,20 +114,21 @@ fn time_format(params: &Value) -> Result<Value, AppError> {
         .and_then(Value::as_str)
         .unwrap_or("%Y-%m-%d %H:%M:%S");
     let at = DateTime::<Utc>::from_timestamp_millis(millis)
-        .ok_or_else(|| AppError::BadRequest("毫秒时间戳超出可表示范围".into()))?
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", "毫秒时间戳超出可表示范围"))?
         .with_timezone(&timezone(offset)?);
     let mut text = String::new();
     write!(&mut text, "{}", at.format(format))
-        .map_err(|_| AppError::BadRequest("时间格式串无效".into()))?;
+        .map_err(|_| AppError::bad_request("common.invalid_param", "时间格式串无效"))?;
     Ok(json!({"millis": millis, "text": text, "offsetMinutes": offset}))
 }
 
 fn calc_eval(params: &Value) -> Result<Value, AppError> {
     let expression = input_text(params)?;
     if expression.chars().count() > MAX_EXPR_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "表达式不能超过 {MAX_EXPR_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("表达式不能超过 {MAX_EXPR_CHARS} 个字符"),
+        ));
     }
     Ok(json!({"value": eval_expression(&expression)?}))
 }
@@ -133,9 +138,13 @@ fn json_pointer(params: &Value) -> Result<Value, AppError> {
     let pointer = params
         .get("pointer")
         .and_then(Value::as_str)
-        .ok_or_else(|| AppError::BadRequest("缺少参数 pointer".into()))?;
-    let root: Value = serde_json::from_str(&input)
-        .map_err(|error| AppError::BadRequest(format!("input 不是合法 JSON: {error}")))?;
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", "缺少参数 pointer"))?;
+    let root: Value = serde_json::from_str(&input).map_err(|error| {
+        AppError::bad_request(
+            "common.invalid_param",
+            format!("input 不是合法 JSON: {error}"),
+        )
+    })?;
     Ok(match root.pointer(pointer) {
         Some(value) => json!({"found": true, "value": value}),
         None => json!({"found": false, "value": null}),
@@ -175,10 +184,10 @@ fn regex_replace(params: &Value) -> Result<Value, AppError> {
         .unwrap_or_default();
     let result = regex.replace_all(&input, replacement).to_string();
     if result.len() > MAX_INPUT_BYTES {
-        return Err(AppError::BadRequest(format!(
-            "替换结果不能超过 {} KB",
-            MAX_INPUT_BYTES / 1024
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("替换结果不能超过 {} KB", MAX_INPUT_BYTES / 1024),
+        ));
     }
     let count = regex.find_iter(&input).count();
     Ok(json!({"result": result, "count": count}))
@@ -186,9 +195,9 @@ fn regex_replace(params: &Value) -> Result<Value, AppError> {
 
 fn codec_base64_decode(params: &Value) -> Result<Value, AppError> {
     let input = input_text(params)?;
-    let bytes = BASE64
-        .decode(input.trim())
-        .map_err(|error| AppError::BadRequest(format!("base64 解码失败: {error}")))?;
+    let bytes = BASE64.decode(input.trim()).map_err(|error| {
+        AppError::bad_request("common.invalid_param", format!("base64 解码失败: {error}"))
+    })?;
     Ok(json!({"result": decode_utf8(bytes)?}))
 }
 
@@ -198,15 +207,19 @@ fn codec_url_decode(params: &Value) -> Result<Value, AppError> {
 
 fn codec_hex_decode(params: &Value) -> Result<Value, AppError> {
     let input = input_text(params)?;
-    let bytes = hex::decode(input.trim())
-        .map_err(|error| AppError::BadRequest(format!("hex 解码失败: {error}")))?;
+    let bytes = hex::decode(input.trim()).map_err(|error| {
+        AppError::bad_request("common.invalid_param", format!("hex 解码失败: {error}"))
+    })?;
     Ok(json!({"result": decode_utf8(bytes)?}))
 }
 
 fn uuid_v4(params: &Value) -> Result<Value, AppError> {
     let count = params.get("count").and_then(Value::as_i64).unwrap_or(1);
     if !(1..=100).contains(&count) {
-        return Err(AppError::BadRequest("count 取值范围为 1 到 100".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            "count 取值范围为 1 到 100",
+        ));
     }
     let values: Vec<String> = (0..count)
         .map(|_| uuid::Uuid::new_v4().to_string())
@@ -218,26 +231,29 @@ fn input_text(params: &Value) -> Result<String, AppError> {
     let text = params
         .get("input")
         .and_then(Value::as_str)
-        .ok_or_else(|| AppError::BadRequest("缺少参数 input".into()))?;
+        .ok_or_else(|| AppError::bad_request("tool.missing_input", "缺少参数 input"))?;
     if text.len() > MAX_INPUT_BYTES {
-        return Err(AppError::BadRequest(format!(
-            "input 不能超过 {} KB",
-            MAX_INPUT_BYTES / 1024
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("input 不能超过 {} KB", MAX_INPUT_BYTES / 1024),
+        ));
     }
     Ok(text.to_string())
 }
 
 fn input_i64(params: &Value) -> Result<i64, AppError> {
     match params.get("input") {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .ok_or_else(|| AppError::BadRequest("input 必须是整数毫秒时间戳".into())),
+        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
+            AppError::bad_request("tool.input_invalid", "input 必须是整数毫秒时间戳")
+        }),
         Some(Value::String(text)) => text
             .trim()
             .parse::<i64>()
-            .map_err(|_| AppError::BadRequest("input 必须是整数毫秒时间戳".into())),
-        _ => Err(AppError::BadRequest("缺少参数 input".into())),
+            .map_err(|_| AppError::bad_request("tool.input_invalid", "input 必须是整数毫秒时间戳")),
+        _ => Err(AppError::bad_request(
+            "tool.missing_input",
+            "缺少参数 input",
+        )),
     }
 }
 
@@ -247,36 +263,41 @@ fn offset_minutes(params: &Value) -> Result<i32, AppError> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     if value.abs() > MAX_OFFSET_MINUTES {
-        return Err(AppError::BadRequest(format!(
-            "offsetMinutes 必须在 -{MAX_OFFSET_MINUTES} 到 {MAX_OFFSET_MINUTES} 之间"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("offsetMinutes 必须在 -{MAX_OFFSET_MINUTES} 到 {MAX_OFFSET_MINUTES} 之间"),
+        ));
     }
     Ok(value as i32)
 }
 
 fn timezone(offset_minutes: i32) -> Result<FixedOffset, AppError> {
     FixedOffset::east_opt(offset_minutes * 60)
-        .ok_or_else(|| AppError::BadRequest("时区偏移超出范围".into()))
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", "时区偏移超出范围"))
 }
 
 fn build_regex(params: &Value) -> Result<Regex, AppError> {
     let pattern = params
         .get("pattern")
         .and_then(Value::as_str)
-        .ok_or_else(|| AppError::BadRequest("缺少参数 pattern".into()))?;
+        .ok_or_else(|| AppError::bad_request("common.invalid_param", "缺少参数 pattern"))?;
     if pattern.chars().count() > MAX_PATTERN_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "pattern 不能超过 {MAX_PATTERN_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("pattern 不能超过 {MAX_PATTERN_CHARS} 个字符"),
+        ));
     }
     regex::RegexBuilder::new(pattern)
         .size_limit(1 << 20)
         .build()
-        .map_err(|error| AppError::BadRequest(format!("正则表达式无效: {error}")))
+        .map_err(|error| {
+            AppError::bad_request("common.invalid_param", format!("正则表达式无效: {error}"))
+        })
 }
 
 fn decode_utf8(bytes: Vec<u8>) -> Result<String, AppError> {
-    String::from_utf8(bytes).map_err(|_| AppError::BadRequest("解码结果不是 UTF-8 文本".into()))
+    String::from_utf8(bytes)
+        .map_err(|_| AppError::bad_request("common.invalid_param", "解码结果不是 UTF-8 文本"))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -306,12 +327,17 @@ fn percent_decode(input: &str) -> Result<String, AppError> {
         match bytes[index] {
             b'%' => {
                 if index + 2 >= bytes.len() {
-                    return Err(AppError::BadRequest("百分号转义不完整".into()));
+                    return Err(AppError::bad_request(
+                        "common.invalid_param",
+                        "百分号转义不完整",
+                    ));
                 }
-                let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
-                    .map_err(|_| AppError::BadRequest("百分号转义含非法字节".into()))?;
-                let byte = u8::from_str_radix(hex, 16)
-                    .map_err(|_| AppError::BadRequest("百分号转义不是十六进制".into()))?;
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).map_err(|_| {
+                    AppError::bad_request("common.invalid_param", "百分号转义含非法字节")
+                })?;
+                let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                    AppError::bad_request("common.invalid_param", "百分号转义不是十六进制")
+                })?;
                 out.push(byte);
                 index += 3;
             }
@@ -337,10 +363,16 @@ fn eval_expression(input: &str) -> Result<f64, AppError> {
     let value = parser.expression()?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
-        return Err(AppError::BadRequest("表达式含无法识别的内容".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            "表达式含无法识别的内容",
+        ));
     }
     if !value.is_finite() {
-        return Err(AppError::BadRequest("计算结果不是有限数值".into()));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            "计算结果不是有限数值",
+        ));
     }
     Ok(value)
 }
@@ -439,7 +471,7 @@ impl ExprParser<'_> {
         if self.eat(b'(') {
             let value = self.expression()?;
             if !self.eat(b')') {
-                return Err(AppError::BadRequest("括号不匹配".into()));
+                return Err(AppError::bad_request("common.invalid_param", "括号不匹配"));
             }
             return Ok(value);
         }
@@ -460,18 +492,25 @@ impl ExprParser<'_> {
             }
         }
         if start == self.pos {
-            return Err(AppError::BadRequest("表达式缺少数字".into()));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                "表达式缺少数字",
+            ));
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| AppError::BadRequest("表达式含非法字节".into()))?;
-        text.parse::<f64>()
-            .map_err(|_| AppError::BadRequest(format!("无法解析数字: {text}")))
+            .map_err(|_| AppError::bad_request("common.invalid_param", "表达式含非法字节"))?;
+        text.parse::<f64>().map_err(|_| {
+            AppError::bad_request("common.invalid_param", format!("无法解析数字: {text}"))
+        })
     }
 }
 
 fn non_zero(value: f64) -> Result<f64, AppError> {
     if value == 0.0 {
-        Err(AppError::BadRequest("除数不能为零".into()))
+        Err(AppError::bad_request(
+            "common.invalid_param",
+            "除数不能为零",
+        ))
     } else {
         Ok(value)
     }

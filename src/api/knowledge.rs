@@ -200,7 +200,10 @@ pub async fn list_spaces(
     {
         None => None,
         Some(value) => Some(KbSpaceType::parse(value).ok_or_else(|| {
-            AppError::BadRequest("空间类型只能为 personal/department/company".into())
+            AppError::bad_request(
+                "knowledge.space_type_invalid",
+                "空间类型只能为 personal/department/company",
+            )
         })?),
     };
     let query = KbSpaceQuery {
@@ -220,8 +223,12 @@ pub async fn create_space(
     Json(req): Json<SpaceCreateRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
-    let space_type = KbSpaceType::parse(&req.space_type)
-        .ok_or_else(|| AppError::BadRequest("空间类型只能为 personal/department/company".into()))?;
+    let space_type = KbSpaceType::parse(&req.space_type).ok_or_else(|| {
+        AppError::bad_request(
+            "knowledge.space_type_invalid",
+            "空间类型只能为 personal/department/company",
+        )
+    })?;
     let space = service(&state)
         .create_space(
             &caller,
@@ -537,7 +544,10 @@ pub async fn metrics(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
     if !caller.is_super {
-        return Err(AppError::Forbidden("仅超级管理员可查看知识库指标".into()));
+        return Err(AppError::forbidden(
+            "knowledge.metrics_forbidden",
+            "仅超级管理员可查看知识库指标",
+        ));
     }
     let metrics = state.repos.knowledge.kb_metrics().await?;
     Ok(Json(ApiResponse::ok(json!({

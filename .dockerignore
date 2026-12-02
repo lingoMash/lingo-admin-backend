@@ -1,0 +1,13 @@
+# 构建上下文裁剪：避免把本地编译产物、运行数据与密钥打进镜像
+target
+data
+logs
+eval/reports
+.env
+.env.*
+.git
+.github
+.gitignore
+.gitattributes
+Dockerfile
+docker-compose.yml

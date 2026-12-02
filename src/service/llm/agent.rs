@@ -66,7 +66,7 @@ impl<'a> AgentService<'a> {
         self.agents
             .find_agent(id)
             .await?
-            .ok_or_else(|| AppError::NotFound("Agent 不存在".into()))
+            .ok_or_else(|| AppError::not_found("agent.not_found", "Agent 不存在"))
     }
 
     /// 创建 Agent 身份（草稿，无版本）。
@@ -78,7 +78,7 @@ impl<'a> AgentService<'a> {
         ensure_tool(caller, self.tools, "agent.edit").await?;
         let draft = normalize_draft(draft)?;
         if self.agents.find_agent_by_code(&draft.code).await?.is_some() {
-            return Err(AppError::Conflict("Agent 编码已存在".into()));
+            return Err(AppError::conflict("agent.code_exists", "Agent 编码已存在"));
         }
         Ok(self.agents.create_agent(&draft, caller.user_id).await?)
     }
@@ -91,7 +91,7 @@ impl<'a> AgentService<'a> {
     ) -> Result<Vec<AgentVersion>, AppError> {
         ensure_tool(caller, self.tools, "agent.read").await?;
         if self.agents.find_agent(agent_id).await?.is_none() {
-            return Err(AppError::NotFound("Agent 不存在".into()));
+            return Err(AppError::not_found("agent.not_found", "Agent 不存在"));
         }
         Ok(self.agents.list_versions(agent_id).await?)
     }
@@ -105,13 +105,15 @@ impl<'a> AgentService<'a> {
     ) -> Result<AgentVersion, AppError> {
         ensure_tool(caller, self.tools, "agent.edit").await?;
         if self.agents.find_agent(agent_id).await?.is_none() {
-            return Err(AppError::NotFound("Agent 不存在".into()));
+            return Err(AppError::not_found("agent.not_found", "Agent 不存在"));
         }
         let draft = self.normalize_version(draft).await?;
         self.agents
             .create_version(agent_id, &draft, caller.user_id)
             .await?
-            .ok_or_else(|| AppError::Conflict("Agent 已停用，不能创建新版本".into()))
+            .ok_or_else(|| {
+                AppError::conflict("agent.disabled_new_version", "Agent 已停用，不能创建新版本")
+            })
     }
 
     /// 发布版本：版本不可变，更新 Agent 当前指针。
@@ -127,16 +129,24 @@ impl<'a> AgentService<'a> {
             .find_version(version_id)
             .await?
             .filter(|version| version.agent_id == agent_id)
-            .ok_or_else(|| AppError::NotFound("Agent 版本不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("agent.version_not_found", "Agent 版本不存在"))?;
         if version.status != AgentVersionStatus::Draft {
-            return Err(AppError::Conflict("只有草稿版本可以发布".into()));
+            return Err(AppError::conflict(
+                "agent.draft_only_publish",
+                "只有草稿版本可以发布",
+            ));
         }
         self.ensure_prompt_usable(version.prompt_version_id).await?;
         let agent = self
             .agents
             .publish_version(agent_id, version_id, caller.user_id)
             .await?
-            .ok_or_else(|| AppError::Conflict("Agent 已停用或版本状态已变化".into()))?;
+            .ok_or_else(|| {
+                AppError::conflict(
+                    "agent.disabled_version_change",
+                    "Agent 已停用或版本状态已变化",
+                )
+            })?;
         self.audit(
             caller,
             "agent.publish",
@@ -160,16 +170,21 @@ impl<'a> AgentService<'a> {
             .find_version(target_version_id)
             .await?
             .filter(|version| version.agent_id == agent_id)
-            .ok_or_else(|| AppError::NotFound("目标版本不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("agent.target_version_missing", "目标版本不存在"))?;
         if target.status == AgentVersionStatus::Draft {
-            return Err(AppError::Conflict("草稿版本不能作为回滚目标".into()));
+            return Err(AppError::conflict(
+                "agent.draft_rollback_target",
+                "草稿版本不能作为回滚目标",
+            ));
         }
         self.ensure_prompt_usable(target.prompt_version_id).await?;
         let agent = self
             .agents
             .rollback(agent_id, target_version_id, caller.user_id)
             .await?
-            .ok_or_else(|| AppError::Conflict("Agent 已停用或目标版本不可用".into()))?;
+            .ok_or_else(|| {
+                AppError::conflict("agent.target_unavailable", "Agent 已停用或目标版本不可用")
+            })?;
         self.audit(
             caller,
             "agent.rollback",
@@ -187,7 +202,7 @@ impl<'a> AgentService<'a> {
             .agents
             .disable(agent_id, caller.user_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("Agent 不存在".into()))?;
+            .ok_or_else(|| AppError::not_found("agent.not_found", "Agent 不存在"))?;
         self.audit(caller, "agent.disable", agent_id, json!({}))
             .await;
         Ok(agent)
@@ -199,9 +214,12 @@ impl<'a> AgentService<'a> {
             .prompts
             .find_version(prompt_version_id)
             .await?
-            .ok_or_else(|| AppError::BadRequest("提示词版本不存在".into()))?;
+            .ok_or_else(|| AppError::bad_request("prompt.version_not_found", "提示词版本不存在"))?;
         if version.snapshot.status != 1 {
-            return Err(AppError::BadRequest("提示词版本已停用".into()));
+            return Err(AppError::bad_request(
+                "prompt.version_disabled",
+                "提示词版本已停用",
+            ));
         }
         Ok(())
     }
@@ -226,9 +244,10 @@ impl<'a> AgentService<'a> {
                     None => registered.iter().any(|tool| tool.name == *entry),
                 };
                 if !exists {
-                    return Err(AppError::BadRequest(format!(
-                        "工具白名单条目 {entry} 不存在"
-                    )));
+                    return Err(AppError::bad_request(
+                        "common.invalid_param",
+                        format!("工具白名单条目 {entry} 不存在"),
+                    ));
                 }
             }
         }
@@ -268,26 +287,35 @@ impl<'a> AgentService<'a> {
 fn normalize_draft(draft: &AgentDraft) -> Result<AgentDraft, AppError> {
     let code = draft.code.trim().to_lowercase();
     if code.is_empty() {
-        return Err(AppError::BadRequest("Agent 编码不能为空".into()));
+        return Err(AppError::bad_request(
+            "agent.code_required",
+            "Agent 编码不能为空",
+        ));
     }
     if code.chars().count() > CODE_MAX_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "Agent 编码长度不能超过 {CODE_MAX_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("Agent 编码长度不能超过 {CODE_MAX_CHARS} 个字符"),
+        ));
     }
     if !valid_agent_code(&code) {
-        return Err(AppError::BadRequest(
-            "Agent 编码只能包含小写字母、数字、短横线与下划线，且以小写字母开头".into(),
+        return Err(AppError::bad_request(
+            "agent.code_invalid",
+            "Agent 编码只能包含小写字母、数字、短横线与下划线，且以小写字母开头",
         ));
     }
     let name = draft.name.trim();
     if name.is_empty() {
-        return Err(AppError::BadRequest("Agent 名称不能为空".into()));
+        return Err(AppError::bad_request(
+            "agent.name_required",
+            "Agent 名称不能为空",
+        ));
     }
     if name.chars().count() > NAME_MAX_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "Agent 名称长度不能超过 {NAME_MAX_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("Agent 名称长度不能超过 {NAME_MAX_CHARS} 个字符"),
+        ));
     }
     let description = draft
         .description
@@ -298,9 +326,10 @@ fn normalize_draft(draft: &AgentDraft) -> Result<AgentDraft, AppError> {
     if let Some(description) = description.as_deref()
         && description.chars().count() > DESCRIPTION_MAX_CHARS
     {
-        return Err(AppError::BadRequest(format!(
-            "Agent 描述长度不能超过 {DESCRIPTION_MAX_CHARS} 个字符"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("Agent 描述长度不能超过 {DESCRIPTION_MAX_CHARS} 个字符"),
+        ));
     }
     Ok(AgentDraft {
         code,
@@ -325,20 +354,25 @@ fn normalize_tool_whitelist(entries: Option<&[String]>) -> Result<Option<Vec<Str
         return Ok(None);
     };
     if entries.len() > WHITELIST_MAX {
-        return Err(AppError::BadRequest(format!(
-            "工具白名单最多 {WHITELIST_MAX} 项"
-        )));
+        return Err(AppError::bad_request(
+            "common.invalid_param",
+            format!("工具白名单最多 {WHITELIST_MAX} 项"),
+        ));
     }
     let mut normalized = Vec::with_capacity(entries.len());
     for raw in entries {
         let entry = raw.trim();
         if entry.is_empty() {
-            return Err(AppError::BadRequest("工具白名单条目不能为空".into()));
+            return Err(AppError::bad_request(
+                "tool.whitelist_empty",
+                "工具白名单条目不能为空",
+            ));
         }
         if entry.chars().count() > WHITELIST_ENTRY_MAX_CHARS {
-            return Err(AppError::BadRequest(format!(
-                "工具白名单条目 {entry} 长度不能超过 {WHITELIST_ENTRY_MAX_CHARS} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("工具白名单条目 {entry} 长度不能超过 {WHITELIST_ENTRY_MAX_CHARS} 个字符"),
+            ));
         }
         let valid = match entry.strip_suffix(".*") {
             Some(group) => valid_tool_identifier(group),
@@ -351,9 +385,10 @@ fn normalize_tool_whitelist(entries: Option<&[String]>) -> Result<Option<Vec<Str
             }
         };
         if !valid {
-            return Err(AppError::BadRequest(format!(
-                "工具白名单条目 {entry} 不合法：只能是工具名或 group.*"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("工具白名单条目 {entry} 不合法：只能是工具名或 group.*"),
+            ));
         }
         if !normalized.iter().any(|existing| existing == entry) {
             normalized.push(entry.to_string());
@@ -380,7 +415,10 @@ fn normalize_space_ids(ids: Option<&[i64]>) -> Result<Option<Vec<i64>>, AppError
     let mut normalized = Vec::with_capacity(ids.len());
     for id in ids {
         if *id <= 0 {
-            return Err(AppError::BadRequest("知识空间 id 不合法".into()));
+            return Err(AppError::bad_request(
+                "knowledge.space_id_invalid",
+                "知识空间 id 不合法",
+            ));
         }
         if !normalized.contains(id) {
             normalized.push(*id);
@@ -395,7 +433,10 @@ fn normalize_model_config(value: &Value) -> Result<Value, AppError> {
         return Ok(json!({}));
     }
     if !value.is_object() {
-        return Err(AppError::BadRequest("模型参数必须是 JSON 对象".into()));
+        return Err(AppError::bad_request(
+            "llm.params_invalid",
+            "模型参数必须是 JSON 对象",
+        ));
     }
     Ok(value.clone())
 }

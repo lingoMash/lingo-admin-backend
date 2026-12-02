@@ -95,34 +95,46 @@ impl PushRequest {
     fn validate(self) -> Result<PushNotice, AppError> {
         let title = self.title.trim();
         if title.is_empty() {
-            return Err(AppError::BadRequest("通知标题不能为空".into()));
+            return Err(AppError::bad_request(
+                "notice.title_required",
+                "通知标题不能为空",
+            ));
         }
         if title.chars().count() > TITLE_MAX {
-            return Err(AppError::BadRequest(format!(
-                "通知标题不能超过 {TITLE_MAX} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("通知标题不能超过 {TITLE_MAX} 个字符"),
+            ));
         }
 
         let content = self.content.trim();
         if content.is_empty() {
-            return Err(AppError::BadRequest("通知内容不能为空".into()));
+            return Err(AppError::bad_request(
+                "notice.content_required",
+                "通知内容不能为空",
+            ));
         }
         if content.chars().count() > CONTENT_MAX {
-            return Err(AppError::BadRequest(format!(
-                "通知内容不能超过 {CONTENT_MAX} 个字符"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("通知内容不能超过 {CONTENT_MAX} 个字符"),
+            ));
         }
 
         let level = self.level.unwrap_or_else(|| "info".to_string());
         if !NOTICE_LEVELS.contains(&level.as_str()) {
-            return Err(AppError::BadRequest(
-                "通知级别只能为 info / success / warning / error".into(),
+            return Err(AppError::bad_request(
+                "notice.level_invalid",
+                "通知级别只能为 info / success / warning / error",
             ));
         }
 
         let notice_type = self.notice_type.unwrap_or(0);
         if !NOTICE_TYPES.contains(&notice_type) {
-            return Err(AppError::BadRequest("通知分组只能为 0 / 1 / 2".into()));
+            return Err(AppError::bad_request(
+                "notice.group_invalid",
+                "通知分组只能为 0 / 1 / 2",
+            ));
         }
 
         let mut user_ids = self.user_ids;
@@ -130,14 +142,16 @@ impl PushRequest {
         user_ids.dedup();
         if self.scope == PushScope::Users {
             if user_ids.is_empty() {
-                return Err(AppError::BadRequest(
-                    "指定用户推送必须至少选择一个用户".into(),
+                return Err(AppError::bad_request(
+                    "notice.users_required",
+                    "指定用户推送必须至少选择一个用户",
                 ));
             }
             if user_ids.len() > TARGET_MAX {
-                return Err(AppError::BadRequest(format!(
-                    "单次推送最多选择 {TARGET_MAX} 个用户"
-                )));
+                return Err(AppError::bad_request(
+                    "common.invalid_param",
+                    format!("单次推送最多选择 {TARGET_MAX} 个用户"),
+                ));
             }
         } else {
             // 全部在线时忽略前端残留的选择
@@ -169,9 +183,10 @@ impl PushNotice {
         );
         let size = envelope.to_text()?.len();
         if size > max_bytes {
-            return Err(AppError::BadRequest(format!(
-                "消息体超过实时通道上限（{size} > {max_bytes} 字节）"
-            )));
+            return Err(AppError::bad_request(
+                "common.invalid_param",
+                format!("消息体超过实时通道上限（{size} > {max_bytes} 字节）"),
+            ));
         }
         Ok(envelope)
     }
@@ -253,7 +268,10 @@ impl<'a> MessageService<'a> {
                         .await?
                         .is_none()
                     {
-                        return Err(AppError::Forbidden("推送目标不存在或超出数据范围".into()));
+                        return Err(AppError::forbidden(
+                            "notice.target_forbidden",
+                            "推送目标不存在或超出数据范围",
+                        ));
                     }
                 }
                 Some(notice.user_ids.clone())

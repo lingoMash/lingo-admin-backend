@@ -48,7 +48,7 @@ impl<'a> AccessService<'a> {
             .users
             .find_by_id(user_id)
             .await?
-            .ok_or_else(|| AppError::Unauthorized("用户不存在".into()))?;
+            .ok_or_else(|| AppError::unauthorized("user.not_found", "用户不存在"))?;
 
         let roles = self.roles.roles_of_user(user_id).await?;
         let is_super = roles.iter().any(|role| role.code == SUPER_ROLE_CODE);
@@ -92,7 +92,7 @@ pub async fn ensure_tool(
         .iter()
         .any(|tool| tool.name == tool_name && !tool.super_only);
     if !allowed {
-        return Err(AppError::Forbidden("无权执行该操作".into()));
+        return Err(AppError::forbidden("common.forbidden", "无权执行该操作"));
     }
     Ok(())
 }

@@ -418,6 +418,7 @@ async fn run_tasks(
             timeout: Duration::from_secs(llm.timeout_seconds.max(1)),
             // 评测对象就是待发布提示词：system / user 都按线上链路注入
             system_prompt,
+            locale: None,
             user_prompt: prompt.user.clone(),
             prompt_version: prompt.version_id,
             working_state_enabled: llm.working_state_enabled,
@@ -1062,7 +1063,8 @@ async fn finance_report_baseline() {
 
     // 幂等对账：确保 finance.* 已登记（授权仍由 finance_module.sql 显式写入）
     let system = SystemChannel::new(pool.clone(), ids.clone());
-    crate::bootstrap::reconcile_tools(&system, &crate::service::tool_catalog::catalog())
+    system
+        .reconcile_tools(&crate::service::tool_catalog::catalog())
         .await
         .expect("工具对账失败");
 
@@ -1222,6 +1224,7 @@ async fn finance_report_baseline() {
             },
             timeout: Duration::from_secs(llm.timeout_seconds.max(1)),
             system_prompt: rendered.system,
+            locale: None,
             user_prompt: rendered.user,
             prompt_version: rendered.version_id,
             working_state_enabled: llm.working_state_enabled,

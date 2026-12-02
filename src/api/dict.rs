@@ -171,7 +171,7 @@ pub async fn list_items(
     let caller = super::resolve_caller(&state, current.id).await?;
     let type_id = query
         .type_id
-        .ok_or_else(|| AppError::BadRequest("字典类型 id 不能为空".into()))?;
+        .ok_or_else(|| AppError::bad_request("dict.type_id_required", "字典类型 id 不能为空"))?;
     let items = dict_service(&state).list_items(&caller, type_id).await?;
     let list: Vec<Value> = items.iter().map(view::dict_item_json).collect();
     Ok(Json(ApiResponse::ok(json!(list))))

@@ -59,6 +59,8 @@ pub struct RunRecord {
     pub agent_id: Option<i64>,
     /// 固定的 Agent 版本 id；旧 run 为空
     pub agent_version_id: Option<i64>,
+    /// 调用者界面语言（BCP 47）；重试与恢复时据此保持回答语言一致
+    pub locale: Option<String>,
 }
 
 impl RunRecord {
@@ -113,6 +115,8 @@ pub struct NewRun {
     pub agent_id: Option<i64>,
     /// 固定的 Agent 版本 id；为空表示旧路径
     pub agent_version_id: Option<i64>,
+    /// 调用者界面语言（BCP 47）；为空表示不追加回答语言约束
+    pub locale: Option<String>,
 }
 
 /// 待写入的步骤：序号与计数由仓储在同一事务内分配。
@@ -557,6 +561,7 @@ mod tests {
             prompt_version_id: None,
             agent_id: None,
             agent_version_id: None,
+            locale: None,
         };
         let snapshot = record.snapshot(Utc::now(), Default::default());
         assert_eq!(snapshot.run_id, 9);

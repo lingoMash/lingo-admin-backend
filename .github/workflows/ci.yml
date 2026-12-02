@@ -1,0 +1,93 @@
+# 后端 CI：格式检查、全目标编译（含生产 features）与测试。
+# 测试库使用 pgvector 官方镜像，测试用例自行导入 sql/lingomesh_init.sql。
+# 说明：本仓主推送到 Gitee，GitHub 为镜像仓；如需在 Gitee 执行，可使用相同命令。
+
+name: backend-ci
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: lingomesh_admin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/lingomesh_admin_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 创建测试库
+        env:
+          PGPASSWORD: postgres
+        run: psql -h localhost -U postgres -d postgres -c 'CREATE DATABASE lingomesh_admin_test'
+
+      - run: cargo fmt --check
+
+      - name: 编译检查（默认 features）
+        run: cargo check --all-targets
+
+      - name: 编译检查（生产 features）
+        run: cargo check --all-targets --features nats-bus,llm-genai
+
+      - run: cargo test
+
+  # 三平台原生构建：用于验证跨平台编译并产出可部署二进制。
+  # 原生构建比交叉编译可靠：ring / aws-lc-sys 需要目标平台的 C 工具链与 CMake，
+  # GitHub 托管 Runner 均预装，无需额外配置。
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: target/release/lingo-admin-backend
+            artifact: lingo-admin-backend-linux-x64
+          - os: macos-latest
+            bin: target/release/lingo-admin-backend
+            artifact: lingo-admin-backend-macos-arm64
+          - os: windows-latest
+            bin: target/release/lingo-admin-backend.exe
+            artifact: lingo-admin-backend-windows-x64.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 构建（生产 features）
+        run: cargo build --release --locked --features nats-bus,llm-genai
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 14
