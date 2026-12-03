@@ -9,6 +9,8 @@
 
 公开代码仓：本仓（后端） · [PC 管理端](https://gitee.com/lingo_mash/lingo-admin-pc) · [移动端](https://gitee.com/lingo_mash/lingo-admin-app)。
 
+[English](README.en.md) | [中文](README.md)
+
 Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、文件存储、实时通道与 LLM 运行时。
 
 ## 依赖
@@ -166,25 +168,6 @@ cargo run --bin llm-replay -- --run-id 123
 ## 分层
 
 `api → service → domain ← infra`：业务模块不依赖数据库驱动与方言，仓储实现集中在 `infra/`。
-
-## English
-
-**A permission-aware, AI-native admin backend.** Roles are the single source of authorization for menus, tool calls, knowledge spaces, and row-level data scopes. One tool definition serves the UI, REST APIs, and LLM function calling.
-
-Requires Rust 1.97+ and PostgreSQL 16 with pgvector. Initialize an empty database with `sql/lingomesh_init.sql`, run `cargo run --bin lingo-admin-migrate`, then start with:
-
-```bash
-cargo run --features nats-bus,llm-genai
-```
-
-See the Chinese Quickstart above and [CONTRIBUTING.md](CONTRIBUTING.md) for the full setup.
-
-## 参与贡献
-
-- [CONTRIBUTING.md](CONTRIBUTING.md)：开发环境、提交规范与门禁。
-- [SECURITY.md](SECURITY.md)：私密报告安全漏洞。
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)：社区行为准则。
-- [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 许可
 
