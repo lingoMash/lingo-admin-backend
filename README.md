@@ -11,6 +11,8 @@ Public repositories: this repository (backend) · [PC admin](https://github.com/
 
 [English](README.md) | [中文](README.zh.md)
 
+> If this project helps you, please consider giving it a star — it helps more teams find it.
+
 A Rust / axum admin backend with authentication, RBAC, data permissions, tool registry, file storage, realtime channels, and an LLM runtime.
 
 ## Requirements
@@ -61,6 +63,25 @@ cargo run --features nats-bus,llm-genai
 The server listens on `0.0.0.0:8080` by default. The health check is `GET /api/health`, which probes the cache and database and returns 503 when the database is unavailable. For containers, run `docker compose up -d --build`; see “Docker Compose” below.
 
 At startup the application only verifies that the required tables and migration version exist; it does not create tables or write seeds. Missing tables or pending migrations fail fast with a repair hint. The initialization snapshot creates `admin / admin123`, and the first login is forced to the password change page; new users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
+
+## Full-stack demo (backend + PC)
+
+To try the whole stack without installing Rust, Node, or PostgreSQL, run the demo compose in [`deploy/demo`](deploy/demo):
+
+```bash
+cd deploy/demo
+docker compose up -d --build
+```
+
+Open <http://localhost:9980>. The demo creates two roles and two knowledge spaces that cannot see each other, and does not require a model key. See [`deploy/demo/README.md`](deploy/demo/README.md) for demo accounts, reset commands, and the optional AI chat setup.
+
+## Screenshots
+
+| Sign in | Role authorization tree |
+| --- | --- |
+| ![Sign in](docs/screenshots/login.png) | ![Role authorization](docs/screenshots/role-authorization.png) |
+
+![Tool registry](docs/screenshots/tools.png)
 
 ## Versioned migrations
 

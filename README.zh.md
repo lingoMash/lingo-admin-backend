@@ -11,6 +11,8 @@
 
 [English](README.md) | [中文](README.zh.md)
 
+> 如果这个项目对你有帮助，欢迎点一个 Star，让更多团队发现它。
+
 Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、文件存储、实时通道与 LLM 运行时。
 
 ## 依赖
@@ -59,6 +61,25 @@ cargo run --features nats-bus,llm-genai
 默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。使用容器时可直接 `docker compose up -d --build`，见下文「Docker Compose」。
 
 启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。初始化快照会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
+
+## 全栈演示（后端 + PC）
+
+不想安装 Rust、Node 与 PostgreSQL 时，可直接运行 [`deploy/demo`](deploy/demo) 的演示 compose：
+
+```bash
+cd deploy/demo
+docker compose up -d --build
+```
+
+打开 <http://localhost:9980>。演示内置两个互相看不到对方知识空间的岗位，且不依赖模型 Key；演示账号、重置命令与可选的 AI 对话配置见 [`deploy/demo/README.md`](deploy/demo/README.md)。
+
+## 截屏
+
+| 登录 | 角色授权树 |
+| --- | --- |
+| ![登录](docs/screenshots/login.png) | ![角色授权](docs/screenshots/role-authorization.png) |
+
+![工具注册表](docs/screenshots/tools.png)
 
 ## 版本化迁移
 

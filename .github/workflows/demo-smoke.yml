@@ -1,0 +1,35 @@
+name: demo-smoke
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 启动全栈演示
+        run: docker compose -f deploy/demo/compose.yml up -d --build
+
+      - name: 等待后端健康
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/api/health >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          docker compose -f deploy/demo/compose.yml logs --no-color
+          exit 1
+
+      - name: 检查 PC 首页
+        run: curl -fsS http://127.0.0.1:9980 >/dev/null
+
+      - name: 清理
+        if: always()
+        run: docker compose -f deploy/demo/compose.yml down -v

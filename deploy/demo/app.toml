@@ -1,0 +1,72 @@
+# lingo-admin 本地演示配置（仅用于 backend/deploy/demo 的 compose）
+# 与生产配置的差异：
+# - 关闭前后端加密通信，避免演示环境分发固定 SM2 私钥；
+# - 关闭模型调用，首次启动不依赖任何外部 API Key；
+# - 总线路由为 none，演示只依赖 PostgreSQL；
+# - 日志只输出到控制台。
+# 需要体验 AI 对话时，另行开启 llm 并注入 LLM_API_KEY，不要在本文件写入密钥。
+
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[log]
+mode = "prod"
+
+[service]
+name = "lingo-admin-demo"
+version = "0.1.0"
+
+[cache]
+backend = "memory"
+redis_url = "redis://127.0.0.1:6379"
+
+[database]
+# 连接串由环境变量 DATABASE_URL 覆盖
+url = ""
+max_connections = 10
+
+[auth]
+# 密钥由环境变量 JWT_SECRET 覆盖
+jwt_secret = ""
+access_ttl_minutes = 30
+refresh_ttl_days = 7
+
+[captcha]
+trigger = "risk"
+fail_threshold_user = 2
+fail_threshold_ip = 10
+fail_window_minutes = 15
+challenge_ttl_seconds = 180
+ticket_ttl_seconds = 120
+tolerance_px = 6
+max_attempts = 3
+issue_limit_per_minute = 10
+verify_limit_per_minute = 20
+width = 320
+height = 160
+piece_size = 50
+background_dir = "assets/captcha"
+
+[snowflake]
+worker_id = 1
+datacenter_id = 1
+
+[storage]
+local_root = "data/files"
+max_upload_mb = 10
+presign_ttl_seconds = 900
+public_base_url = "http://localhost:9980"
+
+[ws]
+enabled = true
+allowed_origins = ["http://localhost:9980", "http://127.0.0.1:9980"]
+
+# 可选：体验 AI 对话时取消下面整段注释，并把 LLM_API_KEY 写入本目录 .env。
+# 不要把密钥写进本文件，也不要提交 .env。
+# [llm]
+# enabled = true
+# provider = "openai"
+# base_url = "https://api.siliconflow.cn/v1/"
+# model = "Qwen/Qwen3.8-27B"
+# api_key_env = "LLM_API_KEY"
