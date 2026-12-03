@@ -234,16 +234,38 @@ async fn ensure_smoke_user(
     .await
     .expect("绑定冒烟账号角色失败");
 
-    let granted = sqlx::query(
+    let tools = vec![
+        "user.list".to_string(),
+        "kb.read".to_string(),
+        "prompt.list".to_string(),
+        "role.list".to_string(),
+    ];
+    sqlx::query(
         "INSERT INTO sys_role_tool (role_id, tool_id)
-         SELECT $1, id FROM sys_tool WHERE name = 'user.list'
+         SELECT $1, id FROM sys_tool WHERE name = ANY($2)
          ON CONFLICT DO NOTHING",
     )
     .bind(role_id)
+    .bind(&tools)
     .execute(pool)
     .await
-    .expect("授予冒烟账号 user.list 工具失败");
-    assert!(granted.rows_affected() <= 1, "工具 user.list 应已登记");
+    .expect("授予冒烟账号读工具失败");
+    let granted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM sys_role_tool rt
+         JOIN sys_tool t ON t.id = rt.tool_id
+         WHERE rt.role_id = $1 AND t.name = ANY($2)",
+    )
+    .bind(role_id)
+    .bind(&tools)
+    .fetch_one(pool)
+    .await
+    .expect("校验冒烟账号工具授权失败");
+    assert_eq!(
+        granted,
+        tools.len() as i64,
+        "冒烟账号应具备 {tools:?} 的读授权"
+    );
 }
 
 /// 断言响应为成功，返回解析后的响应体。
@@ -253,6 +275,26 @@ async fn ok_json(res: reqwest::Response) -> Value {
     assert_eq!(status, 200, "HTTP 状态应为 200：{body}");
     assert_eq!(body["code"], 200, "业务状态应为成功：{body}");
     body
+}
+
+/// 以冒烟账号登录，返回 accessToken。
+async fn login(app: &TestApp) -> String {
+    let body = ok_json(
+        app.client
+            .post(app.url("/auth/login"))
+            .json(&serde_json::json!({
+                "userName": SMOKE_USER,
+                "password": SMOKE_PASSWORD,
+            }))
+            .send()
+            .await
+            .expect("请求登录失败"),
+    )
+    .await;
+    body["data"]["accessToken"]
+        .as_str()
+        .expect("登录响应应包含 accessToken")
+        .to_string()
 }
 
 #[tokio::test]
@@ -688,4 +730,47 @@ async fn login_then_llm_query_endpoints() {
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.expect("解析非法日期响应失败");
     assert_eq!(body["code"], 400, "非法日期应返回 400：{body}");
+}
+
+/// 知识库 / 提示词 / 角色列表：覆盖三个模块的「登录 → 受保护接口」链路。
+#[tokio::test]
+async fn login_then_kb_prompt_role_endpoints() {
+    let Some(app) = spawn().await else {
+        return;
+    };
+    let token = login(&app).await;
+
+    let body = ok_json(
+        app.client
+            .get(app.url("/kb/spaces"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("请求知识库空间失败"),
+    )
+    .await;
+    assert!(body["data"].is_array(), "知识库空间应返回数组：{body}");
+
+    let body = ok_json(
+        app.client
+            .get(app.url("/system/prompts"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("请求提示词列表失败"),
+    )
+    .await;
+    assert!(body["data"].is_array(), "提示词列表应返回数组：{body}");
+
+    let body = ok_json(
+        app.client
+            .get(app.url("/system/roles"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("请求角色列表失败"),
+    )
+    .await;
+    let roles = body["data"].as_array().expect("角色列表应返回数组");
+    assert!(!roles.is_empty(), "角色列表至少应包含冒烟角色：{body}");
 }
