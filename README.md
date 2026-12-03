@@ -1,144 +1,147 @@
 # lingo-admin-backend
 
-**权限感知的 AI 原生管理基座后端。** 以角色为唯一授权源，把数据权限、工具调用与 Agent 权限收敛到同一条授权链：行级数据范围、工具白名单、function calling 与岗位 Agent 共享一次配置；越权调用由服务端统一拦截。
+**A permission-aware, AI-native admin backend.** A single role-based authorization chain unifies data permissions, tool calls, and agent permissions: row-level data scopes, tool whitelists, function calling, and role-based agents share the same grants, and unauthorized calls are rejected by the server.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](ROADMAP.md)
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-000000?logo=rust)](https://www.rust-lang.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 
-公开代码仓：本仓（后端） · [PC 管理端](https://gitee.com/lingo_mash/lingo-admin-pc) · [移动端](https://gitee.com/lingo_mash/lingo-admin-app)。
+Public repositories: this repository (backend) · [PC admin](https://gitee.com/lingo_mash/lingo-admin-pc) · [mobile](https://gitee.com/lingo_mash/lingo-admin-app).
 
-[English](README.en.md) | [中文](README.md)
+[English](README.md) | [中文](README.zh.md)
 
-Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、文件存储、实时通道与 LLM 运行时。
+A Rust / axum admin backend with authentication, RBAC, data permissions, tool registry, file storage, realtime channels, and an LLM runtime.
 
-## 依赖
+## Requirements
 
 - Rust 1.97+
-- PostgreSQL 16（首次初始化需要 pgvector 扩展）
-- 可选：Redis（缓存后端）、NATS（消息总线）
+- PostgreSQL 16 (the first initialization requires the pgvector extension)
+- Optional: Redis (cache backend), NATS (message bus)
 
-## 最小 Quickstart
+## Minimal Quickstart
 
-以下命令除特别说明外均在本仓根目录执行，默认使用 Linux / macOS 的 bash。Windows PowerShell 只需把 `cp` 换成 `Copy-Item`，其余 `psql` 与 `cargo` 命令相同。
+Unless stated otherwise, run the commands below from the root of this repository. They assume Linux or macOS with bash. On Windows PowerShell, replace `cp` with `Copy-Item`; the `psql` and `cargo` commands stay the same.
 
-1. 安装 PostgreSQL 16 与 pgvector，并手工创建空数据库 `lingo_admin`。程序不会创建数据库、建表或写入种子数据；初始化前必须能从 PostgreSQL 加载 `vector` 扩展。云数据库或非超级用户需要先手动启用扩展（`CREATE EXTENSION IF NOT EXISTS vector;`），否则初始化脚本会失败。
-2. 手工导入单一初始化脚本：
+1. Install PostgreSQL 16 and pgvector, then create an empty database named `lingo_admin`. The application does not create databases, tables, or seed data. The `vector` extension must be loadable before initialization. On managed databases or with a non-superuser account, enable it first (`CREATE EXTENSION IF NOT EXISTS vector;`), otherwise the initialization script fails.
+2. Import the single initialization snapshot:
 
 ```bash
 psql "postgres://<user>:<password>@localhost:5432/lingo_admin" -f sql/lingomesh_init.sql
 ```
 
-`lingomesh_init.sql` 已合并模块增量建表与可配置项种子（工具注册表、提示词 / 知识库菜单、种子提示词、默认 Agent、默认存储与上传设置）；后半段幂等，不会覆盖人工修改或角色授权。
-3. 创建本地环境文件，并设置 `DATABASE_URL` 与随机长串 `JWT_SECRET`：
+`lingomesh_init.sql` combines the module schema and configuration seeds (tool registry, prompt and knowledge-base menus, seed prompts, default agents, default storage and upload settings). The latter part is idempotent and does not overwrite manual changes or role grants.
+
+3. Create the local environment file and set `DATABASE_URL` and a long random `JWT_SECRET`:
 
 ```bash
 cp .env.example .env
 ```
 
-4. 生成一对新的 SM2 密钥：
+4. Generate a new SM2 key pair:
 
 ```bash
 cargo run --bin sm2-keygen
 ```
 
-将输出的 `SM2_PRIVATE_KEY` 写入本仓根目录的 `.env`，并将同次输出的 `VITE_CRYPTO_PUBLIC_KEY` 写入 `lingo-admin-pc` 仓根目录的 `.env`。两者必须配对，真实私钥不得提交。默认 `crypto.enabled=true`，缺少私钥会阻止启动。
-5. 执行版本化迁移（全新库与存量库都执行）：
+Write the printed `SM2_PRIVATE_KEY` into `.env` in this repository, and the matching `VITE_CRYPTO_PUBLIC_KEY` into `.env` in the `lingo-admin-pc` repository. The two values must be paired, and the real private key must never be committed. `crypto.enabled=true` by default; a missing private key prevents startup.
+
+5. Run the versioned migrations (required for both fresh and existing databases):
 
 ```bash
 cargo run --bin lingo-admin-migrate
 ```
 
-6. 启动后端：
+6. Start the backend:
 
 ```bash
 cargo run --features nats-bus,llm-genai
 ```
 
-默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。使用容器时可直接 `docker compose up -d --build`，见下文「Docker Compose」。
+The server listens on `0.0.0.0:8080` by default. The health check is `GET /api/health`, which probes the cache and database and returns 503 when the database is unavailable. For containers, run `docker compose up -d --build`; see “Docker Compose” below.
 
-启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。初始化快照会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
+At startup the application only verifies that the required tables and migration version exist; it does not create tables or write seeds. Missing tables or pending migrations fail fast with a repair hint. The initialization snapshot creates `admin / admin123`, and the first login is forced to the password change page; new users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
 
-## 版本化迁移
+## Versioned migrations
 
-`sql/lingomesh_init.sql` 只负责全新空库；存量库升级统一走 `migrations/`，禁止重新导入快照。
+`sql/lingomesh_init.sql` is only for a fresh empty database. Existing databases upgrade through `migrations/`; never re-import the snapshot.
 
-| 场景 | 操作 |
+| Scenario | Action |
 | --- | --- |
-| 全新安装 | 导入 `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` |
-| 存量升级 | 先备份 → 替换二进制 → `cargo run --bin lingo-admin-migrate` → 启动 |
-| 查看状态 | `cargo run --bin lingo-admin-migrate -- --status` |
-| CI / 启动前检查 | `cargo run --bin lingo-admin-migrate -- --check`（未追平以非零码退出） |
-| 旧库首次接入 | 直接执行迁移；低于基线版本的历史记录会自动接管 |
+| Fresh install | Import `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` |
+| Existing database | Back up → replace the binary → `cargo run --bin lingo-admin-migrate` → start |
+| Status | `cargo run --bin lingo-admin-migrate -- --status` |
+| CI / pre-start check | `cargo run --bin lingo-admin-migrate -- --check` (non-zero exit when behind) |
+| First adoption of an old database | Run the migration directly; history below the baseline version is adopted automatically |
 
-- 启动阶段会校验迁移是否追平；存在待执行版本时直接失败，避免代码先于 schema 启动。
-- 迁移只向前，不支持自动降级；升级前必须备份，回滚以恢复备份为准。
-- 迁移文件一经发布不得修改（sqlx 校验 checksum）；新增模块必须新增迁移文件，并同步更新 `lingomesh_init.sql` 供全新安装使用。
-- `--baseline` 仅用于当前迁移目录缺失了数据库已记录版本时的人工接管，正常升级不需要。
+- Startup verifies that migrations are up to date; pending versions fail fast so code cannot start before the schema.
+- Migrations only move forward and cannot be downgraded automatically. Back up before upgrading; roll back by restoring the backup.
+- Published migration files must never be edited (sqlx verifies checksums). New modules require a new migration and a matching update to `lingomesh_init.sql` for fresh installs.
+- `--baseline` is only for manually adopting an existing database whose recorded versions are missing from the current migration directory; normal upgrades do not need it.
 
-## OpenAPI 契约
+## OpenAPI contract
 
-- 单一源：`src/openapi_spec.rs` 的路由表声明全部 API 方法与路径；`src/api/openapi.rs` 暴露 `GET /api-docs/openapi.json`。
-- 产物：`cargo run --bin openapi-export` 生成 `openapi.json`；PC 仓的 `src/typings/openapi.d.ts` 由 `openapi-typescript` 从该文件生成。
-- 新增接口：先在 `openapi_spec.rs` 登记，再在 `router.rs` 注册；执行 `cargo run --bin openapi-export` 更新 `openapi.json`，在相邻的 `lingo-admin-pc` 仓执行 `pnpm gen:api` 生成前端类型。后端测试会校验路由表与 `router.rs` 完全一致，CI 会校验 `openapi.json` 与生成类型无漂移。
-- 当前登录、刷新、改密、健康检查等核心接口已给出类型化 schema；其余写接口先以通用对象占位，后续按模块逐步细化。
+- Single source: the route table in `src/openapi_spec.rs` declares every API method and path; `src/api/openapi.rs` exposes `GET /api-docs/openapi.json`.
+- Artifact: `cargo run --bin openapi-export` generates `openapi.json`; the PC repository's `src/typings/openapi.d.ts` is generated from it with `openapi-typescript`.
+- Adding an endpoint: register it in `openapi_spec.rs`, then in `router.rs`; run `cargo run --bin openapi-export` to update `openapi.json`, and run `pnpm gen:api` in the sibling `lingo-admin-pc` repository to regenerate the frontend types. Backend tests verify that the route table and `router.rs` match exactly, and CI verifies that `openapi.json` and the generated types do not drift.
+- Core endpoints such as login, refresh, password change, and health checks already have typed schemas; other write endpoints currently use generic objects and will be refined module by module.
 
-## 生产构建与部署
+## Production build and deployment
 
-默认 cargo features 为空；生产必须显式启用 NATS 与 LLM 适配器，否则配置开启对应能力时启动即失败（启动日志会打印实际编译特性）：
+Cargo features are empty by default. Production must explicitly enable the NATS and LLM adapters; otherwise startup fails when the corresponding configuration is enabled (the startup log prints the compiled features):
 
 ```bash
 cargo build --release --locked --features nats-bus,llm-genai
 ```
 
-### Docker Compose（应用 + pgvector）
+### Docker Compose (application + pgvector)
 
-在本仓根目录的 `.env` 中至少设置 `POSTGRES_PASSWORD`、`JWT_SECRET`、`SM2_PRIVATE_KEY`（可选 `LLM_API_KEY`、`NATS_URL`），然后：
+Set at least `POSTGRES_PASSWORD`, `JWT_SECRET`, and `SM2_PRIVATE_KEY` in `.env` in this repository (optionally `LLM_API_KEY` and `NATS_URL`), then run:
 
 ```bash
 mkdir -p data logs
-sudo chown -R 10001:10001 data logs   # 容器以 uid 10001 运行
+sudo chown -R 10001:10001 data logs   # the container runs as uid 10001
 docker compose up -d --build
 ```
 
-- 使用 `pgvector/pgvector:pg16`，数据卷首次创建时自动导入 `sql/lingomesh_init.sql`；`migrate` 一次性服务随后执行版本化迁移，成功后 `app` 才启动。
-- `./data`、`./logs` 与 `pgdata` 卷分别持久化文件、日志与数据库；数据库端口默认只映射到 `127.0.0.1`，对外部署请删除该映射。
-- 镜像内已内置 `ca-certificates`、健康检查与 `SIGTERM` 优雅退出；同时包含 `lingo-admin-migrate`，可单独执行 `docker compose run --rm migrate --status` 查看迁移状态。
+- The stack uses `pgvector/pgvector:pg16`. The data volume imports `sql/lingomesh_init.sql` on first creation; the one-shot `migrate` service runs versioned migrations, and `app` starts only after it succeeds.
+- `./data`, `./logs`, and the `pgdata` volume persist files, logs, and the database. The database port is mapped to `127.0.0.1` only by default; remove that mapping for external deployments.
+- The image includes `ca-certificates`, a health check, and graceful shutdown on `SIGTERM`. It also contains `lingo-admin-migrate`, so you can run `docker compose run --rm migrate --status` to inspect migration status.
 
 ### Linux systemd
 
-生产常驻建议用 systemd 自行编写单元文件：`ExecStart` 指向 `lingo-admin-backend`，`EnvironmentFile` 指向后端 `.env`。升级二进制后先执行同目录的 `lingo-admin-migrate`，再重启服务；迁移失败时服务会因版本校验不通过而拒绝启动。
+For a long-running production service, write a systemd unit yourself: point `ExecStart` to `lingo-admin-backend` and `EnvironmentFile` to the backend `.env`. After upgrading the binary, run `lingo-admin-migrate` from the same directory before restarting; the service refuses to start when migrations fail.
 
-### 反向代理
+### Reverse proxy
 
-`deploy/nginx.conf` 提供 TLS 终止、WebSocket 升级与上传体积样例。部署时注意：
+`deploy/nginx.conf` provides a sample for TLS termination, WebSocket upgrades, and upload size limits. When deploying:
 
-- `/api/v1/ws` 必须透传 `Upgrade` / `Connection`，并放宽读超时；
-- `client_max_body_size` 不小于 `[storage].max_upload_mb`；
-- 前后端分域部署时，`[cors].allowed_origins` 必须包含管理端地址；留空只允许同源；
-- `storage.public_base_url` 与前端 API 地址使用同一对外地址（如 `https://admin.example.com`），否则预签名下载链接会指向容器内地址。
+- `/api/v1/ws` must forward `Upgrade` and `Connection`, with a generous read timeout;
+- `client_max_body_size` must be at least `[storage].max_upload_mb`;
+- when the frontend and backend are on different origins, `[cors].allowed_origins` must include the admin origin; leaving it empty allows same-origin requests only;
+- `storage.public_base_url` and the frontend API address must use the same public address (for example `https://admin.example.com`); otherwise presigned download links point to an internal container address.
 
-### 托管 PostgreSQL 与 TLS
+### Managed PostgreSQL and TLS
 
-已启用 sqlx 的 rustls TLS 支持，`DATABASE_URL` 追加 `?sslmode=require`（或 `verify-full` 并配置 CA）即可连接要求 TLS 的托管数据库；同机容器网络可用 `?sslmode=disable`。
+sqlx is built with rustls TLS support. Append `?sslmode=require` (or `verify-full` with a configured CA) to `DATABASE_URL` to connect to managed databases that require TLS; container networks on the same host can use `?sslmode=disable`.
 
-### 跨平台构建与交叉编译
+### Cross-platform builds and cross-compilation
 
-`ring` 与 `aws-lc-sys` 会编译 C / 汇编代码，必须由目标平台的 C 工具链与 CMake 完成。因此优先级是：**目标平台原生构建 > 容器构建 > 交叉编译**。
+`ring` and `aws-lc-sys` compile C and assembly code, so they require the target platform's C toolchain and CMake. The priority is: **native build on the target platform > container build > cross-compilation**.
 
 ```bash
-# Linux / macOS 原生构建
+# Native build on Linux / macOS
 cargo build --release --locked --features nats-bus,llm-genai
 
-# Windows 上要 Linux 产物：在 WSL2（Ubuntu）内执行上面的命令，先安装 rustup 与 cmake
+# To produce a Linux binary on Windows: run the command above inside WSL2 (Ubuntu)
+# after installing rustup and cmake.
 sudo apt-get install -y cmake
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-- 多平台二进制：`.github/workflows/ci.yml` 的 `build` 任务在 ubuntu / macOS(arm64) / windows 上原生构建并上传 Artifact，产物同时包含 `lingo-admin-backend` 与 `lingo-admin-migrate`。
-- 多架构镜像：`docker buildx build --platform linux/amd64,linux/arm64 -t <tag> --push .`（QEMU 下原生编译依赖，较慢但可靠）。
-- 真交叉编译：使用 `cross`（依赖 Docker），仓库已提供 `Cross.toml`，在 pre-build 阶段安装 CMake：
+- Multi-platform binaries: the `build` job in `.github/workflows/ci.yml` builds natively on ubuntu, macOS (arm64), and windows, and uploads artifacts containing both `lingo-admin-backend` and `lingo-admin-migrate`.
+- Multi-architecture images: `docker buildx build --platform linux/amd64,linux/arm64 -t <tag> --push .` (slow under QEMU but reliable).
+- True cross-compilation: use `cross` (requires Docker). The repository provides `Cross.toml` and installs CMake in the pre-build stage:
 
 ```bash
 cargo install cross --git https://github.com/cross-rs/cross
@@ -146,29 +149,28 @@ cross build --release --locked --target x86_64-unknown-linux-gnu --features nats
 cross build --release --locked --target aarch64-unknown-linux-gnu --features nats-bus,llm-genai
 ```
 
-没有 Docker 或未配置目标 C 工具链时，直接 `cargo build --target` 会在 `ring` / `aws-lc-sys` 的原生编译阶段失败；macOS 上编译 Intel 目标可用 `--target x86_64-apple-darwin`（Xcode CLT 自带 SDK）。
+Without Docker or the target C toolchain, `cargo build --target` fails while compiling `ring` / `aws-lc-sys`. On macOS, the Intel target can be built with `--target x86_64-apple-darwin` (Xcode CLT provides the SDK).
 
 ### CI
 
-`.github/workflows/ci.yml` 在 GitHub 镜像仓执行 `cargo fmt --check`、默认与生产 features 的全目标编译和测试（pgvector 服务 + 独立测试库），并在三平台原生构建发布产物。Gitee 镜像推送不会自动触发 GitHub Actions；如需 Gitee Go，可复用同一组命令。
+`.github/workflows/ci.yml` runs on the GitHub mirror: `cargo fmt --check`, all-target builds and tests with default and production features (pgvector service plus a dedicated test database), and native release builds on three platforms. Pushes to the Gitee mirror do not trigger GitHub Actions; Gitee Go can reuse the same commands.
 
+## Memory snapshot replay
 
-## 记忆快照回放
-
-每次模型调用会把渲染后的记忆段写入 `llm_run_step.context_meta.memorySnapshot`，并用稳定 SHA-256 指纹校验。记忆被删除或替代后，仍可从运行步骤复现当轮注入内容。
+Every model call writes the rendered memory section into `llm_run_step.context_meta.memorySnapshot` and verifies it with a stable SHA-256 fingerprint. After a memory is deleted or replaced, the exact injected content can still be reproduced from the run step.
 
 ```bash
 cargo run --bin llm-replay -- --run-id 123
 ```
 
-- `DATABASE_URL` 可由本仓根目录的 `.env` 提供。
-- 输出每次模型调用的 `memoryIds`、`memoryHash` 校验结果与记忆段正文。
-- 任一步骤哈希不一致时以退出码 1 结束。
+- `DATABASE_URL` can be provided by `.env` in this repository.
+- The command prints the `memoryIds`, the `memoryHash` verification result, and the memory text for each model call.
+- It exits with code 1 when any step hash does not match.
 
-## 分层
+## Layering
 
-`api → service → domain ← infra`：业务模块不依赖数据库驱动与方言，仓储实现集中在 `infra/`。
+`api → service → domain ← infra`: business modules do not depend on database drivers or dialects; repository implementations live in `infra/`.
 
-## 许可
+## License
 
-Apache-2.0，详见 `LICENSE` 与 `NOTICE`。
+Apache-2.0. See `LICENSE` and `NOTICE`.
