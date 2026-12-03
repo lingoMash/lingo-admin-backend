@@ -1,0 +1,78 @@
+name: Bug 报告
+description: 报告可复现的缺陷（安全漏洞请走私密渠道）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请先搜索现有 issue。
+        **安全漏洞不要在这里公开**，请阅读 [SECURITY.md](https://github.com/LingoMash/lingo-admin-backend/blob/dev/SECURITY.md)。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 实际发生了什么？期望是什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 请给出最小、确定的复现路径。
+      placeholder: |
+        1. 使用 deploy/demo 启动
+        2. 用 shouhou 登录
+        3. 打开知识库并搜索……
+        4. 看到错误
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deploy
+    attributes:
+      label: 部署方式
+      options:
+        - deploy/demo compose
+        - 本地源码（backend + pc）
+        - 其他容器 / 单机部署
+        - 仅前端或仅后端
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本或提交
+      description: tag、commit sha 或分支名
+      placeholder: dev @ abc1234
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: 请先脱敏，移除密钥、令牌、客户数据与内部地址。
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，未找到重复项
+          required: true
+        - label: 我已移除日志中的密钥、令牌与客户数据
+          required: true

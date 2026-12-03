@@ -1,5 +1,14 @@
 # lingo-admin-backend
 
+**权限感知的 AI 原生管理基座后端。** 角色是唯一授权源：菜单、工具调用、知识空间与行级数据范围共用同一条授权链；一个工具同时服务前端按钮、REST 接口与大模型 function calling。
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Status](https://img.shields.io/badge/status-pre--release-orange)](ROADMAP.md)
+[![Rust](https://img.shields.io/badge/Rust-1.97%2B-000000?logo=rust)](https://www.rust-lang.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+
+公开代码仓：本仓（后端） · [PC 管理端](https://gitee.com/lingo_mash/lingo-admin-pc) · [移动端](https://gitee.com/lingo_mash/lingo-admin-app)。产品主仓为私有仓，不对外发布。
+
 Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、文件存储、实时通道与 LLM 运行时。
 
 ## 依赖
@@ -45,7 +54,7 @@ cargo run --bin lingo-admin-migrate
 cargo run --features nats-bus,llm-genai
 ```
 
-也可从主仓根目录执行 `.\script\backend.ps1 start`（Windows）或 `./script/backend.sh start`（Linux / macOS）。默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。
+默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。使用容器时可直接 `docker compose up -d --build`，见下文「Docker Compose」。
 
 启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。首次启动会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
 
@@ -70,7 +79,7 @@ cargo run --features nats-bus,llm-genai
 
 - 单一源：`src/openapi_spec.rs` 的路由表声明全部 API 方法与路径；`src/api/openapi.rs` 暴露 `GET /api-docs/openapi.json`。
 - 产物：`cargo run --bin openapi-export` 生成 `openapi.json`；前端 `pc/src/typings/openapi.d.ts` 由 `openapi-typescript` 从该文件生成。
-- 新增接口：先在 `openapi_spec.rs` 登记，再在 `router.rs` 注册；执行 `node script/gen-openapi.mjs` 同步契约与前端类型。后端测试会校验路由表与 `router.rs` 完全一致，CI 会校验 `openapi.json` 与生成类型无漂移。
+- 新增接口：先在 `openapi_spec.rs` 登记，再在 `router.rs` 注册；执行 `cargo run --bin openapi-export` 更新 `openapi.json`，在相邻的 `lingo-admin-pc` 仓执行 `pnpm gen:api` 生成前端类型。后端测试会校验路由表与 `router.rs` 完全一致，CI 会校验 `openapi.json` 与生成类型无漂移。
 - 当前登录、刷新、改密、健康检查等核心接口已给出类型化 schema；其余写接口先以通用对象占位，后续按模块逐步细化。
 
 ## 生产构建与部署
@@ -95,14 +104,9 @@ docker compose up -d --build
 - `./data`、`./logs` 与 `pgdata` 卷分别持久化文件、日志与数据库；数据库端口默认只映射到 `127.0.0.1`，对外部署请删除该映射。
 - 镜像内已内置 `ca-certificates`、健康检查与 `SIGTERM` 优雅退出；同时包含 `lingo-admin-migrate`，可单独执行 `docker compose run --rm migrate --status` 查看迁移状态。
 
-### Linux 启停脚本与 systemd
+### Linux systemd
 
-```bash
-chmod +x script/backend.sh
-./script/backend.sh start|status|stop|restart
-```
-
-生产常驻建议用 systemd：参考 `script/lingo-admin-backend.service`，修改安装路径、`User` 与 `EnvironmentFile` 后放入 `/etc/systemd/system/`。升级二进制后先执行同目录的 `lingo-admin-migrate`，再重启服务；迁移失败时服务会因版本校验不通过而拒绝启动。
+生产常驻建议用 systemd 自行编写单元文件：`ExecStart` 指向 `lingo-admin-backend`，`EnvironmentFile` 指向后端 `.env`。升级二进制后先执行同目录的 `lingo-admin-migrate`，再重启服务；迁移失败时服务会因版本校验不通过而拒绝启动。
 
 ### 反向代理
 
@@ -144,7 +148,7 @@ cross build --release --locked --target aarch64-unknown-linux-gnu --features nat
 
 ### CI
 
-`backend/.github/workflows/ci.yml` 在 GitHub 镜像仓执行 `cargo fmt --check`、默认与生产 features 的全目标编译和测试（pgvector 服务 + 独立测试库），并在三平台原生构建发布产物。主仓推送到 Gitee 不会自动触发；如需 Gitee Go，可复用同一组命令。
+`backend/.github/workflows/ci.yml` 在 GitHub 镜像仓执行 `cargo fmt --check`、默认与生产 features 的全目标编译和测试（pgvector 服务 + 独立测试库），并在三平台原生构建发布产物。Gitee 镜像推送不会自动触发 GitHub Actions；如需 Gitee Go，可复用同一组命令。
 
 
 ## 记忆快照回放
@@ -162,6 +166,25 @@ cargo run --bin llm-replay -- --run-id 123
 ## 分层
 
 `api → service → domain ← infra`：业务模块不依赖数据库驱动与方言，仓储实现集中在 `infra/`。
+
+## English
+
+**A permission-aware, AI-native admin backend.** Roles are the single source of authorization for menus, tool calls, knowledge spaces, and row-level data scopes. One tool definition serves the UI, REST APIs, and LLM function calling.
+
+Requires Rust 1.97+ and PostgreSQL 16 with pgvector. Initialize an empty database with `sql/lingomesh_init.sql`, run `cargo run --bin lingo-admin-migrate`, then start with:
+
+```bash
+cargo run --features nats-bus,llm-genai
+```
+
+See the Chinese Quickstart above and [CONTRIBUTING.md](CONTRIBUTING.md) for the full setup.
+
+## 参与贡献
+
+- [CONTRIBUTING.md](CONTRIBUTING.md)：开发环境、提交规范与门禁。
+- [SECURITY.md](SECURITY.md)：私密报告安全漏洞。
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)：社区行为准则。
+- [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 许可
 

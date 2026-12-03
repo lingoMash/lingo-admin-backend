@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私密报告安全漏洞
+    url: https://github.com/LingoMash/lingo-admin-backend/security/advisories/new
+    about: 请不要在公开 issue 中披露漏洞细节
+  - name: 项目仓库与 README
+    url: https://gitee.com/lingo_mash/lingo-admin-backend
+    about: 启动演示、部署方式与当前状态
