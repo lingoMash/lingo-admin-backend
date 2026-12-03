@@ -21,9 +21,9 @@ A Rust / axum admin backend with authentication, RBAC, data permissions, tool re
 
 ## Minimal Quickstart
 
-Unless stated otherwise, run the commands below from the `backend/` directory. They assume Linux or macOS with bash. On Windows PowerShell, replace `cp` with `Copy-Item`; the `psql` and `cargo` commands stay the same.
+Unless stated otherwise, run the commands below from the root of this repository. They assume Linux or macOS with bash. On Windows PowerShell, replace `cp` with `Copy-Item`; the `psql` and `cargo` commands stay the same.
 
-1. Install PostgreSQL 16 and pgvector, then create an empty database named `lingo_admin`. The application does not create databases, tables, or seed data. The `vector` extension must be loadable before initialization.
+1. Install PostgreSQL 16 and pgvector, then create an empty database named `lingo_admin`. The application does not create databases, tables, or seed data. The `vector` extension must be loadable before initialization. On managed databases or with a non-superuser account, enable it first (`CREATE EXTENSION IF NOT EXISTS vector;`), otherwise the initialization script fails.
 2. Import the single initialization snapshot:
 
 ```bash
@@ -44,7 +44,7 @@ cp .env.example .env
 cargo run --bin sm2-keygen
 ```
 
-Write the printed `SM2_PRIVATE_KEY` into `backend/.env`, and the matching `VITE_CRYPTO_PUBLIC_KEY` into `pc/.env`. The two values must be paired, and the real private key must never be committed. `crypto.enabled=true` by default; a missing private key prevents startup.
+Write the printed `SM2_PRIVATE_KEY` into `.env` in this repository, and the matching `VITE_CRYPTO_PUBLIC_KEY` into `.env` in the `lingo-admin-pc` repository. The two values must be paired, and the real private key must never be committed. `crypto.enabled=true` by default; a missing private key prevents startup.
 
 5. Run the versioned migrations (required for both fresh and existing databases):
 
@@ -60,7 +60,7 @@ cargo run --features nats-bus,llm-genai
 
 The server listens on `0.0.0.0:8080` by default. The health check is `GET /api/health`, which probes the cache and database and returns 503 when the database is unavailable. For containers, run `docker compose up -d --build`; see “Docker Compose” below.
 
-At startup the application only verifies that the required tables and migration version exist; it does not create tables or write seeds. Missing tables or pending migrations fail fast with a repair hint. The first startup creates `admin / admin123`, and the first login is forced to the password change page; new users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
+At startup the application only verifies that the required tables and migration version exist; it does not create tables or write seeds. Missing tables or pending migrations fail fast with a repair hint. The initialization snapshot creates `admin / admin123`, and the first login is forced to the password change page; new users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
 
 ## Versioned migrations
 
@@ -82,7 +82,7 @@ At startup the application only verifies that the required tables and migration 
 ## OpenAPI contract
 
 - Single source: the route table in `src/openapi_spec.rs` declares every API method and path; `src/api/openapi.rs` exposes `GET /api-docs/openapi.json`.
-- Artifact: `cargo run --bin openapi-export` generates `openapi.json`; the frontend `pc/src/typings/openapi.d.ts` is generated from it with `openapi-typescript`.
+- Artifact: `cargo run --bin openapi-export` generates `openapi.json`; the PC repository's `src/typings/openapi.d.ts` is generated from it with `openapi-typescript`.
 - Adding an endpoint: register it in `openapi_spec.rs`, then in `router.rs`; run `cargo run --bin openapi-export` to update `openapi.json`, and run `pnpm gen:api` in the sibling `lingo-admin-pc` repository to regenerate the frontend types. Backend tests verify that the route table and `router.rs` match exactly, and CI verifies that `openapi.json` and the generated types do not drift.
 - Core endpoints such as login, refresh, password change, and health checks already have typed schemas; other write endpoints currently use generic objects and will be refined module by module.
 
@@ -96,7 +96,7 @@ cargo build --release --locked --features nats-bus,llm-genai
 
 ### Docker Compose (application + pgvector)
 
-Set at least `POSTGRES_PASSWORD`, `JWT_SECRET`, and `SM2_PRIVATE_KEY` in `backend/.env` (optionally `LLM_API_KEY` and `NATS_URL`), then run:
+Set at least `POSTGRES_PASSWORD`, `JWT_SECRET`, and `SM2_PRIVATE_KEY` in `.env` in this repository (optionally `LLM_API_KEY` and `NATS_URL`), then run:
 
 ```bash
 mkdir -p data logs
@@ -163,7 +163,7 @@ Every model call writes the rendered memory section into `llm_run_step.context_m
 cargo run --bin llm-replay -- --run-id 123
 ```
 
-- `DATABASE_URL` can be provided by `backend/.env`.
+- `DATABASE_URL` can be provided by `.env` in this repository.
 - The command prints the `memoryIds`, the `memoryHash` verification result, and the memory text for each model call.
 - It exits with code 1 when any step hash does not match.
 

@@ -1,6 +1,6 @@
 //! LLM 记忆快照回放：按 run id 读取每次模型调用注入的记忆段，校验哈希并输出。
 //!
-//! 用法（在 `backend/` 下执行；`DATABASE_URL` 可由 `.env` 提供）：
+//! 用法（在本仓根目录执行；`DATABASE_URL` 可由 `.env` 提供）：
 //!
 //! ```text
 //! cargo run --bin llm-replay -- --run-id 123
@@ -22,7 +22,7 @@ use sqlx::postgres::PgPoolOptions;
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let run_id = parse_run_id()?;
-    let url = env::var("DATABASE_URL").context("未设置 DATABASE_URL（可写入 backend/.env）")?;
+    let url = env::var("DATABASE_URL").context("未设置 DATABASE_URL（可写入本仓根目录的 .env）")?;
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)

@@ -27,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
     let baseline = args.iter().any(|arg| arg == "--baseline");
 
     let url = std::env::var("DATABASE_URL")
-        .context("DATABASE_URL 未设置；请写入 backend/.env 或通过环境变量注入")?;
+        .context("DATABASE_URL 未设置；请写入本仓根目录的 .env 或通过环境变量注入")?;
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .connect(&url)
@@ -148,6 +148,6 @@ fn print_help() {
            lingo-admin-migrate --check    检查迁移是否追平，未追平以非零码退出\n\
            lingo-admin-migrate --baseline 接管未知迁移版本后执行（旧库首次接入）\n\
          \n\
-         环境变量：DATABASE_URL（必填），可写入 backend/.env。"
+         环境变量：DATABASE_URL（必填），可写入本仓根目录的 .env。"
     );
 }

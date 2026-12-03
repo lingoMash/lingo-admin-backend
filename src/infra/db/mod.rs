@@ -56,7 +56,7 @@ pub async fn connect(cfg: &DatabaseConfig, log_sql: bool) -> anyhow::Result<PgPo
 }
 
 /// 人工导入脚本目录（文档与报错提示使用）。
-const SQL_DIR: &str = "backend/sql";
+const SQL_DIR: &str = "sql";
 
 /// 必需的模块表：启动与测试库初始化都以该清单判定是否已完整初始化。
 const REQUIRED_TABLES: [&str; 7] = [

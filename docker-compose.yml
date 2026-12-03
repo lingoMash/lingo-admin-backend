@@ -1,5 +1,5 @@
 # 后端单机部署：应用 + pgvector PostgreSQL。
-# 使用前在 backend/.env 中设置 POSTGRES_PASSWORD / JWT_SECRET / SM2_PRIVATE_KEY，
+# 使用前在同目录 .env 中设置 POSTGRES_PASSWORD / JWT_SECRET / SM2_PRIVATE_KEY，
 # 可选设置 LLM_API_KEY、NATS_URL；启动：docker compose up -d --build
 # 数据库密码会拼进连接串，请使用不含 : / @ ? # 等字符的 URL 安全密码。
 #
@@ -15,7 +15,7 @@ services:
     environment:
       POSTGRES_DB: lingo_admin
       POSTGRES_USER: lingo
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 backend/.env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在同目录 .env 中设置 POSTGRES_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./sql/lingomesh_init.sql:/docker-entrypoint-initdb.d/10-lingomesh_init.sql:ro
@@ -51,8 +51,8 @@ services:
     environment:
       # 容器内网访问数据库，无需 TLS；托管数据库请改为 ?sslmode=require
       DATABASE_URL: postgres://lingo:${POSTGRES_PASSWORD}@db:5432/lingo_admin?sslmode=disable
-      JWT_SECRET: ${JWT_SECRET:?请在 backend/.env 中设置 JWT_SECRET}
-      SM2_PRIVATE_KEY: ${SM2_PRIVATE_KEY:?请在 backend/.env 中设置 SM2_PRIVATE_KEY}
+      JWT_SECRET: ${JWT_SECRET:?请在同目录 .env 中设置 JWT_SECRET}
+      SM2_PRIVATE_KEY: ${SM2_PRIVATE_KEY:?请在同目录 .env 中设置 SM2_PRIVATE_KEY}
       LLM_API_KEY: ${LLM_API_KEY:-}
       NATS_URL: ${NATS_URL:-}
       APP_CONFIG: config/app.toml

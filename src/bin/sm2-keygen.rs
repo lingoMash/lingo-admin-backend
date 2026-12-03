@@ -12,8 +12,8 @@ fn main() {
     let private_key = hex::encode(secret.to_bytes());
     let public_key = hex::encode(secret.public_key().to_sec1_bytes());
 
-    println!("# 后端环境变量（backend/.env）");
+    println!("# 后端环境变量（写入本仓根目录 .env）");
     println!("SM2_PRIVATE_KEY={private_key}");
-    println!("# 前端构建环境变量（pc/.env）");
+    println!("# 前端构建环境变量（写入 lingo-admin-pc 仓根目录 .env）");
     println!("VITE_CRYPTO_PUBLIC_KEY={public_key}");
 }

@@ -748,8 +748,8 @@ fn write_scenario_report(report: &ScenarioReport) -> anyhow::Result<String> {
 /// 岗位场景评测：读取开发库中已发布的岗位提示词，用真实模型逐场景验收。
 ///
 /// 运行前提：
-/// 1. `script/import_post_agents.py` 已把场景岗位与提示词导入 `DATABASE_URL` 指向的库；
-/// 2. `backend/.env` 配置了 `LLM_API_KEY`。
+/// 1. 已通过管理端或内部主仓的 `script/import_post_agents.py` 导入场景岗位与提示词；
+/// 2. 本仓根目录 `.env` 配置了 `LLM_API_KEY`。
 #[cfg(all(test, feature = "llm-genai"))]
 #[tokio::test]
 #[ignore = "调用真实模型并读取开发库中已发布的岗位提示词"]
@@ -1023,9 +1023,9 @@ fn write_finance_report(summary: &FinanceReportSummary) -> anyhow::Result<String
 /// 财务报告生成评测：岗位提示词 + 真实财务工具 + 真实数据范围。
 ///
 /// 运行前提：
-/// 1. 已执行 `backend/sql/lingomesh_init.sql`（含财务种子数据与角色授权）；
-/// 2. 已运行 `script/import_post_agents.py --scenarios backend/eval/finance_scenarios.json`；
-/// 3. `backend/.env` 配置了 `LLM_API_KEY`，且 `DATABASE_URL` 指向开发库。
+/// 1. 已执行 `sql/lingomesh_init.sql`（含财务种子数据与角色授权）；
+/// 2. 已通过管理端或内部主仓的 `script/import_post_agents.py --scenarios eval/finance_scenarios.json` 导入场景；
+/// 3. 本仓根目录 `.env` 配置了 `LLM_API_KEY`，且 `DATABASE_URL` 指向开发库。
 ///
 /// 验收维度：是否调用财务工具、是否覆盖应出现部门与报告要素、是否泄漏范围外部门数据。
 #[cfg(all(test, feature = "llm-genai"))]

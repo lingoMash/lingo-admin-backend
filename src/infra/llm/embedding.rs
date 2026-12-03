@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "真实嵌入接口：需要 backend/.env 的 LLM_API_KEY"]
+    #[ignore = "真实嵌入接口：需要本仓根目录 .env 的 LLM_API_KEY"]
     async fn embedding_api_smoke() {
         dotenvy::dotenv().ok();
         let config = crate::config::AppConfig::load(None).unwrap();

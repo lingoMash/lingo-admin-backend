@@ -21,9 +21,9 @@ Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、�
 
 ## 最小 Quickstart
 
-以下命令除特别说明外均在 `backend/` 目录执行，默认使用 Linux / macOS 的 bash。Windows PowerShell 只需把 `cp` 换成 `Copy-Item`，其余 `psql` 与 `cargo` 命令相同。
+以下命令除特别说明外均在本仓根目录执行，默认使用 Linux / macOS 的 bash。Windows PowerShell 只需把 `cp` 换成 `Copy-Item`，其余 `psql` 与 `cargo` 命令相同。
 
-1. 安装 PostgreSQL 16 与 pgvector，并手工创建空数据库 `lingo_admin`。程序不会创建数据库、建表或写入种子数据；初始化前必须能从 PostgreSQL 加载 `vector` 扩展。
+1. 安装 PostgreSQL 16 与 pgvector，并手工创建空数据库 `lingo_admin`。程序不会创建数据库、建表或写入种子数据；初始化前必须能从 PostgreSQL 加载 `vector` 扩展。云数据库或非超级用户需要先手动启用扩展（`CREATE EXTENSION IF NOT EXISTS vector;`），否则初始化脚本会失败。
 2. 手工导入单一初始化脚本：
 
 ```bash
@@ -43,7 +43,7 @@ cp .env.example .env
 cargo run --bin sm2-keygen
 ```
 
-将输出的 `SM2_PRIVATE_KEY` 写入 `backend/.env`，并将同次输出的 `VITE_CRYPTO_PUBLIC_KEY` 写入 `pc/.env`。两者必须配对，真实私钥不得提交。默认 `crypto.enabled=true`，缺少私钥会阻止启动。
+将输出的 `SM2_PRIVATE_KEY` 写入本仓根目录的 `.env`，并将同次输出的 `VITE_CRYPTO_PUBLIC_KEY` 写入 `lingo-admin-pc` 仓根目录的 `.env`。两者必须配对，真实私钥不得提交。默认 `crypto.enabled=true`，缺少私钥会阻止启动。
 5. 执行版本化迁移（全新库与存量库都执行）：
 
 ```bash
@@ -58,7 +58,7 @@ cargo run --features nats-bus,llm-genai
 
 默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。使用容器时可直接 `docker compose up -d --build`，见下文「Docker Compose」。
 
-启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。首次启动会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
+启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。初始化快照会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
 
 ## 版本化迁移
 
@@ -80,7 +80,7 @@ cargo run --features nats-bus,llm-genai
 ## OpenAPI 契约
 
 - 单一源：`src/openapi_spec.rs` 的路由表声明全部 API 方法与路径；`src/api/openapi.rs` 暴露 `GET /api-docs/openapi.json`。
-- 产物：`cargo run --bin openapi-export` 生成 `openapi.json`；前端 `pc/src/typings/openapi.d.ts` 由 `openapi-typescript` 从该文件生成。
+- 产物：`cargo run --bin openapi-export` 生成 `openapi.json`；PC 仓的 `src/typings/openapi.d.ts` 由 `openapi-typescript` 从该文件生成。
 - 新增接口：先在 `openapi_spec.rs` 登记，再在 `router.rs` 注册；执行 `cargo run --bin openapi-export` 更新 `openapi.json`，在相邻的 `lingo-admin-pc` 仓执行 `pnpm gen:api` 生成前端类型。后端测试会校验路由表与 `router.rs` 完全一致，CI 会校验 `openapi.json` 与生成类型无漂移。
 - 当前登录、刷新、改密、健康检查等核心接口已给出类型化 schema；其余写接口先以通用对象占位，后续按模块逐步细化。
 
@@ -94,7 +94,7 @@ cargo build --release --locked --features nats-bus,llm-genai
 
 ### Docker Compose（应用 + pgvector）
 
-在 `backend/.env` 中至少设置 `POSTGRES_PASSWORD`、`JWT_SECRET`、`SM2_PRIVATE_KEY`（可选 `LLM_API_KEY`、`NATS_URL`），然后：
+在本仓根目录的 `.env` 中至少设置 `POSTGRES_PASSWORD`、`JWT_SECRET`、`SM2_PRIVATE_KEY`（可选 `LLM_API_KEY`、`NATS_URL`），然后：
 
 ```bash
 mkdir -p data logs
@@ -150,7 +150,7 @@ cross build --release --locked --target aarch64-unknown-linux-gnu --features nat
 
 ### CI
 
-`backend/.github/workflows/ci.yml` 在 GitHub 镜像仓执行 `cargo fmt --check`、默认与生产 features 的全目标编译和测试（pgvector 服务 + 独立测试库），并在三平台原生构建发布产物。Gitee 镜像推送不会自动触发 GitHub Actions；如需 Gitee Go，可复用同一组命令。
+`.github/workflows/ci.yml` 在 GitHub 镜像仓执行 `cargo fmt --check`、默认与生产 features 的全目标编译和测试（pgvector 服务 + 独立测试库），并在三平台原生构建发布产物。Gitee 镜像推送不会自动触发 GitHub Actions；如需 Gitee Go，可复用同一组命令。
 
 
 ## 记忆快照回放
@@ -161,7 +161,7 @@ cross build --release --locked --target aarch64-unknown-linux-gnu --features nat
 cargo run --bin llm-replay -- --run-id 123
 ```
 
-- `DATABASE_URL` 可由 `backend/.env` 提供。
+- `DATABASE_URL` 可由本仓根目录的 `.env` 提供。
 - 输出每次模型调用的 `memoryIds`、`memoryHash` 校验结果与记忆段正文。
 - 任一步骤哈希不一致时以退出码 1 结束。
 
