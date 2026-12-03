@@ -10,6 +10,8 @@ pub struct UserMessage {
     pub user_id: i64,
     /// 发送人 id；系统触发时为空
     pub sender_id: Option<i64>,
+    /// 发送人展示名（昵称优先，回落账号名）；发送人已删除或系统触发时为空
+    pub sender_name: Option<String>,
     /// 分组：0 通知 / 1 消息 / 2 待办
     pub category: i16,
     /// 级别：info / success / warning / error

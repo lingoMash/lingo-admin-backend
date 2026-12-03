@@ -13,6 +13,7 @@ struct UserMessageRow {
     id: i64,
     user_id: i64,
     sender_id: Option<i64>,
+    sender_name: Option<String>,
     category: i16,
     level: String,
     title: String,
@@ -27,6 +28,7 @@ impl From<UserMessageRow> for UserMessage {
             id: row.id,
             user_id: row.user_id,
             sender_id: row.sender_id,
+            sender_name: row.sender_name,
             category: row.category,
             level: row.level,
             title: row.title,
@@ -39,7 +41,8 @@ impl From<UserMessageRow> for UserMessage {
 
 macro_rules! message_columns {
     () => {
-        "m.id, m.user_id, m.sender_id, m.category, m.level, m.title, m.content, m.read_at, m.created_at"
+        "m.id, m.user_id, m.sender_id, COALESCE(u.nickname, u.user_name) AS sender_name,
+         m.category, m.level, m.title, m.content, m.read_at, m.created_at"
     };
 }
 
@@ -81,7 +84,9 @@ impl MessageRepository for PgStore {
         let mut list_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(concat!(
             "SELECT ",
             message_columns!(),
-            " FROM sys_message m WHERE m.user_id = "
+            " FROM sys_message m
+              LEFT JOIN sys_user u ON u.id = m.sender_id AND u.deleted_at IS NULL
+              WHERE m.user_id = "
         ));
         list_qb.push_bind(user_id);
         push_filters(&mut list_qb, query);

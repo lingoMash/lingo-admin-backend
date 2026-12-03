@@ -98,13 +98,12 @@ pub async fn push(
         .record(current.id, &recipients, &notice)
         .await?;
     let target_count = user_ids.as_ref().map(Vec::len);
-    let delivered = match user_ids {
-        Some(user_ids) => user_ids
-            .iter()
-            .map(|user_id| state.ws.deliver_to_user(*user_id, envelope.clone()))
-            .sum(),
-        None => state.ws.broadcast(envelope),
-    };
+    // 落库与投递使用同一接收人快照：全员推送只投递给快照时刻在线的用户，
+    // 避免快照之后新连接的客户端收到未落库的通知。
+    let delivered: usize = recipients
+        .iter()
+        .map(|user_id| state.ws.deliver_to_user(*user_id, envelope.clone()))
+        .sum();
     tracing::info!(target_count = ?target_count, recorded, delivered, "推送系统通知");
 
     Ok(Json(ApiResponse::ok(json!({
@@ -157,6 +156,8 @@ pub async fn mine(
                 "level": message.level,
                 "title": message.title,
                 "content": message.content,
+                "senderId": message.sender_id.map(id_json::id_text),
+                "senderName": message.sender_name,
                 "isRead": message.read_at.is_some(),
                 "createdAt": time::unix_millis(message.created_at),
             })
