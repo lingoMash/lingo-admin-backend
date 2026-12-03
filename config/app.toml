@@ -2,6 +2,11 @@
 host = "0.0.0.0"
 port = 8080
 
+[cors]
+# 允许的跨源管理端地址；留空表示只允许同源，前后端分域部署时在此列出（如 https://admin.example.com）
+# "*" 表示放开全部来源，仅建议本地调试
+allowed_origins = ["http://localhost:9980", "http://127.0.0.1:9980"]
+
 [log]
 # 运行模式：debug（开发调试：输出 SQL 与请求 / 响应明细）| prod（生产：只输出常规日志）
 mode = "debug"

@@ -4,17 +4,23 @@ use std::time::Instant;
 use axum::{
     body::{Body, to_bytes},
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, HeaderName, HeaderValue, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
+use tracing::Instrument;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::LogConfig;
 use crate::error::AppError;
 use crate::state::AppState;
+
+/// 请求标识头：客户端可传入，缺失或非法时由服务端生成。
+pub const HEADER_REQUEST_ID: &str = "x-request-id";
+/// 接受的请求标识最大长度：限制超长头导致日志膨胀。
+const MAX_REQUEST_ID_CHARS: usize = 64;
 
 /// 请求体日志上限（字节）：仅缓冲声明长度不超过该值的 JSON 请求体。
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
@@ -66,6 +72,52 @@ pub fn init(config: &LogConfig) -> anyhow::Result<Option<WorkerGuard>> {
         "日志初始化完成"
     );
     Ok(guard)
+}
+
+/// 请求标识中间件：透传合法客户端 `x-request-id`，否则生成 UUID；
+/// 同时写入请求 / 响应头，并作为 tracing span 字段贯穿下游日志。
+pub async fn request_id(mut req: Request, next: Next) -> Response {
+    let request_id = request_id_of(req.headers());
+    let method = req.method().clone();
+    let uri = req.uri().to_string();
+    let span = tracing::info_span!(
+        "http_request",
+        request_id = %request_id,
+        %method,
+        %uri,
+    );
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        req.headers_mut()
+            .insert(HeaderName::from_static(HEADER_REQUEST_ID), value);
+    }
+    let mut response = next.run(req).instrument(span).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(HEADER_REQUEST_ID), value);
+    }
+    response
+}
+
+/// 取请求标识：合法则复用，否则生成新 UUID。
+fn request_id_of(headers: &HeaderMap) -> String {
+    headers
+        .get(HEADER_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_request_id)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// 校验客户端传入的标识：只允许字母、数字与 `- _ .`，避免日志注入与超长头。
+fn normalize_request_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > MAX_REQUEST_ID_CHARS {
+        return None;
+    }
+    let valid = value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    valid.then(|| value.to_string())
 }
 
 /// HTTP 请求 / 响应日志中间件：仅 debug 模式输出，prod 模式直接放行。
@@ -243,6 +295,32 @@ mod tests {
         );
         form.insert(header::CONTENT_LENGTH, HeaderValue::from_static("32"));
         assert!(!should_buffer_request_body(&form));
+    }
+
+    #[test]
+    fn keeps_valid_request_ids_and_replaces_invalid_ones() {
+        assert_eq!(
+            normalize_request_id("abc-123_X.9"),
+            Some("abc-123_X.9".into())
+        );
+        assert_eq!(normalize_request_id("  trim-me  "), Some("trim-me".into()));
+        assert_eq!(normalize_request_id(""), None);
+        assert_eq!(normalize_request_id("bad id"), None);
+        assert_eq!(normalize_request_id("line\nbreak"), None);
+        assert_eq!(
+            normalize_request_id(&"a".repeat(MAX_REQUEST_ID_CHARS + 1)),
+            None
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HEADER_REQUEST_ID,
+            HeaderValue::from_static("client-trace-1"),
+        );
+        assert_eq!(request_id_of(&headers), "client-trace-1");
+
+        headers.insert(HEADER_REQUEST_ID, HeaderValue::from_static("bad id"));
+        assert_ne!(request_id_of(&headers), "bad id");
     }
 
     #[test]

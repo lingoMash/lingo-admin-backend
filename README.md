@@ -39,7 +39,7 @@ cargo run --bin sm2-keygen
 cargo run --features nats-bus,llm-genai
 ```
 
-也可从主仓根目录执行 `.\script\backend.ps1 start`（Windows）或 `./script/backend.sh start`（Linux / macOS）。默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`。
+也可从主仓根目录执行 `.\script\backend.ps1 start`（Windows）或 `./script/backend.sh start`（Linux / macOS）。默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。
 
 启动时只校验必需表是否存在，不执行建表或种子写入；缺少表会直接失败并提示导入顺序。首次启动会创建管理员 `admin / admin123`，登录后请立即修改密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
 
@@ -80,6 +80,7 @@ chmod +x script/backend.sh
 
 - `/api/v1/ws` 必须透传 `Upgrade` / `Connection`，并放宽读超时；
 - `client_max_body_size` 不小于 `[storage].max_upload_mb`；
+- 前后端分域部署时，`[cors].allowed_origins` 必须包含管理端地址；留空只允许同源；
 - `storage.public_base_url` 与前端 API 地址使用同一对外地址（如 `https://admin.example.com`），否则预签名下载链接会指向容器内地址。
 
 ### 托管 PostgreSQL 与 TLS

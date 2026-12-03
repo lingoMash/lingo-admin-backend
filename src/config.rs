@@ -10,6 +10,9 @@ pub const MAX_UPLOAD_MB: u64 = 1024;
 pub struct AppConfig {
     /// HTTP 服务监听配置
     pub server: ServerConfig,
+    /// 跨域配置：整段缺省时不放开任何跨源
+    #[serde(default)]
+    pub cors: CorsConfig,
     /// 日志配置
     pub log: LogConfig,
     /// 服务名与版本标识
@@ -96,6 +99,47 @@ pub struct ServerConfig {
     pub host: String,
     /// 监听端口
     pub port: u16,
+}
+
+/// 跨域配置。
+///
+/// 默认留空表示只允许同源请求；前后端分域部署时在此列出管理端来源。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CorsConfig {
+    /// 允许的跨源 Origin 列表（如 `https://admin.example.com`）；`*` 表示不限制，仅建议本地调试
+    pub allowed_origins: Vec<String>,
+}
+
+impl CorsConfig {
+    /// 启动期校验：来源须为空、`*` 或 http(s):// 开头的合法地址。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for origin in &self.allowed_origins {
+            let origin = origin.trim();
+            if origin.is_empty() {
+                anyhow::bail!("跨域来源不能为空：cors.allowed_origins");
+            }
+            if origin != "*" && !origin.starts_with("http://") && !origin.starts_with("https://") {
+                anyhow::bail!("跨域来源须为 http(s):// 开头或 *：cors.allowed_origins");
+            }
+        }
+        Ok(())
+    }
+
+    /// 是否显式放开全部来源（仅调试使用）。
+    pub fn allow_any(&self) -> bool {
+        self.allowed_origins
+            .iter()
+            .any(|origin| origin.trim() == "*")
+    }
+
+    /// 去掉空白后的来源列表；`*` 由调用方单独处理。
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        self.allowed_origins
+            .iter()
+            .map(|origin| origin.trim())
+            .filter(|origin| !origin.is_empty() && *origin != "*")
+    }
 }
 
 /// 日志配置：运行模式决定是否输出 SQL 与请求 / 响应明细。
@@ -1224,6 +1268,7 @@ impl AppConfig {
         if self.bus.publish_retry_attempts > 0 && self.bus.publish_retry_backoff_ms == 0 {
             anyhow::bail!("发布重试退避必须大于 0：bus.publish_retry_backoff_ms");
         }
+        self.cors.validate()?;
         self.ws.validate()?;
         self.captcha.validate()?;
         self.crypto.validate()?;
@@ -1369,5 +1414,26 @@ api_key_env = "LLM_API_KEY"
         let config = llm_config("[embedding]\nenabled = true\ndimension = 1024");
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("llm.embedding.model"), "{error}");
+    }
+
+    #[test]
+    fn validates_cors_origins() {
+        let allow_any: CorsConfig =
+            toml::from_str("allowed_origins = [\"*\"]").expect("配置解析失败");
+        allow_any.validate().unwrap();
+        assert!(allow_any.allow_any());
+
+        let valid: CorsConfig = toml::from_str("allowed_origins = [\"https://admin.example.com\"]")
+            .expect("配置解析失败");
+        valid.validate().unwrap();
+        assert_eq!(
+            valid.origins().collect::<Vec<_>>(),
+            vec!["https://admin.example.com"]
+        );
+
+        let invalid: CorsConfig =
+            toml::from_str("allowed_origins = [\"admin.example.com\"]").expect("配置解析失败");
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("cors.allowed_origins"), "{error}");
     }
 }

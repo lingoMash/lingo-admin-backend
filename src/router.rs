@@ -1,6 +1,7 @@
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::{HeaderName, HeaderValue},
     middleware,
     routing::{any, delete, get, post, put},
 };
@@ -8,12 +9,37 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::{api, auth, error::AppError, logging, service, state::AppState};
 
+/// 按配置构造跨域层：留空只允许同源，`*` 显式放开全部，其余按来源白名单。
+fn cors_layer(config: &crate::config::CorsConfig) -> CorsLayer {
+    let base = CorsLayer::new()
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers(vec![
+            HeaderName::from_static(crate::crypto::HEADER_ENCRYPTED),
+            HeaderName::from_static(crate::crypto::HEADER_IV),
+            HeaderName::from_static(logging::HEADER_REQUEST_ID),
+        ]);
+    if config.allow_any() {
+        return base.allow_origin(Any);
+    }
+    let origins: Vec<HeaderValue> = config
+        .origins()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
+    if origins.is_empty() {
+        base
+    } else {
+        base.allow_origin(origins)
+    }
+}
+
 /// 组装全部路由；新模块的公开接口在此注册。
 pub fn build(state: AppState) -> Router {
     // 上传接口按配置允许的最大上限放开请求体；实际大小由服务层读取全局设置精确校验
     let upload_limit = (crate::config::MAX_UPLOAD_MB as usize)
         .saturating_mul(1024 * 1024)
         .saturating_add(1024 * 1024);
+    let cors = cors_layer(&state.config.cors);
 
     let mut protected = Router::new()
         .route("/auth/profile", get(api::auth::profile))
@@ -352,16 +378,8 @@ pub fn build(state: AppState) -> Router {
             state.clone(),
             crate::crypto::guard,
         ))
+        // 请求标识：在加解密之外生成 / 透传，加密失败响应也能带上请求 id
+        .layer(middleware::from_fn(logging::request_id))
         // 跨域最外层：加密响应与加解密阶段的错误都能带上跨域头
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any)
-                // 跨域时前端需读取加密标记与响应 IV
-                .expose_headers(vec![
-                    axum::http::HeaderName::from_static(crate::crypto::HEADER_ENCRYPTED),
-                    axum::http::HeaderName::from_static(crate::crypto::HEADER_IV),
-                ]),
-        )
+        .layer(cors)
 }
