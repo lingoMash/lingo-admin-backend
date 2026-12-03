@@ -76,6 +76,7 @@ async fn spawn() -> Option<TestApp> {
         knowledge: store.clone(),
         agents: store.clone(),
         llm_models: store.clone(),
+        health: store.clone(),
     });
 
     // 测试库被多个用例共享：这里保证独立的冒烟账号存在且可用，

@@ -4,6 +4,7 @@ pub mod dept;
 pub mod dict;
 pub mod file;
 pub mod finance;
+pub mod health;
 pub mod knowledge;
 pub mod llm;
 pub mod menu;
@@ -31,6 +32,7 @@ pub use finance::{
     DeptFinanceReport, FINANCE_CATEGORIES, FinAccount, FinBudget, FinVoucher, FinVoucherPage,
     FinVoucherQuery, FinanceRepository,
 };
+pub use health::HealthRepository;
 pub use knowledge::{
     KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbChunkDraft, KbChunker, KbDocument,
     KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentSnippet, KbDocumentUpdate,

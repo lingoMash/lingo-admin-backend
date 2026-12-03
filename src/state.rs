@@ -4,6 +4,7 @@ use crate::bus::Bus;
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::crypto::Crypto;
+use crate::domain::HealthRepository;
 use crate::domain::llm::{
     AgentRepository, ChatModel, ConversationRepository, MemoryRepository, ModelCatalog,
     ModelRepository, RunRepository,
@@ -66,6 +67,8 @@ pub struct Repositories {
     pub agents: Arc<dyn AgentRepository>,
     /// 模型元数据仓储（启动期加载模型清单）
     pub llm_models: Arc<dyn ModelRepository>,
+    /// 依赖健康探针（/api/health 的数据库连通性检查）
+    pub health: Arc<dyn HealthRepository>,
 }
 
 /// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。

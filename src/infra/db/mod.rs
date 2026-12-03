@@ -4,6 +4,7 @@ pub mod dept;
 pub mod dict;
 pub mod file;
 pub mod finance;
+pub mod health;
 pub mod knowledge;
 pub mod llm_agent;
 pub mod llm_conversation;

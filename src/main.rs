@@ -91,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
         knowledge: store.clone(),
         agents: store.clone(),
         llm_models: store.clone(),
+        health: store.clone(),
     });
     bootstrap::run(
         repos.users.as_ref(),

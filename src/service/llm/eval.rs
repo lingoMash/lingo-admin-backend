@@ -1100,6 +1100,7 @@ async fn finance_report_baseline() {
         knowledge: store.clone(),
         agents: store.clone(),
         llm_models: store.clone(),
+        health: store.clone(),
     });
     let cache: Arc<Cache> = Arc::new(Cache::Memory(MemoryCache::new()));
     let storage_policy = Arc::new(StoragePolicy {
