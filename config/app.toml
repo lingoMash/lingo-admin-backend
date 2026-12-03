@@ -159,12 +159,14 @@ tool_concurrency = 4
 context_token_budget = 24000
 
 [llm.memory]
-# 是否启用长期记忆：检索注入 + memory.save 工具 + 保留策略
+# 是否启用长期记忆：起跑注入 + memory.save / memory.search 工具 + 保留策略
 enabled = true
-# 检索方式：keyword（关键词 + 重要度 + 时间衰减）
-# vector / hybrid 尚未实现，配置为这两种值会在启动期报错
+# 检索方式：keyword（关键词 + 重要度 + 时间衰减）/ vector（pgvector 语义召回）/
+# hybrid（关键词与向量 RRF 融合）；vector / hybrid 需同时启用 [llm.embedding]
 retrieval = "keyword"
-# 每次注入模型的记忆条数：默认 5 条，硬上限 8
+# 起跑时自动注入的记忆条数：调小以节省 token；0 表示不自动注入，由模型按需调用 memory.search
+start_inject = 3
+# 记忆条数硬上限，也是 memory.search 单次返回上限：默认 5 条，硬上限 8
 max_inject = 5
 # 单次注入的记忆 token 上限
 max_inject_tokens = 800
@@ -176,6 +178,41 @@ candidate_limit = 50
 max_per_scope = 500
 # 默认保留天数；0 表示不过期
 default_ttl_days = 90
+
+[llm.rag]
+# 起跑前自动检索知识库并注入 retrieved 段；关闭时模型仍可调用 kb.search 工具
+# 仅在工具白名单允许 kb.search 时生效；无命中、无权或检索失败时静默跳过
+enabled = true
+# 检索方式：keyword 只走关键词 / vector 只走向量 / hybrid 两路融合
+# vector 需同时启用 [llm.embedding]；hybrid 在未启用嵌入时自动降级为关键词
+retrieval = "hybrid"
+# 向量召回的最低余弦相似度；低于该值的语义命中视为无关
+min_similarity = 0.5
+# 单次注入的片段条数（1-20）
+limit = 5
+# 注入块 token 上限
+max_tokens = 1200
+
+[llm.summary]
+# 历史超出预算时用模型生成要点摘要；关闭时保持抽取式摘要
+# 仅当被折叠历史超过 min_tokens 才调用模型，失败自动回退抽取式
+enabled = true
+# 摘要正文 token 上限
+max_tokens = 1000
+# 触发模型摘要的最小历史 token
+min_tokens = 400
+
+[llm.export]
+# 链路导出方式：off / otlp / langfuse；失败只告警，不影响 run 收尾
+mode = "off"
+# OTLP traces 地址（可含 /v1/traces）或 Langfuse host
+endpoint = ""
+service_name = "lingo-admin"
+# Langfuse 凭据从环境变量读取，默认 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+public_key_env = "LANGFUSE_PUBLIC_KEY"
+secret_key_env = "LANGFUSE_SECRET_KEY"
+# 单次导出超时（秒）
+timeout_seconds = 5
 
 [llm.embedding]
 # 知识库向量写入与混合检索；关闭时只做关键词检索
@@ -235,3 +272,14 @@ mode = "warn"
 min_pass_rate = 0.8
 # 允许相对上一版通过率下降的幅度（0-1）
 max_regression = 0.05
+
+[llm.quota]
+# 起跑前按自然日（Asia/Shanghai）校验当日用量；0 表示不限
+# 单用户每日输入 + 输出 token 上限
+daily_tokens_per_user = 0
+# 单部门每日输入 + 输出 token 上限
+daily_tokens_per_dept = 0
+# 单用户每日成本上限（微元）；¥1 = 1,000,000
+daily_cost_micros_per_user = 0
+# 单部门每日成本上限（微元）
+daily_cost_micros_per_dept = 0

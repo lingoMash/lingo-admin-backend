@@ -11,9 +11,13 @@ mod infra;
 mod logging;
 mod router;
 mod service;
+#[cfg(test)]
+mod smoke_tests;
 mod state;
 mod utils;
 
+#[cfg(feature = "llm-genai")]
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "nats-bus")]
@@ -21,8 +25,12 @@ use std::time::Duration;
 
 use cache::Cache;
 use config::AppConfig;
+#[cfg(feature = "llm-genai")]
+use config::LlmConfig;
 use domain::KbEmbedder;
-use domain::llm::ChatModel;
+#[cfg(feature = "llm-genai")]
+use domain::llm::ModelSpec;
+use domain::llm::{ChatModel, ModelCatalog, ModelRepository};
 use infra::db::SystemChannel;
 use service::audit::AuditService;
 use service::file::StoragePolicy;
@@ -72,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         logs: store.clone(),
         files: store.clone(),
         file_refs: store.clone(),
+        messages: store.clone(),
         storages: store.clone(),
         configs: store.clone(),
         finance: store.clone(),
@@ -81,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
         prompts: store.clone(),
         knowledge: store.clone(),
         agents: store.clone(),
+        llm_models: store.clone(),
     });
     bootstrap::run(
         repos.users.as_ref(),
@@ -92,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     let storage_policy = Arc::new(StoragePolicy::from_config(&config));
     let captcha_backgrounds = Arc::new(service::captcha::CaptchaBackgrounds::load(&config.captcha));
     let ws_hub = Arc::new(service::ws::Hub::new(config.ws.max_connections_per_user));
-    let llm = build_llm(&config)?;
+    let llm_runtime = build_llm(&config, repos.llm_models.as_ref()).await?;
     let kb_embedder = build_embedder(&config)?;
     // 加密通信：只持有 SM2 私钥，未启用时为 None
     let sm_crypto = crypto::Crypto::from_config(&config.crypto)?.map(Arc::new);
@@ -110,7 +120,8 @@ async fn main() -> anyhow::Result<()> {
         storage_policy,
         captcha_backgrounds,
         ws_hub,
-        llm,
+        llm_runtime.as_ref().map(|runtime| runtime.model.clone()),
+        llm_runtime.as_ref().map(|runtime| runtime.catalog.clone()),
         kb_embedder,
         sm_crypto,
     );
@@ -190,10 +201,20 @@ async fn build_bus(config: &AppConfig) -> anyhow::Result<Arc<bus::Bus>> {
     }
 }
 
-/// 装配根：按配置构造模型调用入口（规范 04：形态差异只出现在装配根）。
+/// 模型路由运行时：调用入口与启动期加载的模型清单。
+struct LlmRuntime {
+    model: Arc<dyn ChatModel>,
+    catalog: Arc<ModelCatalog>,
+}
+
+/// 装配根：按配置与模型清单构造模型路由入口（规范 04：形态差异只出现在装配根）。
 ///
 /// 未启用时返回 None；启用但未编译 `llm-genai` 时启动失败，避免静默降级。
-fn build_llm(config: &AppConfig) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
+/// 默认模型缺失时用 `[llm]` 与全局单价合成内存条目，不写库。
+async fn build_llm(
+    config: &AppConfig,
+    repo: &dyn ModelRepository,
+) -> anyhow::Result<Option<LlmRuntime>> {
     if !config.llm.enabled {
         return Ok(None);
     }
@@ -207,21 +228,72 @@ fn build_llm(config: &AppConfig) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
                 "模型 API Key 环境变量未设置，调用将返回未授权错误"
             );
         }
-        let model = infra::llm::GenaiModel::new(&config.llm)?;
+
+        let mut specs = repo.list_models().await?;
+        let default_model = config.llm.model.trim().to_string();
+        if !specs.iter().any(|spec| spec.name == default_model) {
+            tracing::warn!(
+                model = %default_model,
+                "默认模型未在 llm_model 注册，按 [llm] 配置与全局单价运行"
+            );
+            specs.push(ModelSpec {
+                name: default_model.clone(),
+                provider: config.llm.provider.clone(),
+                base_url: config.llm.base_url.clone(),
+                api_key_env: config.llm.api_key_env.clone(),
+                price_input_micros: config.llm.observability.price_input_micros,
+                price_output_micros: config.llm.observability.price_output_micros,
+                fallback_order: 0,
+                enabled: true,
+            });
+        }
+
+        let catalog = Arc::new(ModelCatalog::new(default_model, specs));
+        let mut models: HashMap<String, Arc<dyn ChatModel>> = HashMap::new();
+        for spec in catalog.list() {
+            if !spec.enabled {
+                continue;
+            }
+            let model = infra::llm::GenaiModel::new(&model_config(&config.llm, spec))
+                .map_err(|error| anyhow::anyhow!("模型 {} 初始化失败: {error}", spec.name))?;
+            models.insert(spec.name.clone(), Arc::new(model));
+        }
         tracing::info!(
-            provider = %config.llm.provider,
-            model = %config.llm.model,
-            "LLM 模型调用已启用"
+            default = %catalog.default_model(),
+            models = models.len(),
+            "LLM 模型路由已启用"
         );
-        Ok(Some(Arc::new(model)))
+        let model: Arc<dyn ChatModel> = Arc::new(service::llm::router::RouterModel::new(
+            catalog.clone(),
+            models,
+        ));
+        Ok(Some(LlmRuntime { model, catalog }))
     }
 
     #[cfg(not(feature = "llm-genai"))]
     {
+        let _ = repo;
         anyhow::bail!(
             "配置 llm.enabled=true，但当前编译未启用 llm-genai feature（cargo run --features llm-genai）"
         )
     }
+}
+
+/// 由基础配置与模型条目合成适配器配置：条目留空的字段沿用 `[llm]`。
+#[cfg(feature = "llm-genai")]
+fn model_config(base: &LlmConfig, spec: &ModelSpec) -> LlmConfig {
+    let mut config = base.clone();
+    config.model = spec.name.clone();
+    if !spec.provider.trim().is_empty() {
+        config.provider = spec.provider.clone();
+    }
+    if !spec.base_url.trim().is_empty() {
+        config.base_url = spec.base_url.clone();
+    }
+    if !spec.api_key_env.trim().is_empty() {
+        config.api_key_env = spec.api_key_env.clone();
+    }
+    config
 }
 
 /// 装配根：按配置构造知识库文本嵌入入口。

@@ -584,6 +584,8 @@ mod pg_tests {
                 custom_variables: BTreeMap::new(),
                 post_id: None,
                 tool_whitelist: None,
+                output_schema: None,
+                tool_mode: crate::domain::ToolMode::Auto,
                 status: 1,
             },
             Some(1),

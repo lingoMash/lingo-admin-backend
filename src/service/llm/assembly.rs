@@ -9,18 +9,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::LlmConfig;
-use crate::domain::ToolRepository;
 use crate::domain::llm::{
     AgentVersionSnapshot, ChatModel, Conversation, ConversationRepository,
-    DEFAULT_CONVERSATION_TITLE, MemoryRepository, RunRecord, RunRepository,
+    DEFAULT_CONVERSATION_TITLE, MemoryRepository, ModelCatalog, RunRecord, RunRepository,
+    SummaryStrategy,
 };
+use crate::domain::{
+    KbEmbedder, KnowledgeRepository, OutputContract, RoleRepository, ToolMode, ToolRepository,
+};
+use crate::infra::export::{TraceExporter, build_exporter};
 use crate::service::access::CallerContext;
 use crate::service::llm::chat;
-use crate::service::llm::memory::{MemoryPort, MemoryService, MemoryWriter, SessionMemory};
+use crate::service::llm::memory::{
+    MemoryPort, MemoryReader, MemoryService, MemoryWriter, SessionMemory,
+};
 use crate::service::llm::policy;
+use crate::service::llm::rag::{KnowledgePort, SessionKnowledge};
 use crate::service::llm::runner::{RunJob, RunSink};
+use crate::service::llm::summary::LlmSummaryStrategy;
 use crate::service::llm::tool_bridge::{
-    GatewayInvoker, KbScopedInvoker, ToolBridge, ToolInvoker, ToolPort,
+    GatewayInvoker, KbScopedInvoker, ToolBridge, ToolInvoker, ToolPort, allows_tool,
 };
 use crate::state::AppState;
 
@@ -38,8 +46,18 @@ pub struct RunDeps {
     pub invoker: Arc<dyn ToolInvoker>,
     /// 长期记忆仓储
     pub memories: Arc<dyn MemoryRepository>,
+    /// 知识库仓储：预检索注入；测试装配可为空
+    pub knowledge: Option<Arc<dyn KnowledgeRepository>>,
+    /// 角色仓储：知识检索授权判定；测试装配可为空
+    pub roles: Option<Arc<dyn RoleRepository>>,
+    /// 文本嵌入：向量 / 混合记忆检索使用；未启用时降级为关键词
+    pub embedder: Option<Arc<dyn KbEmbedder>>,
+    /// 链路导出器：为空时不外发
+    pub exporter: Option<Arc<dyn TraceExporter>>,
     /// LLM 配置
     pub config: Arc<LlmConfig>,
+    /// 模型清单：为空时按适配器默认模型与全局单价运行
+    pub catalog: Option<Arc<ModelCatalog>>,
 }
 
 impl RunDeps {
@@ -52,7 +70,12 @@ impl RunDeps {
             tools: state.repos.tools.clone(),
             invoker: Arc::new(GatewayInvoker::from_state(state)),
             memories: state.repos.memories.clone(),
+            knowledge: Some(state.repos.knowledge.clone()),
+            roles: Some(state.repos.roles.clone()),
+            embedder: state.kb_embedder.clone(),
+            exporter: build_exporter(&state.config.llm.export),
             config: Arc::new(state.config.llm.clone()),
+            catalog: state.llm_catalog.clone(),
         }
     }
 }
@@ -126,6 +149,7 @@ impl RunAssembler {
                 Arc::new(MemoryService::new(
                     self.deps.memories.clone(),
                     config.memory.clone(),
+                    self.deps.embedder.clone(),
                 )),
                 record.user_id,
                 conversation.id,
@@ -138,12 +162,22 @@ impl RunAssembler {
 
         // 岗位 Agent 始终启用渐进披露；全局默认助手由配置决定
         let progressive = rendered.post_id.is_some() || config.progressive_tools;
-        let whitelist = merge_tool_whitelists(
+        let output_contract = OutputContract {
+            schema: rendered.output_schema.clone(),
+            tool_mode: rendered.tool_mode,
+        };
+        let mut whitelist = merge_tool_whitelists(
             rendered.tool_whitelist.clone(),
             agent
                 .as_ref()
                 .and_then(|agent| agent.tool_whitelist.clone()),
         );
+        // 工具策略 none：不向模型暴露任何工具（含内置记忆工具与知识库预检索）
+        if output_contract.tool_mode == ToolMode::None {
+            whitelist = Some(Vec::new());
+        }
+        // 预检索只在配置开启且白名单允许 `kb.search` 时接线：Agent 收窄的能力不被绕过
+        let rag_enabled = config.rag.enabled && allows_tool(whitelist.as_deref(), "kb.search");
         let invoker: Arc<dyn ToolInvoker> =
             match agent.as_ref().and_then(|agent| agent.kb_space_limit()) {
                 Some(space_ids) => Arc::new(KbScopedInvoker::new(
@@ -161,9 +195,42 @@ impl RunAssembler {
         )
         .with_whitelist(whitelist)
         .with_progressive(progressive);
-        if let Some(writer) = memory.map(|memory| memory as Arc<dyn MemoryWriter>) {
-            bridge = bridge.with_memory(writer);
+        if let Some(session) = memory.as_ref() {
+            bridge = bridge
+                .with_memory(session.clone() as Arc<dyn MemoryWriter>)
+                .with_memory_reader(session.clone() as Arc<dyn MemoryReader>);
         }
+        let knowledge: Option<Arc<dyn KnowledgePort>> = match (
+            rag_enabled,
+            self.deps.knowledge.clone(),
+            self.deps.roles.clone(),
+        ) {
+            (true, Some(knowledge), Some(roles)) => Some(Arc::new(SessionKnowledge::new(
+                knowledge,
+                roles,
+                self.deps.tools.clone(),
+                self.deps.embedder.clone(),
+                caller.clone(),
+                agent
+                    .as_ref()
+                    .and_then(|agent| agent.kb_space_limit())
+                    .map(|ids| ids.to_vec()),
+                config.rag.retrieval,
+                config.rag.min_similarity,
+                config.rag.limit,
+                config.rag.max_tokens,
+                record.id,
+            )) as Arc<dyn KnowledgePort>),
+            _ => None,
+        };
+
+        let summarizer: Option<Arc<dyn SummaryStrategy>> = config.summary.enabled.then(|| {
+            Arc::new(LlmSummaryStrategy::new(
+                self.deps.model.clone(),
+                config.summary.min_tokens,
+                config.summary.max_tokens,
+            )) as Arc<dyn SummaryStrategy>
+        });
 
         RunJob {
             run_id: record.id,
@@ -179,6 +246,9 @@ impl RunAssembler {
             sink,
             bridge: Some(Arc::new(bridge) as Arc<dyn ToolPort>),
             memory: memory_port,
+            knowledge,
+            summarizer,
+            exporter: self.deps.exporter.clone(),
             context_token_budget: config.context_token_budget,
             tool_result_max_tokens: config.tool_result_max_tokens,
             tool_result_total_tokens: config.tool_result_total_tokens,
@@ -187,6 +257,7 @@ impl RunAssembler {
             limits: record.apply_limits(chat::run_limits(config)),
             timeout: Duration::from_secs(config.timeout_seconds.max(1)),
             system_prompt: rendered.system,
+            output_contract,
             locale,
             user_prompt: rendered.user,
             prompt_version: rendered.version_id,
@@ -196,6 +267,7 @@ impl RunAssembler {
                 .as_ref()
                 .and_then(|agent| agent.model_name())
                 .map(str::to_string),
+            catalog: self.deps.catalog.clone(),
             temperature: agent
                 .as_ref()
                 .and_then(|agent| agent.temperature())
@@ -586,6 +658,10 @@ mod tests {
             tools: Arc::new(NullTools),
             invoker: Arc::new(NullInvoker),
             memories: Arc::new(NullMemories),
+            knowledge: None,
+            roles: None,
+            embedder: None,
+            exporter: None,
             config: Arc::new(LlmConfig {
                 memory: LlmMemoryConfig {
                     enabled: memory_enabled,
@@ -593,6 +669,7 @@ mod tests {
                 },
                 ..LlmConfig::default()
             }),
+            catalog: None,
         })
     }
 
@@ -651,11 +728,35 @@ mod tests {
             user: Some("按表格回答".to_string()),
             post_id: Some(5),
             tool_whitelist: Some(vec!["user.*".to_string()]),
+            output_schema: Some(serde_json::json!({ "type": "object" })),
+            tool_mode: crate::domain::ToolMode::Auto,
         });
         let job = assembler(false).assemble(value);
         assert_eq!(job.system_prompt, "你是小凌");
         assert_eq!(job.user_prompt.as_deref(), Some("按表格回答"));
         assert_eq!(job.prompt_version, Some(9), "run 需固化版本锚点");
+        assert_eq!(job.output_contract.tool_mode, crate::domain::ToolMode::Auto);
+        assert!(job.output_contract.schema.is_some());
+    }
+
+    #[tokio::test]
+    async fn tool_mode_none_hides_every_tool() {
+        let mut value = input(conversation("会话"));
+        value.rendered_prompt = Some(crate::domain::RenderedPrompt {
+            version_id: Some(9),
+            prompt_id: Some(3),
+            version_no: Some(2),
+            system: "你是小凌".to_string(),
+            user: None,
+            post_id: None,
+            tool_whitelist: Some(vec!["user.*".to_string()]),
+            output_schema: None,
+            tool_mode: crate::domain::ToolMode::None,
+        });
+        let job = assembler(true).assemble(value);
+        let exposed = job.bridge.as_ref().unwrap().surface().await.unwrap().defs;
+        assert!(exposed.is_empty(), "none 策略下不得暴露任何工具");
+        assert_eq!(job.output_contract.tool_mode, crate::domain::ToolMode::None);
     }
 
     #[tokio::test]
@@ -686,7 +787,11 @@ mod tests {
             .defs;
         assert!(
             exposed.iter().any(|def| def.name == "memory.save"),
-            "记忆开启时应暴露内置工具"
+            "记忆开启时应暴露内置写入工具"
+        );
+        assert!(
+            exposed.iter().any(|def| def.name == "memory.search"),
+            "记忆开启时应暴露内置检索工具"
         );
     }
 

@@ -7,7 +7,10 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::domain::{ToolRepository, UserPageQuery, UserRepository};
+use crate::domain::{
+    MessageCreateInput, MessagePage, MessageQuery, MessageRepository, MessageUnread,
+    ToolRepository, UserPageQuery, UserRepository,
+};
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::ws::protocol::{self, Envelope};
@@ -79,9 +82,9 @@ pub struct PushRequest {
     pub notice_type: Option<i16>,
 }
 
-/// 通过校验的推送内容。
+/// 通过校验的推送内容；由 API 层原样交给落库方法，不对外暴露字段。
 #[derive(Debug)]
-struct PushNotice {
+pub(crate) struct PushNotice {
     scope: PushScope,
     user_ids: Vec<i64>,
     title: String,
@@ -171,7 +174,7 @@ impl PushRequest {
 
 impl PushNotice {
     /// 构造服务端下行信封，并按实时通道单条消息上限校验体积。
-    fn into_envelope(self, max_bytes: usize) -> Result<Envelope, AppError> {
+    fn to_envelope(&self, max_bytes: usize) -> Result<Envelope, AppError> {
         let envelope = Envelope::system(
             protocol::system::NOTICE,
             json!({
@@ -192,25 +195,36 @@ impl PushNotice {
     }
 }
 
-/// 一次推送的执行计划：目标集合与下行信封。
+/// 一次推送的执行计划：目标集合、下行信封与待落库内容。
 #[derive(Debug)]
 pub struct PushPlan {
     /// 目标用户；None 表示广播全部在线连接
     pub user_ids: Option<Vec<i64>>,
     /// 服务端下行信封
     pub envelope: Envelope,
+    /// 通过校验的内容，供按接收人落库
+    pub(crate) notice: PushNotice,
 }
 
-/// 消息推送领域服务：目标可见性与推送计划集中在此。
+/// 消息推送领域服务：目标可见性、推送计划与本人消息集中在此。
 pub struct MessageService<'a> {
     users: &'a dyn UserRepository,
     tools: &'a dyn ToolRepository,
+    messages: &'a dyn MessageRepository,
 }
 
 impl<'a> MessageService<'a> {
     /// 构造消息推送服务；仓储由装配根注入。
-    pub fn new(users: &'a dyn UserRepository, tools: &'a dyn ToolRepository) -> Self {
-        Self { users, tools }
+    pub fn new(
+        users: &'a dyn UserRepository,
+        tools: &'a dyn ToolRepository,
+        messages: &'a dyn MessageRepository,
+    ) -> Self {
+        Self {
+            users,
+            tools,
+            messages,
+        }
     }
 
     /// 可选推送用户：仅启用账号，按调用者数据范围收窄。
@@ -278,10 +292,61 @@ impl<'a> MessageService<'a> {
             }
         };
 
+        let envelope = notice.to_envelope(max_bytes)?;
         Ok(PushPlan {
             user_ids,
-            envelope: notice.into_envelope(max_bytes)?,
+            envelope,
+            notice,
         })
+    }
+
+    /// 按接收人批量落库；落库失败由调用方中断投递。
+    pub async fn record(
+        &self,
+        sender_id: i64,
+        recipients: &[i64],
+        notice: &PushNotice,
+    ) -> Result<usize, AppError> {
+        let inputs: Vec<MessageCreateInput> = recipients
+            .iter()
+            .map(|user_id| MessageCreateInput {
+                user_id: *user_id,
+                sender_id: Some(sender_id),
+                category: notice.notice_type,
+                level: notice.level.clone(),
+                title: notice.title.clone(),
+                content: notice.content.clone(),
+            })
+            .collect();
+        Ok(self.messages.create_many(&inputs).await?)
+    }
+
+    /// 我的消息分页；接收人固定为当前登录用户。
+    pub async fn page_mine(
+        &self,
+        user_id: i64,
+        query: MessageQuery,
+    ) -> Result<MessagePage, AppError> {
+        Ok(self.messages.page(user_id, &query).await?)
+    }
+
+    /// 我的未读数统计。
+    pub async fn unread_mine(&self, user_id: i64) -> Result<MessageUnread, AppError> {
+        Ok(self.messages.unread(user_id).await?)
+    }
+
+    /// 标记单条消息已读；仅命中本人的未读记录。
+    pub async fn mark_read(&self, user_id: i64, id: i64) -> Result<(), AppError> {
+        if self.messages.mark_read(user_id, id).await? {
+            Ok(())
+        } else {
+            Err(AppError::not_found("message.not_found", "消息不存在或已读"))
+        }
+    }
+
+    /// 标记我的全部消息已读，返回更新条数。
+    pub async fn mark_all_read(&self, user_id: i64) -> Result<u64, AppError> {
+        Ok(self.messages.mark_all_read(user_id).await?)
     }
 }
 
@@ -306,7 +371,7 @@ mod tests {
         let envelope = request(PushScope::All, vec![7])
             .validate()
             .unwrap()
-            .into_envelope(1024)
+            .to_envelope(1024)
             .unwrap();
         assert_eq!(envelope.kind, protocol::TYPE_SYSTEM);
         assert_eq!(envelope.subtype, protocol::system::NOTICE);
@@ -361,7 +426,7 @@ mod tests {
         let result = request(PushScope::All, vec![])
             .validate()
             .unwrap()
-            .into_envelope(64);
+            .to_envelope(64);
         assert!(result.is_err());
     }
 
@@ -376,7 +441,7 @@ mod tests {
         let mut req = request(PushScope::All, vec![]);
         req.level = Some("warning".to_string());
         req.notice_type = Some(2);
-        let envelope = req.validate().unwrap().into_envelope(1024).unwrap();
+        let envelope = req.validate().unwrap().to_envelope(1024).unwrap();
         let payload: Value = envelope.data.clone();
         assert_eq!(payload["level"], "warning");
         assert_eq!(payload["type"], 2);

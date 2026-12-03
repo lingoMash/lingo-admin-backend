@@ -4,8 +4,8 @@ use sqlx::FromRow;
 
 use crate::domain::FileReferenceGuard;
 use crate::domain::llm::{
-    AttachmentInput, Conversation, ConversationMessage, ConversationRepository, MessageAttachment,
-    Role,
+    AttachmentInput, Conversation, ConversationMessage, ConversationPage, ConversationRepository,
+    MessageAttachment, MessagePage, MessageRecord, Role,
 };
 
 use super::PgStore;
@@ -48,6 +48,32 @@ impl TryFrom<MessageRow> for ConversationMessage {
             .ok_or_else(|| anyhow::anyhow!("未知消息角色：{}", row.role))?;
         Ok(Self {
             id: row.id,
+            role,
+            content: row.content,
+            created_at: row.created_at,
+        })
+    }
+}
+
+/// 只读消息投影：比运行链路多带 `seq`，用于分页与回放定位。
+#[derive(Debug, FromRow)]
+struct MessageRecordRow {
+    id: i64,
+    seq: i64,
+    role: String,
+    content: String,
+    created_at: DateTime<Utc>,
+}
+
+impl TryFrom<MessageRecordRow> for MessageRecord {
+    type Error = anyhow::Error;
+
+    fn try_from(row: MessageRecordRow) -> Result<Self, Self::Error> {
+        let role = Role::from_db(&row.role)
+            .ok_or_else(|| anyhow::anyhow!("未知消息角色：{}", row.role))?;
+        Ok(Self {
+            id: row.id,
+            seq: row.seq,
             role,
             content: row.content,
             created_at: row.created_at,
@@ -105,6 +131,71 @@ impl ConversationRepository for PgStore {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn page_by_user(
+        &self,
+        user_id: i64,
+        page: i64,
+        page_size: i64,
+    ) -> anyhow::Result<ConversationPage> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let (total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM llm_conversation WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let rows = sqlx::query_as::<_, ConversationRow>(
+            "SELECT id, agent_id, title, last_message_at
+             FROM llm_conversation
+             WHERE user_id = $1
+             ORDER BY last_message_at DESC, id DESC
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(user_id)
+        .bind(page_size)
+        .bind((page - 1) * page_size)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ConversationPage {
+            total,
+            list: rows.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    async fn page_messages(
+        &self,
+        conversation_id: i64,
+        page: i64,
+        page_size: i64,
+    ) -> anyhow::Result<MessagePage> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let (total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM llm_message WHERE conversation_id = $1")
+                .bind(conversation_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let rows = sqlx::query_as::<_, MessageRecordRow>(
+            "SELECT id, seq, role, content, created_at
+             FROM llm_message
+             WHERE conversation_id = $1
+             ORDER BY seq DESC
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(conversation_id)
+        .bind(page_size)
+        .bind((page - 1) * page_size)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(MessagePage {
+            total,
+            list: rows
+                .into_iter()
+                .map(MessageRecord::try_from)
+                .collect::<anyhow::Result<_>>()?,
+        })
+    }
+
     async fn find(&self, user_id: i64, id: i64) -> anyhow::Result<Option<Conversation>> {
         let row = sqlx::query_as::<_, ConversationRow>(
             "SELECT id, agent_id, title, last_message_at
@@ -152,6 +243,8 @@ impl ConversationRepository for PgStore {
             .execute(&mut *tx)
             .await?;
         if result.rows_affected() == 1 {
+            // 物理删除会话级记忆前，先按 source_ids 失效引用它们的派生记忆并清理向量
+            super::llm_memory::invalidate_derived_from_conversation(&mut tx, id, user_id).await?;
             sqlx::query(
                 "DELETE FROM llm_memory WHERE scope_kind = 'conversation' AND scope_id = $1",
             )
@@ -433,5 +526,57 @@ mod pg_tests {
                 .collect::<Vec<_>>(),
             vec!["消息3", "消息4", "消息5"]
         );
+    }
+
+    #[tokio::test]
+    async fn conversation_and_message_paging_are_user_scoped() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool, ids.clone());
+        let owner = ids.next_id().unwrap();
+        let other = ids.next_id().unwrap();
+
+        let active = store
+            .create(owner, DEFAULT_CONVERSATION_TITLE)
+            .await
+            .unwrap();
+        let idle = store
+            .create(owner, DEFAULT_CONVERSATION_TITLE)
+            .await
+            .unwrap();
+        store
+            .create(other, DEFAULT_CONVERSATION_TITLE)
+            .await
+            .unwrap();
+
+        for index in 1..=5 {
+            store
+                .append_message(active.id, Role::User, &format!("消息{index}"))
+                .await
+                .unwrap();
+        }
+
+        // 会话分页只返回本人，最近有消息的会话排在最前
+        let page = store.page_by_user(owner, 1, 1).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.list.len(), 1);
+        assert_eq!(page.list[0].id, active.id);
+        assert_ne!(page.list[0].id, idle.id);
+
+        // 消息按 seq 倒序：第 1 页为最新
+        let messages = store.page_messages(active.id, 1, 2).await.unwrap();
+        assert_eq!(messages.total, 5);
+        assert_eq!(messages.list.len(), 2);
+        assert_eq!(messages.list[0].seq, 5);
+        assert_eq!(messages.list[0].content, "消息5");
+        assert_eq!(messages.list[1].seq, 4);
+
+        let third = store.page_messages(active.id, 3, 2).await.unwrap();
+        assert_eq!(third.list.len(), 1);
+        assert_eq!(third.list[0].seq, 1);
+
+        assert_eq!(store.page_by_user(other, 1, 10).await.unwrap().total, 1);
     }
 }

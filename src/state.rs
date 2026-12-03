@@ -5,13 +5,14 @@ use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::crypto::Crypto;
 use crate::domain::llm::{
-    AgentRepository, ChatModel, ConversationRepository, MemoryRepository, RunRepository,
+    AgentRepository, ChatModel, ConversationRepository, MemoryRepository, ModelCatalog,
+    ModelRepository, RunRepository,
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
     FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
-    PostRepository, PromptRepository, RoleRepository, StorageRepository, ToolRepository,
-    UserRepository,
+    MessageRepository, PostRepository, PromptRepository, RoleRepository, StorageRepository,
+    ToolRepository, UserRepository,
 };
 use crate::service::audit::AuditService;
 use crate::service::captcha::CaptchaBackgrounds;
@@ -43,6 +44,8 @@ pub struct Repositories {
     pub files: Arc<dyn FileRepository>,
     /// 文件引用保护（删除前由业务模块判定是否仍被引用）
     pub file_refs: Arc<dyn FileReferenceGuard>,
+    /// 站内信仓储（按接收人隔离，不参与角色授权与数据范围）
+    pub messages: Arc<dyn MessageRepository>,
     /// 存储连接仓储（全局配置，不参与数据范围）
     pub storages: Arc<dyn StorageRepository>,
     /// 配置参数仓储（全局参数，读取走缓存，不参与数据范围）
@@ -61,6 +64,8 @@ pub struct Repositories {
     pub knowledge: Arc<dyn KnowledgeRepository>,
     /// Agent 仓储（身份、不可变版本与当前指针）
     pub agents: Arc<dyn AgentRepository>,
+    /// 模型元数据仓储（启动期加载模型清单）
+    pub llm_models: Arc<dyn ModelRepository>,
 }
 
 /// 全局共享状态：配置、缓存、消息总线、审计写入与按模块拆分的仓库。
@@ -84,6 +89,8 @@ pub struct AppState {
     pub ws: Arc<Hub>,
     /// 模型调用入口；未启用或未编译 llm-genai 时为 None
     pub llm: Option<Arc<dyn ChatModel>>,
+    /// 启动期加载的模型清单；未启用模型调用时为 None
+    pub llm_catalog: Option<Arc<ModelCatalog>>,
     /// 知识库文本嵌入入口；未启用时为 None，检索降级为关键词
     pub kb_embedder: Option<Arc<dyn KbEmbedder>>,
     /// 加密通信上下文；未启用时为 None
@@ -104,6 +111,7 @@ impl AppState {
         captcha_backgrounds: Arc<CaptchaBackgrounds>,
         ws: Arc<Hub>,
         llm: Option<Arc<dyn ChatModel>>,
+        llm_catalog: Option<Arc<ModelCatalog>>,
         kb_embedder: Option<Arc<dyn KbEmbedder>>,
         crypto: Option<Arc<Crypto>>,
     ) -> Self {
@@ -120,6 +128,7 @@ impl AppState {
             captcha_backgrounds,
             ws,
             llm,
+            llm_catalog,
             kb_embedder,
             crypto,
             llm_semaphore,

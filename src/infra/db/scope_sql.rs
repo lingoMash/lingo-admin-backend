@@ -238,6 +238,74 @@ pub fn push_finance_budget_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &Re
     }
 }
 
+/// 把 LLM 运行表的范围条件写入查询构建器（别名固定为 `r`）。
+///
+/// 归属字段：`llm_run.dept_id` 表达部门归属，`llm_run.user_id` 表达本人归属。
+pub fn push_llm_run_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope) {
+    match scope {
+        ResolvedScope::All => {
+            qb.push("TRUE");
+        }
+        ResolvedScope::Depts(ids) => {
+            if ids.is_empty() {
+                qb.push("FALSE");
+            } else {
+                qb.push("r.dept_id = ANY(").push_bind(ids.clone()).push(")");
+            }
+        }
+        ResolvedScope::SelfOnly(user_id) => {
+            qb.push("r.user_id = ").push_bind(*user_id);
+        }
+        ResolvedScope::Union(parts) => {
+            qb.push("(");
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                push_llm_run_scope(qb, part);
+            }
+            qb.push(")");
+        }
+        ResolvedScope::Empty => {
+            qb.push("FALSE");
+        }
+    }
+}
+
+/// 把 LLM 用量表的范围条件写入查询构建器（别名固定为 `g`）。
+///
+/// 归属字段：`llm_usage_daily.dept_id` 表达部门归属，`llm_usage_daily.user_id` 表达本人归属。
+pub fn push_llm_usage_scope(qb: &mut QueryBuilder<'_, Postgres>, scope: &ResolvedScope) {
+    match scope {
+        ResolvedScope::All => {
+            qb.push("TRUE");
+        }
+        ResolvedScope::Depts(ids) => {
+            if ids.is_empty() {
+                qb.push("FALSE");
+            } else {
+                qb.push("g.dept_id = ANY(").push_bind(ids.clone()).push(")");
+            }
+        }
+        ResolvedScope::SelfOnly(user_id) => {
+            qb.push("g.user_id = ").push_bind(*user_id);
+        }
+        ResolvedScope::Union(parts) => {
+            qb.push("(");
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                push_llm_usage_scope(qb, part);
+            }
+            qb.push(")");
+        }
+        ResolvedScope::Empty => {
+            qb.push("FALSE");
+        }
+    }
+}
+
 /// 把知识库空间的有效等级表达式写入查询构建器（别名固定为 `s`）。
 ///
 /// 有效等级 = max(基线, 角色授权)：
@@ -407,6 +475,39 @@ mod tests {
         let mut empty = QueryBuilder::new("SELECT 1 FROM fin_voucher v WHERE ");
         push_finance_voucher_scope(&mut empty, &ResolvedScope::Empty);
         assert_eq!(empty.sql(), "SELECT 1 FROM fin_voucher v WHERE FALSE");
+    }
+
+    #[test]
+    fn llm_scopes_use_owner_columns() {
+        let mut run = QueryBuilder::new("SELECT 1 FROM llm_run r WHERE ");
+        push_llm_run_scope(
+            &mut run,
+            &ResolvedScope::Union(vec![
+                ResolvedScope::Depts(vec![10]),
+                ResolvedScope::SelfOnly(42),
+            ]),
+        );
+        assert_eq!(
+            run.sql(),
+            "SELECT 1 FROM llm_run r WHERE (r.dept_id = ANY($1) OR r.user_id = $2)"
+        );
+
+        let mut usage = QueryBuilder::new("SELECT 1 FROM llm_usage_daily g WHERE ");
+        push_llm_usage_scope(
+            &mut usage,
+            &ResolvedScope::Union(vec![
+                ResolvedScope::Depts(vec![10]),
+                ResolvedScope::SelfOnly(42),
+            ]),
+        );
+        assert_eq!(
+            usage.sql(),
+            "SELECT 1 FROM llm_usage_daily g WHERE (g.dept_id = ANY($1) OR g.user_id = $2)"
+        );
+
+        let mut empty = QueryBuilder::new("SELECT 1 FROM llm_run r WHERE ");
+        push_llm_run_scope(&mut empty, &ResolvedScope::Empty);
+        assert_eq!(empty.sql(), "SELECT 1 FROM llm_run r WHERE FALSE");
     }
 
     #[test]

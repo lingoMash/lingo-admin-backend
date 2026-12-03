@@ -839,7 +839,7 @@ fn platform_tools() -> Vec<ToolSpec> {
         ),
         tool(
             "message.push",
-            "向在线用户推送系统通知（全部在线或指定多个用户，经实时通道 system.notice 下发）",
+            "向在线用户推送系统通知（全部在线或指定多个用户，经实时通道 system.notice 下发，并按接收人落库到消息中心）",
             json!({
                 "type": "object",
                 "properties": {
@@ -991,6 +991,21 @@ fn prompt_tools() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {"id": id_schema()},
                 "required": ["id"]
+            }),
+        ),
+        api_tool(
+            "prompt.release",
+            "提示词灰度：按版本与比例放量，支持停止、转正与一键回滚",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "action": {"type": "string", "enum": ["start", "stop", "promote", "rollback"]},
+                    "versionNo": {"type": "integer"},
+                    "baselineVersionNo": {"type": "integer"},
+                    "percent": {"type": "integer", "minimum": 1, "maximum": 99}
+                },
+                "required": ["id", "action"]
             }),
         ),
     ]
@@ -1474,6 +1489,7 @@ mod tests {
             "prompt.rollback",
             "prompt.preview",
             "prompt.eval",
+            "prompt.release",
         ] {
             let tool = tools
                 .iter()

@@ -61,10 +61,27 @@ pub struct ChatMessage {
 pub struct Compaction {
     /// 被折叠进摘要的消息数
     pub dropped: usize,
+    /// 被折叠的原始消息；供语义摘要策略重写摘要
+    pub dropped_messages: Vec<ChatMessage>,
     /// 摘要消息；未压缩时为 None
     pub summary: Option<ChatMessage>,
     /// 压缩后的估算 token
     pub estimated_tokens: i64,
+}
+
+/// 摘要策略端口：把被压缩的旧消息转成摘要正文。
+///
+/// 返回 None 表示放弃语义摘要，调用方回退抽取式结果；
+/// 策略实现负责自身的模型调用、预算截断与缓存。
+#[async_trait]
+pub trait SummaryStrategy: Send + Sync {
+    /// 生成摘要正文（含固定标签）；`max_tokens` 为摘要正文上限。
+    async fn summarize(
+        &self,
+        conversation_id: i64,
+        dropped: &[ChatMessage],
+        max_tokens: usize,
+    ) -> Option<String>;
 }
 
 impl Compaction {
@@ -144,6 +161,7 @@ pub fn compact(
     if budget <= 0 || before <= budget || messages.len() <= 1 {
         return Compaction {
             dropped: 0,
+            dropped_messages: Vec::new(),
             summary: None,
             estimated_tokens: before,
         };
@@ -170,6 +188,7 @@ pub fn compact(
         // 全部消息都在预算内，无需压缩
         return Compaction {
             dropped: 0,
+            dropped_messages: Vec::new(),
             summary: None,
             estimated_tokens: before,
         };
@@ -177,6 +196,7 @@ pub fn compact(
 
     let tail = messages.split_off(keep_from);
     let dropped = messages.len();
+    let dropped_messages = messages.clone();
     let summary = summarize_dropped(messages, max_summary_tokens);
     let mut compacted = Vec::with_capacity(tail.len() + 1);
     compacted.push(summary.clone());
@@ -189,6 +209,7 @@ pub fn compact(
         *messages = original;
         return Compaction {
             dropped: 0,
+            dropped_messages: Vec::new(),
             summary: None,
             estimated_tokens: before,
         };
@@ -197,6 +218,7 @@ pub fn compact(
     *messages = compacted;
     Compaction {
         dropped,
+        dropped_messages,
         summary: Some(summary),
         estimated_tokens,
     }
@@ -298,8 +320,10 @@ pub enum ChatEvent {
     ToolCall(ToolCall),
     /// 提供方心跳，仅用于保活
     Heartbeat,
-    /// 流结束：携带用量、结束原因与可选的完整内容
+    /// 流结束：携带实际模型、用量、结束原因与可选的完整内容
     End {
+        /// 实际使用的模型名；路由降级后由组合器改写
+        model: Option<String>,
         usage: TokenUsage,
         finish_reason: Option<String>,
         content: Option<String>,
@@ -310,6 +334,8 @@ pub enum ChatEvent {
 /// 非流式结果：由 `collect` 聚合流式事件得到。
 #[derive(Debug, Clone, Default)]
 pub struct Completion {
+    /// 实际使用的模型名；提供方未回传时为空
+    pub model: Option<String>,
     /// 聚合后的正文
     pub content: String,
     /// 聚合后的推理内容；无则为 None
@@ -381,12 +407,13 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
-/// 建连阶段可重试的错误：限流、超时与上游瞬时故障。
-fn is_retryable(kind: ModelErrorKind) -> bool {
-    matches!(
-        kind,
-        ModelErrorKind::RateLimited | ModelErrorKind::Timeout | ModelErrorKind::Upstream
-    )
+impl ModelErrorKind {
+    /// 建连阶段可重试的错误：限流、超时与上游瞬时故障。
+    ///
+    /// 请求级重试与多模型降级共用同一判定，避免两处口径漂移。
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::RateLimited | Self::Timeout | Self::Upstream)
+    }
 }
 
 /// 请求级重试策略：只覆盖建连阶段的瞬时错误。
@@ -417,7 +444,7 @@ impl RetryPolicy {
     ///
     /// 等待取指数退避与提供方 Retry-After 的较大值，并按 `max_delay` 封顶。
     pub fn delay(&self, error: &ModelError, retry: u32) -> Option<Duration> {
-        if retry == 0 || retry > self.max_retries || !is_retryable(error.kind) {
+        if retry == 0 || retry > self.max_retries || !error.kind.is_retryable() {
             return None;
         }
         let factor = 1u32 << (retry - 1).min(16);
@@ -443,11 +470,15 @@ pub async fn collect(mut stream: ChatEventStream) -> Result<Completion, ModelErr
             ChatEvent::ToolCall(call) => completion.tool_calls.push(call),
             ChatEvent::Heartbeat => {}
             ChatEvent::End {
+                model,
                 usage,
                 finish_reason,
                 content,
                 reasoning,
             } => {
+                if model.is_some() {
+                    completion.model = model;
+                }
                 completion.usage = usage;
                 completion.finish_reason = finish_reason;
                 if completion.content.is_empty() {
@@ -493,6 +524,7 @@ mod tests {
                 arguments: serde_json::json!({ "page": 1 }),
             }),
             ChatEvent::End {
+                model: Some("stub-model".to_string()),
                 usage: TokenUsage {
                     input: 12,
                     output: 5,
@@ -517,6 +549,7 @@ mod tests {
     #[tokio::test]
     async fn collect_falls_back_to_end_content_when_no_deltas() {
         let completion = collect(stream_of(vec![ChatEvent::End {
+            model: None,
             usage: TokenUsage::default(),
             finish_reason: Some("stop".to_string()),
             content: Some("完整回答".to_string()),
@@ -527,6 +560,7 @@ mod tests {
 
         assert_eq!(completion.content, "完整回答");
         assert_eq!(completion.reasoning, None);
+        assert_eq!(completion.model, None);
     }
 
     #[test]

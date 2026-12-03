@@ -115,6 +115,8 @@ pub fn compose_draft(post: &Post, candidate: Option<&TemplateCandidate>) -> Prom
         custom_variables: BTreeMap::new(),
         post_id: Some(post.id),
         tool_whitelist: Some(tool_whitelist),
+        output_schema: None,
+        tool_mode: crate::domain::ToolMode::Auto,
         status: 0,
     }
 }

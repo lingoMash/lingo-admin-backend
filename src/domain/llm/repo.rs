@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use super::conversation::{Conversation, ConversationMessage, MessageAttachment};
 use super::model::Role;
+use super::query::{ConversationPage, MessagePage};
 
 /// 附件写入参数：名称、类型与大小取自文件记录快照。
 #[derive(Debug, Clone)]
@@ -25,6 +26,32 @@ pub struct AttachmentInput {
 pub trait ConversationRepository: Send + Sync {
     /// 调用者名下的会话，按最后消息时间倒序。
     async fn list_by_user(&self, user_id: i64) -> anyhow::Result<Vec<Conversation>>;
+
+    /// 调用者名下的会话分页；默认实现返回空页，供只实现写入路径的测试替身使用。
+    async fn page_by_user(
+        &self,
+        _user_id: i64,
+        _page: i64,
+        _page_size: i64,
+    ) -> anyhow::Result<ConversationPage> {
+        Ok(ConversationPage {
+            total: 0,
+            list: Vec::new(),
+        })
+    }
+
+    /// 会话消息分页；调用方必须先校验会话归属。默认实现返回空页。
+    async fn page_messages(
+        &self,
+        _conversation_id: i64,
+        _page: i64,
+        _page_size: i64,
+    ) -> anyhow::Result<MessagePage> {
+        Ok(MessagePage {
+            total: 0,
+            list: Vec::new(),
+        })
+    }
 
     /// 按 id 读取会话，并校验归属。
     async fn find(&self, user_id: i64, id: i64) -> anyhow::Result<Option<Conversation>>;

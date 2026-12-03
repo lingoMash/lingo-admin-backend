@@ -508,7 +508,8 @@ pub async fn rebuild_folder_summary(
 
 /// 知识库检索：POST /api/v1/kb/search
 ///
-/// 关键词检索，空间可见性与等级在 SQL 内下推；无命中返回固定话术。
+/// 按 `[llm.rag].retrieval` 做关键词 / 向量 / 混合检索，空间可见性与等级在 SQL 内下推；
+/// 无命中返回固定话术。
 pub async fn search(
     State(state): State<AppState>,
     Extension(current): Extension<CurrentUser>,
@@ -520,7 +521,11 @@ pub async fn search(
         state.repos.roles.as_ref(),
         state.repos.tools.as_ref(),
     )
-    .with_embedder(state.kb_embedder.as_deref());
+    .with_embedder(state.kb_embedder.as_deref())
+    .with_retrieval(
+        state.config.llm.rag.retrieval,
+        state.config.llm.rag.min_similarity,
+    );
     let space_ids = (!req.space_ids.is_empty()).then_some(req.space_ids);
     let result = service
         .search(

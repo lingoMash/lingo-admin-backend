@@ -1,8 +1,9 @@
 {
-  "name": "kb-search-baseline-v1",
+  "name": "kb-search-baseline-v2",
   "top_k": 3,
   "min_recall": 0.8,
   "min_citation_accuracy": 0.8,
+  "min_similarity": 0.5,
   "documents": [
     {
       "title": "主板故障排查手册",
@@ -38,5 +39,11 @@
     { "query": "差旅报销", "expected_doc": "差旅报销制度" },
     { "query": "备件申请", "expected_doc": "备件申请流程" },
     { "query": "量子计算", "expected_doc": null }
+  ],
+  "semantic_cases": [
+    { "query": "电脑开不了机怎么办", "expected_doc": "主板故障排查手册" },
+    { "query": "出差住酒店能报多少", "expected_doc": "差旅报销制度" },
+    { "query": "零件不够用了该找谁", "expected_doc": "备件申请流程" },
+    { "query": "周末去哪儿玩", "expected_doc": null }
   ]
 }

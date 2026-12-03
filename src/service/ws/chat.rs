@@ -30,6 +30,7 @@ use crate::service::llm::agent::resolve_agent_for_run;
 use crate::service::llm::assembly::{RunAssembler, RunInput};
 use crate::service::llm::chat as llm_chat;
 use crate::service::llm::conversation::ConversationService;
+use crate::service::llm::quota as llm_quota;
 use crate::service::llm::runner::{RunEvent, RunSink, run};
 use crate::service::prompt::PromptRuntime;
 use crate::service::translate;
@@ -339,6 +340,12 @@ impl ChatSession {
             }
         };
 
+        // 配额在落消息与建 run 之前判定：拒绝时不产生会话、消息或运行记录
+        if let Err((code, message)) = self.check_quota(caller.dept_id).await {
+            self.fail(&request_id, code, message);
+            return;
+        }
+
         // 附件先按调用者范围校验并补全展示快照；任一附件不可见即整条拒绝
         let attachments = match self.resolve_attachments(&caller, attachments).await {
             Ok(attachments) => attachments,
@@ -575,6 +582,29 @@ impl ChatSession {
         Ok(caller)
     }
 
+    /// 起跑前配额判定：未配置上限时跳过；读取失败不阻塞主流程。
+    async fn check_quota(&self, dept_id: Option<i64>) -> Result<(), (&'static str, &'static str)> {
+        let quota = &self.state.config.llm.quota;
+        if !quota.enabled() {
+            return Ok(());
+        }
+        match self
+            .state
+            .repos
+            .runs
+            .usage_totals(self.user_id, dept_id)
+            .await
+        {
+            Ok(usage) => llm_quota::check(quota, usage)
+                .map_err(|breach| ("llm_quota_exceeded", breach.message())),
+            Err(error) => {
+                // 闸门只读失败不阻塞对话：run 落库仍会走同一数据库并暴露真实错误
+                tracing::warn!(error = %error, user_id = self.user_id, "用量配额查询失败，跳过闸门");
+                Ok(())
+            }
+        }
+    }
+
     /// 附件校验：去重、限额、范围可见性，并按文件记录补全展示快照。
     async fn resolve_attachments(
         &self,
@@ -702,6 +732,7 @@ fn summary_of(conversation: &Conversation) -> ConversationSummaryPayload {
 fn summary_of_at(conversation: &Conversation, last_message_at: i64) -> ConversationSummaryPayload {
     ConversationSummaryPayload {
         id: id_json::id_text(conversation.id),
+        title_pending: conversation.title == DEFAULT_CONVERSATION_TITLE,
         title: conversation.title.clone(),
         last_message_at,
     }

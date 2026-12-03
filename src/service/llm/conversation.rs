@@ -9,14 +9,20 @@ use std::time::Duration;
 use crate::domain::llm::{
     AttachmentInput, ChatMessage, ChatModel, ChatRequest, Conversation, ConversationMessage,
     ConversationRepository, MAX_ATTACHMENT_NAME_CHARS, MAX_TITLE_CHARS, Role, collect,
+    language_directive,
 };
 
-/// 标题总结的模型调用超时：失败保持初始标题，不阻塞会话使用。
-const TITLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 标题总结的模型调用超时：在后台任务中执行，超时失败保持初始标题，不影响回复回执。
+const TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 标题总结的系统提示。
 const TITLE_SYSTEM_PROMPT: &str = "你是会话标题生成器。根据用户与助手的首轮对话，输出一个简洁标题：\
 最多 20 个字符，只输出标题本身，不要引号、标点、前后缀或解释，使用对话的主要语言。";
+
+/// 英文界面的标题总结提示：整段用英文，避免中文提示把标题语言带偏。
+const EN_TITLE_SYSTEM_PROMPT: &str = "You are a conversation title generator. Based on the first user \
+and assistant exchange, output a concise title: at most 20 characters, only the title itself, no \
+quotes, punctuation, prefix, suffix, or explanation. Always write the title in English.";
 
 /// 会话编排：所有读写都带调用者校验。
 pub struct ConversationService<'a> {
@@ -126,19 +132,33 @@ impl<'a> ConversationService<'a> {
 }
 
 /// 用首轮问答生成会话标题；超时、空结果或调用失败都返回 None。
+///
+/// 标题属于用户可见文案：英文界面整段使用英文提示，中文界面追加简体中文约束。
 pub async fn summarize_title(
     model: &dyn ChatModel,
     user_text: &str,
     assistant_text: &str,
+    locale: Option<&str>,
 ) -> Option<String> {
+    let english = locale.is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("en"));
+    let (system, user_label, assistant_label) = if english {
+        (EN_TITLE_SYSTEM_PROMPT.to_string(), "User", "Assistant")
+    } else {
+        let mut system = TITLE_SYSTEM_PROMPT.to_string();
+        if let Some(directive) = locale.and_then(language_directive) {
+            system.push('\n');
+            system.push_str(directive);
+        }
+        (system, "用户", "助手")
+    };
     let prompt = format!(
-        "用户：{}\n助手：{}",
+        "{user_label}: {}\n{assistant_label}: {}",
         truncate_chars(user_text, 400),
         truncate_chars(assistant_text, 400)
     );
     let request = ChatRequest {
         model: None,
-        system: Some(TITLE_SYSTEM_PROMPT.to_string()),
+        system: Some(system),
         messages: vec![ChatMessage {
             role: Role::User,
             content: prompt,

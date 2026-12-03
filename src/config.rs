@@ -471,6 +471,12 @@ pub struct LlmConfig {
     pub context_token_budget: i64,
     /// 长期记忆：检索注入、显式工具与保留策略
     pub memory: LlmMemoryConfig,
+    /// 知识库预检索：自动召回 Top-K 片段注入 retrieved 段
+    pub rag: LlmRagConfig,
+    /// 语义摘要：超出预算时用模型替代抽取式摘要
+    pub summary: LlmSummaryConfig,
+    /// 链路导出：run / step 观测数据外发
+    pub export: LlmExportConfig,
     /// 文本嵌入：向量 / 混合记忆检索的前置
     pub embedding: LlmEmbeddingConfig,
     /// 队列 worker：并发上限、轮询节奏、恢复与重试
@@ -479,6 +485,8 @@ pub struct LlmConfig {
     pub observability: LlmObservabilityConfig,
     /// 提示词评测门禁：切换默认提示词时校验最近一次评测报告
     pub eval: LlmEvalConfig,
+    /// 用量配额：起跑前按自然日判定；0 表示不限
+    pub quota: LlmQuotaConfig,
 }
 
 impl Default for LlmConfig {
@@ -509,10 +517,14 @@ impl Default for LlmConfig {
             tool_concurrency: 4,
             context_token_budget: 24_000,
             memory: LlmMemoryConfig::default(),
+            rag: LlmRagConfig::default(),
+            summary: LlmSummaryConfig::default(),
+            export: LlmExportConfig::default(),
             embedding: LlmEmbeddingConfig::default(),
             worker: LlmWorkerConfig::default(),
             observability: LlmObservabilityConfig::default(),
             eval: LlmEvalConfig::default(),
+            quota: LlmQuotaConfig::default(),
         }
     }
 }
@@ -580,10 +592,23 @@ impl LlmConfig {
             anyhow::bail!("上下文 token 预算不得为负：llm.context_token_budget");
         }
         self.memory.validate()?;
+        self.rag.validate()?;
+        self.summary.validate()?;
+        self.export.validate()?;
         self.embedding.validate()?;
+        if self.memory.enabled && self.memory.retrieval.uses_vector() && !self.embedding.enabled {
+            anyhow::bail!(
+                "记忆检索方式为 vector / hybrid 时必须启用文本嵌入：llm.embedding.enabled"
+            );
+        }
+        // 知识库混合检索在无嵌入时自动降级为关键词；纯向量检索则必须启用嵌入
+        if self.rag.retrieval == RetrievalMode::Vector && !self.embedding.enabled {
+            anyhow::bail!("知识库检索方式为 vector 时必须启用文本嵌入：llm.embedding.enabled");
+        }
         self.worker.validate()?;
         self.observability.validate()?;
         self.eval.validate()?;
+        self.quota.validate()?;
         Ok(())
     }
 }
@@ -639,6 +664,47 @@ impl LlmEvalConfig {
     }
 }
 
+/// 用量配额：按自然日（Asia/Shanghai）在起跑前判定；0 表示不限。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct LlmQuotaConfig {
+    /// 单用户每日输入 + 输出 token 上限
+    pub daily_tokens_per_user: i64,
+    /// 单部门每日输入 + 输出 token 上限
+    pub daily_tokens_per_dept: i64,
+    /// 单用户每日成本上限（微元）
+    pub daily_cost_micros_per_user: i64,
+    /// 单部门每日成本上限（微元）
+    pub daily_cost_micros_per_dept: i64,
+}
+
+impl LlmQuotaConfig {
+    /// 是否配置了任一上限。
+    pub fn enabled(&self) -> bool {
+        self.daily_tokens_per_user > 0
+            || self.daily_tokens_per_dept > 0
+            || self.daily_cost_micros_per_user > 0
+            || self.daily_cost_micros_per_dept > 0
+    }
+
+    /// 启动期校验：上限不得为负。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.daily_tokens_per_user < 0 {
+            anyhow::bail!("个人每日 token 配额不得为负：llm.quota.daily_tokens_per_user");
+        }
+        if self.daily_tokens_per_dept < 0 {
+            anyhow::bail!("部门每日 token 配额不得为负：llm.quota.daily_tokens_per_dept");
+        }
+        if self.daily_cost_micros_per_user < 0 {
+            anyhow::bail!("个人每日成本配额不得为负：llm.quota.daily_cost_micros_per_user");
+        }
+        if self.daily_cost_micros_per_dept < 0 {
+            anyhow::bail!("部门每日成本配额不得为负：llm.quota.daily_cost_micros_per_dept");
+        }
+        Ok(())
+    }
+}
+
 /// 可观测性配置：默认只记长度与指纹，成本由单价换算后落库。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -683,20 +749,185 @@ impl LlmObservabilityConfig {
     }
 }
 
+/// 知识库预检索配置：起跑前自动召回 Top-K 片段注入 `retrieved` 段。
+///
+/// 关闭时模型仍可调用 `kb.search` 工具；开启后额外做一次自动检索，
+/// 权限与空间收窄复用工具授权口径，无命中或无权时静默跳过。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmRagConfig {
+    /// 是否启用自动检索注入
+    pub enabled: bool,
+    /// 检索方式：keyword 只走关键词，vector 只走向量，hybrid 两路融合
+    pub retrieval: RetrievalMode,
+    /// 向量召回的最低余弦相似度；低于该值的语义命中视为无关
+    pub min_similarity: f64,
+    /// 单次召回的片段条数
+    pub limit: i64,
+    /// 注入块的 token 上限
+    pub max_tokens: usize,
+}
+
+impl Default for LlmRagConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retrieval: RetrievalMode::Hybrid,
+            min_similarity: 0.5,
+            limit: 5,
+            max_tokens: 1200,
+        }
+    }
+}
+
+impl LlmRagConfig {
+    /// 启动期校验：相似度阈值始终生效；启用注入时条数与预算必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(0.0..=1.0).contains(&self.min_similarity) {
+            anyhow::bail!("知识库向量相似度阈值必须在 0-1 之间：llm.rag.min_similarity");
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(1..=20).contains(&self.limit) {
+            anyhow::bail!("知识库召回条数必须在 1-20 之间：llm.rag.limit");
+        }
+        if self.max_tokens == 0 {
+            anyhow::bail!("知识库注入 token 上限必须大于 0：llm.rag.max_tokens");
+        }
+        Ok(())
+    }
+}
+
+/// 链路导出方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportMode {
+    /// 不导出
+    #[default]
+    Off,
+    /// OTLP/HTTP JSON（OpenTelemetry Collector 兼容）
+    Otlp,
+    /// Langfuse ingestion API
+    Langfuse,
+}
+
+/// 链路导出配置：run / step 观测数据外发。
+///
+/// 导出是 best-effort：失败只告警，不影响 run 收尾；内容默认只发送元数据。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmExportConfig {
+    /// 导出方式
+    pub mode: ExportMode,
+    /// OTLP traces 地址或 Langfuse host（含协议与端口）
+    pub endpoint: String,
+    /// 服务名，写入 OTel resource
+    pub service_name: String,
+    /// Langfuse public key 所在环境变量名
+    pub public_key_env: String,
+    /// Langfuse secret key 所在环境变量名
+    pub secret_key_env: String,
+    /// 单次导出超时（秒）
+    pub timeout_seconds: u64,
+}
+
+impl Default for LlmExportConfig {
+    fn default() -> Self {
+        Self {
+            mode: ExportMode::Off,
+            endpoint: String::new(),
+            service_name: "lingo-admin".to_string(),
+            public_key_env: "LANGFUSE_PUBLIC_KEY".to_string(),
+            secret_key_env: "LANGFUSE_SECRET_KEY".to_string(),
+            timeout_seconds: 5,
+        }
+    }
+}
+
+impl LlmExportConfig {
+    /// 启动期校验：导出开启时地址与超时必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.mode == ExportMode::Off {
+            return Ok(());
+        }
+        if !(self.endpoint.starts_with("http://") || self.endpoint.starts_with("https://")) {
+            anyhow::bail!("链路导出地址必须以 http:// 或 https:// 开头：llm.export.endpoint");
+        }
+        if self.timeout_seconds == 0 || self.timeout_seconds > 60 {
+            anyhow::bail!("链路导出超时必须在 1-60 秒之间：llm.export.timeout_seconds");
+        }
+        if self.mode == ExportMode::Langfuse
+            && (self.public_key_env.trim().is_empty() || self.secret_key_env.trim().is_empty())
+        {
+            anyhow::bail!("Langfuse 导出的密钥环境变量名不能为空：llm.export");
+        }
+        Ok(())
+    }
+}
+
+/// 语义摘要配置：历史超出预算时用模型替代抽取式摘要。
+///
+/// 关闭时保持抽取式摘要；开启后仅当被折叠历史超过 `min_tokens` 才调用模型，
+/// 结果按会话与折叠内容缓存，调用失败自动回退抽取式。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmSummaryConfig {
+    /// 是否启用模型摘要
+    pub enabled: bool,
+    /// 摘要正文 token 上限
+    pub max_tokens: usize,
+    /// 触发模型摘要的最小历史 token
+    pub min_tokens: i64,
+}
+
+impl Default for LlmSummaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_tokens: 1000,
+            min_tokens: 400,
+        }
+    }
+}
+
+impl LlmSummaryConfig {
+    /// 启动期校验：启用时预算必须可工作。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_tokens == 0 {
+            anyhow::bail!("语义摘要 token 上限必须大于 0：llm.summary.max_tokens");
+        }
+        if self.min_tokens < 0 {
+            anyhow::bail!("语义摘要触发阈值不能为负数：llm.summary.min_tokens");
+        }
+        Ok(())
+    }
+}
+
 /// 记忆检索方式：关键词、向量与混合。
 ///
-/// 当前代码只实现关键词检索；`vector` / `hybrid` 保留配置形态，
-/// 启用会在启动期被拒绝，避免配置声称了未接入的能力。
+/// `vector` / `hybrid` 依赖 `[llm.embedding]`；未启用嵌入时启动期拒绝，
+/// 检索运行期嵌入失败则自动降级为关键词。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RetrievalMode {
     /// 关键词 + 重要度 + 时间衰减
     #[default]
     Keyword,
-    /// pgvector 语义召回（尚未实现）
+    /// pgvector 语义召回
     Vector,
-    /// 关键词与向量两路融合（尚未实现）
+    /// 关键词与向量两路 RRF 融合
     Hybrid,
+}
+
+impl RetrievalMode {
+    /// 是否需要文本嵌入（向量或混合检索）。
+    pub fn uses_vector(self) -> bool {
+        matches!(self, Self::Vector | Self::Hybrid)
+    }
 }
 
 /// 长期记忆配置：默认启用关键词检索，向量召回作为可选演进。
@@ -707,7 +938,9 @@ pub struct LlmMemoryConfig {
     pub enabled: bool,
     /// 检索方式：当前仅支持 keyword
     pub retrieval: RetrievalMode,
-    /// 每次注入模型的最大记忆条数
+    /// 起跑时注入模型的记忆条数；0 表示不自动注入，由模型按需调用 `memory.search`
+    pub start_inject: usize,
+    /// 每次注入模型的最大记忆条数；也是 `memory.search` 的硬上限
     pub max_inject: usize,
     /// 单次注入的记忆 token 上限；与条数上限共同约束
     pub max_inject_tokens: usize,
@@ -726,6 +959,7 @@ impl Default for LlmMemoryConfig {
         Self {
             enabled: true,
             retrieval: RetrievalMode::Keyword,
+            start_inject: 3,
             max_inject: 5,
             max_inject_tokens: 800,
             min_score: 0.2,
@@ -742,14 +976,14 @@ impl LlmMemoryConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.retrieval != RetrievalMode::Keyword {
-            anyhow::bail!("记忆检索方式尚未实现，当前仅支持 keyword：llm.memory.retrieval");
-        }
         if self.max_inject == 0 {
             anyhow::bail!("记忆注入条数必须大于 0：llm.memory.max_inject");
         }
         if self.max_inject > 8 {
             anyhow::bail!("记忆注入条数不得超过硬上限 8：llm.memory.max_inject");
+        }
+        if self.start_inject > self.max_inject {
+            anyhow::bail!("起跑注入条数不得超过 max_inject：llm.memory.start_inject");
         }
         if self.max_inject_tokens == 0 {
             anyhow::bail!("记忆注入 token 上限必须大于 0：llm.memory.max_inject_tokens");
@@ -1022,16 +1256,61 @@ api_key_env = "LLM_API_KEY"
     }
 
     #[test]
-    fn rejects_unimplemented_memory_retrieval() {
-        let config = llm_config("[memory]\nretrieval = \"hybrid\"");
-        let error = config.validate().unwrap_err().to_string();
-        assert!(error.contains("llm.memory.retrieval"), "{error}");
+    fn requires_embedding_for_vector_or_hybrid_retrieval() {
+        for mode in ["vector", "hybrid"] {
+            let config = llm_config(&format!("[memory]\nretrieval = \"{mode}\""));
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("llm.embedding.enabled"), "{error}");
+        }
+    }
+
+    #[test]
+    fn validates_export_endpoint_when_enabled() {
+        let invalid = llm_config("[export]\nmode = \"otlp\"\nendpoint = \"collector:4318\"");
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.export.endpoint"), "{error}");
+
+        let valid = llm_config(
+            "[export]\nmode = \"otlp\"\nendpoint = \"http://collector:4318\"\ntimeout_seconds = 5",
+        );
+        valid.validate().unwrap();
+    }
+
+    #[test]
+    fn accepts_vector_retrieval_with_embedding() {
+        let config = llm_config(
+            "[memory]\nretrieval = \"hybrid\"\n\
+             [embedding]\nenabled = true\nmodel = \"BAAI/bge-m3\"\ndimension = 1024",
+        );
+        config.validate().unwrap();
     }
 
     #[test]
     fn accepts_keyword_retrieval() {
         let config = llm_config("[memory]\nretrieval = \"keyword\"");
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn requires_embedding_for_kb_vector_retrieval() {
+        let config = llm_config("[rag]\nretrieval = \"vector\"");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.embedding.enabled"), "{error}");
+    }
+
+    #[test]
+    fn accepts_kb_hybrid_without_embedding() {
+        // 混合检索在无嵌入时降级为关键词，不阻止启动
+        llm_config("[rag]\nretrieval = \"hybrid\"")
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_kb_min_similarity_out_of_range() {
+        let config = llm_config("[rag]\nmin_similarity = 1.5");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.rag.min_similarity"), "{error}");
     }
 
     #[test]
@@ -1044,6 +1323,14 @@ api_key_env = "LLM_API_KEY"
     #[test]
     fn memory_inject_defaults_to_soft_limit() {
         assert_eq!(LlmMemoryConfig::default().max_inject, 5);
+        assert_eq!(LlmMemoryConfig::default().start_inject, 3);
+    }
+
+    #[test]
+    fn rejects_start_inject_above_max_inject() {
+        let config = llm_config("[memory]\nstart_inject = 6\nmax_inject = 5");
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("llm.memory.start_inject"), "{error}");
     }
 
     #[test]

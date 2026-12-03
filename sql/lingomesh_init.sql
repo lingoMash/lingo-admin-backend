@@ -26,6 +26,10 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
+-- 尾部追加表先于快照约束清理删除：避免重导入时外键阻塞 sys_user 主键约束
+DROP TABLE IF EXISTS public.sys_message CASCADE;
+DROP TABLE IF EXISTS public.llm_model CASCADE;
+
 ALTER TABLE IF EXISTS ONLY public.sys_user_role DROP CONSTRAINT IF EXISTS sys_user_role_user_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_user_role DROP CONSTRAINT IF EXISTS sys_user_role_role_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_user DROP CONSTRAINT IF EXISTS sys_user_post_id_fkey;
@@ -102,6 +106,7 @@ DROP INDEX IF EXISTS public.idx_llm_run_step_kind_created;
 DROP INDEX IF EXISTS public.idx_llm_run_claim;
 DROP INDEX IF EXISTS public.idx_llm_message_conversation;
 DROP INDEX IF EXISTS public.idx_llm_memory_scope;
+DROP INDEX IF EXISTS public.idx_llm_memory_source_ids;
 DROP INDEX IF EXISTS public.idx_llm_memory_expiry;
 DROP INDEX IF EXISTS public.idx_llm_memory_embedding_hnsw;
 DROP INDEX IF EXISTS public.idx_llm_conversation_user;
@@ -1569,7 +1574,8 @@ CREATE TABLE public.llm_memory (
     source character varying(16) DEFAULT 'tool'::character varying NOT NULL,
     confidence real DEFAULT 1.0 NOT NULL,
     dedupe_key text,
-    superseded_by bigint
+    superseded_by bigint,
+    source_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL
 );
 
 
@@ -1683,6 +1689,13 @@ COMMENT ON COLUMN public.llm_memory.dedupe_key IS '去重键：同作用域内�
 --
 
 COMMENT ON COLUMN public.llm_memory.superseded_by IS '被哪条新记忆替代；删除原记忆时按血缘处理';
+
+
+--
+-- Name: COLUMN llm_memory.source_ids; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_memory.source_ids IS '派生记忆所依据的原记忆 id；删除原记忆时级联失效';
 
 
 --
@@ -3250,7 +3263,12 @@ CREATE TABLE public.sys_prompt (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     post_id bigint,
-    tool_whitelist jsonb
+    tool_whitelist jsonb,
+    output_schema jsonb,
+    tool_mode character varying(16) DEFAULT 'auto'::character varying NOT NULL,
+    release_version_no integer,
+    release_baseline_version_no integer,
+    release_percent smallint DEFAULT 0 NOT NULL
 );
 
 
@@ -3322,6 +3340,20 @@ COMMENT ON COLUMN public.sys_prompt.post_id IS '绑定岗位；为空表示全�
 --
 
 COMMENT ON COLUMN public.sys_prompt.tool_whitelist IS '工具白名单数组；为空表示不限制，空数组表示无工具';
+
+-- 存量库增量补齐：输出契约（可选 JSON Schema）与工具策略
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS output_schema jsonb;
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS tool_mode character varying(16) DEFAULT 'auto'::character varying NOT NULL;
+COMMENT ON COLUMN public.sys_prompt.output_schema IS '最终回复需满足的 JSON Schema；为空表示不校验';
+COMMENT ON COLUMN public.sys_prompt.tool_mode IS '工具策略：auto=按授权暴露，none=不向模型暴露工具';
+
+-- 存量库增量补齐：灰度发布（目标版本 / 对照版本 / 比例）
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS release_version_no integer;
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS release_baseline_version_no integer;
+ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS release_percent smallint DEFAULT 0 NOT NULL;
+COMMENT ON COLUMN public.sys_prompt.release_version_no IS '灰度目标版本号；为空表示没有进行中的灰度';
+COMMENT ON COLUMN public.sys_prompt.release_baseline_version_no IS '灰度对照组版本号；与目标版本一起生效';
+COMMENT ON COLUMN public.sys_prompt.release_percent IS '灰度比例（1–99，命中目标版本的百分比）';
 
 
 --
@@ -4236,7 +4268,7 @@ COPY public.llm_agent (id, code, name, description, status, current_version_id, 
 
 COPY public.llm_agent_version (id, agent_id, version_no, prompt_version_id, tool_whitelist, kb_space_ids, model_config, status, published_by, published_at, created_by, created_at) FROM stdin;
 386025640970817536	386025640924680192	1	386025640891125760	\N	\N	{}	1	0	2026-12-01 05:28:04.822223+00	0	2026-12-01 05:28:04.811625+00
-386025641050509312	386025641025343488	1	386025640891125760	["kb.search", "memory.save"]	\N	{}	1	0	2026-12-01 05:28:04.842716+00	0	2026-12-01 05:28:04.833347+00
+386025641050509312	386025641025343488	1	386025640891125760	["kb.search", "memory.save", "memory.search"]	\N	{}	1	0	2026-12-01 05:28:04.842716+00	0	2026-12-01 05:28:04.833347+00
 \.
 
 
@@ -5524,6 +5556,13 @@ CREATE INDEX idx_llm_memory_scope ON public.llm_memory USING btree (scope_kind, 
 
 
 --
+-- Name: idx_llm_memory_source_ids; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_llm_memory_source_ids ON public.llm_memory USING gin (source_ids);
+
+
+--
 -- Name: idx_llm_message_conversation; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5758,14 +5797,14 @@ CREATE UNIQUE INDEX ux_file_uploader_hash ON public.sys_file USING btree (create
 -- Name: ux_llm_memory_source_message; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX ux_llm_memory_source_message ON public.llm_memory USING btree (source_message_id) WHERE (source_message_id IS NOT NULL);
+CREATE UNIQUE INDEX ux_llm_memory_source_message ON public.llm_memory USING btree (source_message_id) WHERE ((source_message_id IS NOT NULL) AND ((status)::text <> 'deleted'::text));
 
 
 --
 -- Name: INDEX ux_llm_memory_source_message; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON INDEX public.ux_llm_memory_source_message IS '同一来源消息仅允许一条长期记忆，由仓储冲突处理保证幂等返回';
+COMMENT ON INDEX public.ux_llm_memory_source_message IS '同一来源消息仅允许一条未删除的长期记忆；软删后可重建，由仓储冲突处理保证幂等返回';
 
 
 --
@@ -6642,6 +6681,7 @@ COPY seed_sys_tool (id, name, description, input_schema, output_schema, exposure
 384743800825843713	util.compute	确定性计算与转换工具，op 选择具体操作：time.now / time.to_millis / time.format / calc.eval / json.pointer / regex.extract / regex.replace / codec.base64_encode / codec.base64_decode / codec.url_encode / codec.url_decode / codec.hex_encode / codec.hex_decode / hash.sha256 / uuid.v4	{"type": "object", "required": ["op"], "properties": {"op": {"enum": ["time.now", "time.to_millis", "time.format", "calc.eval", "json.pointer", "regex.extract", "regex.replace", "codec.base64_encode", "codec.base64_decode", "codec.url_encode", "codec.url_decode", "codec.hex_encode", "codec.hex_decode", "hash.sha256", "uuid.v4"], "type": "string"}, "count": {"type": "integer", "maximum": 100, "minimum": 1, "description": "uuid.v4 生成数量，缺省 1"}, "input": {"type": "string", "description": "主输入：表达式、文本、JSON 或毫秒时间戳"}, "format": {"type": "string", "description": "chrono 时间格式串，缺省 %Y-%m-%d %H:%M:%S"}, "pattern": {"type": "string", "description": "正则表达式（regex.* 必填）"}, "pointer": {"type": "string", "description": "RFC 6901 JSON Pointer（json.pointer 必填）"}, "replacement": {"type": "string", "description": "正则替换内容，支持 $1 分组引用"}, "offsetMinutes": {"type": "integer", "maximum": 840, "minimum": -720, "description": "时区偏移分钟，缺省 0（UTC）"}}}	{"type": "object", "description": "结果字段随 op 变化"}	both	\N	macro	0.1.0	registered	2026-11-27 16:34:30.303921+00	2026-12-01 09:46:53.194989+00	f
 385440582459330560	finance.voucher.list	分页查询财务凭证（按调用者数据范围收窄；金额单位为元）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省不过滤"}, "category": {"enum": ["revenue", "expense"], "type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
 385440582471913472	finance.report.dept_summary	部门财务汇总（生成财务报告的首选工具）：按部门汇总指定期间的收入、费用、利润与预算执行，金额单位为元，自动按调用者数据范围收窄。每个部门行只统计该部门自身，不含下级；需要本部门及下级时不要传 deptId。	{"type": "object", "properties": {"deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"}}}	{"type": "object", "properties": {"unit": {"type": "string"}, "total": {"type": "object"}, "period": {"type": "string"}, "departments": {"type": "array", "items": {"type": "object"}}}}	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
+910000000000000022	prompt.release	提示词灰度：按版本与比例放量，支持停止、转正与一键回滚	{"type": "object", "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "action": {"type": "string", "enum": ["start", "stop", "promote", "rollback"]}, "versionNo": {"type": "integer"}, "baselineVersionNo": {"type": "integer"}, "percent": {"type": "integer", "minimum": 1, "maximum": 99}}, "required": ["id", "action"]}	\N	api	\N	macro	0.1.0	registered	2026-12-03 00:00:00+00	2026-12-03 00:00:00+00	f
 \.
 INSERT INTO public.sys_tool (id, name, description, input_schema, output_schema, exposure, route, source, version, status, created_at, updated_at, super_only)
 SELECT id, name, description, input_schema, output_schema, exposure, route, source, version, status, created_at, updated_at, super_only
@@ -6757,6 +6797,16 @@ WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptEval')
   AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.eval' AND status = 'registered')
   AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
   AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.eval' LIMIT 1));
+
+INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
+SELECT 910000000000000021, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
+       'button', 'promptRelease', '灰度发布', 11,
+       (SELECT id FROM public.sys_tool WHERE name = 'prompt.release' AND status = 'registered' LIMIT 1),
+       '{}'::jsonb, 1
+WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptRelease')
+  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.release' AND status = 'registered')
+  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
+  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.release' LIMIT 1));
 
 -- 3. 知识库菜单：目录 + 管理页 + 按钮（按钮按工具名绑定，不产生授权）
 INSERT INTO public.sys_menu (id, pid, type, name, title, path, icon, sort, meta, status)
@@ -6900,7 +6950,7 @@ FROM public.llm_agent a WHERE a.code = 'default'
 INSERT INTO public.llm_agent_version (id, agent_id, version_no, prompt_version_id, tool_whitelist, kb_space_ids, model_config, status, published_by, published_at, created_by, created_at)
 SELECT 910000000000000063, a.id, 1,
        (SELECT h.id FROM public.sys_prompt_history h JOIN public.sys_prompt p ON p.id = h.prompt_id WHERE p.code = 'default' AND h.version_no = 1 ORDER BY h.id DESC LIMIT 1),
-       '["kb.search", "memory.save"]'::jsonb, NULL, '{}'::jsonb, 1, 0, now(), 0, now()
+       '["kb.search", "memory.save", "memory.search"]'::jsonb, NULL, '{}'::jsonb, 1, 0, now(), 0, now()
 FROM public.llm_agent a WHERE a.code = 'llm-wiki'
   AND EXISTS (SELECT 1 FROM public.sys_prompt_history h JOIN public.sys_prompt p ON p.id = h.prompt_id WHERE p.code = 'default' AND h.version_no = 1)
   AND NOT EXISTS (SELECT 1 FROM public.llm_agent_version v WHERE v.agent_id = a.id AND v.version_no = 1);
@@ -6919,3 +6969,75 @@ SELECT 910000000000000070, '本地存储', 'local', 'data/files', NULL, NULL, NU
 WHERE NOT EXISTS (SELECT 1 FROM public.sys_storage WHERE name = '本地存储');
 INSERT INTO public.sys_storage_setting (id, max_upload_mb, update_by, updated_at)
 SELECT 1, 10, NULL, now() WHERE NOT EXISTS (SELECT 1 FROM public.sys_storage_setting);
+
+-- 7. 站内信持久化（M13）：推送按接收人落库，供通知中心回看与未读数统计
+CREATE TABLE IF NOT EXISTS public.sys_message (
+    id bigint NOT NULL,
+    user_id bigint NOT NULL REFERENCES public.sys_user(id) ON DELETE CASCADE,
+    sender_id bigint,
+    category smallint DEFAULT 0 NOT NULL,
+    level character varying(16) DEFAULT 'info' NOT NULL,
+    title character varying(128) NOT NULL,
+    content text NOT NULL,
+    read_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_sys_message PRIMARY KEY (id),
+    CONSTRAINT ck_sys_message_category CHECK (category IN (0, 1, 2)),
+    CONSTRAINT ck_sys_message_level CHECK (level IN ('info', 'success', 'warning', 'error'))
+);
+
+COMMENT ON TABLE public.sys_message IS '站内信：推送按接收人落库，通知中心读取并维护已读状态';
+COMMENT ON COLUMN public.sys_message.id IS '消息主键（雪花 id）';
+COMMENT ON COLUMN public.sys_message.user_id IS '接收人 id；读取与已读操作强制按本人过滤';
+COMMENT ON COLUMN public.sys_message.sender_id IS '发送人 id；系统触发时为空';
+COMMENT ON COLUMN public.sys_message.category IS '分组：0=通知，1=消息，2=待办';
+COMMENT ON COLUMN public.sys_message.level IS '级别：info / success / warning / error';
+COMMENT ON COLUMN public.sys_message.title IS '标题';
+COMMENT ON COLUMN public.sys_message.content IS '正文';
+COMMENT ON COLUMN public.sys_message.read_at IS '已读时间；空表示未读';
+COMMENT ON COLUMN public.sys_message.created_at IS '创建时间';
+
+CREATE INDEX IF NOT EXISTS idx_sys_message_user_unread
+    ON public.sys_message (user_id, read_at);
+CREATE INDEX IF NOT EXISTS idx_sys_message_user_time
+    ON public.sys_message (user_id, created_at DESC);
+
+-- 8. 模型元数据（R2/R3）：启动期加载为内存清单，按模型计价并支持降级链
+--    provider / base_url / api_key_env 留空表示沿用 config/app.toml 的 [llm] 配置
+CREATE TABLE IF NOT EXISTS public.llm_model (
+    id bigint NOT NULL,
+    name character varying(128) NOT NULL,
+    provider character varying(32) DEFAULT '' NOT NULL,
+    base_url text DEFAULT '' NOT NULL,
+    api_key_env character varying(64) DEFAULT '' NOT NULL,
+    price_input_micros bigint DEFAULT 0 NOT NULL,
+    price_output_micros bigint DEFAULT 0 NOT NULL,
+    fallback_order integer DEFAULT 0 NOT NULL,
+    status smallint DEFAULT 1 NOT NULL,
+    remark text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_llm_model PRIMARY KEY (id),
+    CONSTRAINT uk_llm_model_name UNIQUE (name),
+    CONSTRAINT ck_llm_model_status CHECK (status IN (0, 1)),
+    CONSTRAINT ck_llm_model_price CHECK (price_input_micros >= 0 AND price_output_micros >= 0)
+);
+
+COMMENT ON TABLE public.llm_model IS '模型元数据：启动期加载为内存清单，按模型单价计费并供多模型路由降级';
+COMMENT ON COLUMN public.llm_model.id IS '主键（雪花 id）';
+COMMENT ON COLUMN public.llm_model.name IS '模型名，作为路由键；须与请求或默认模型一致';
+COMMENT ON COLUMN public.llm_model.provider IS '提供方标识；空表示沿用 [llm].provider';
+COMMENT ON COLUMN public.llm_model.base_url IS '自定义端点；空表示沿用 [llm].base_url';
+COMMENT ON COLUMN public.llm_model.api_key_env IS 'API Key 环境变量名；空表示沿用 [llm].api_key_env';
+COMMENT ON COLUMN public.llm_model.price_input_micros IS '输入单价：每百万 token 的微元数';
+COMMENT ON COLUMN public.llm_model.price_output_micros IS '输出单价：每百万 token 的微元数';
+COMMENT ON COLUMN public.llm_model.fallback_order IS '降级顺序：数值小的优先，相同时按名称排序';
+COMMENT ON COLUMN public.llm_model.status IS '启用状态：1=启用，0=停用；停用模型不参与路由';
+
+-- 默认模型种子：与 config/app.toml 的 [llm].model 保持一致；提供方与端点沿用配置
+INSERT INTO public.llm_model
+    (id, name, provider, base_url, api_key_env,
+     price_input_micros, price_output_micros, fallback_order, status, remark, created_at, updated_at)
+SELECT 910000000000000080, 'Qwen/Qwen3.8-27B', '', '', '',
+       500000, 2000000, 0, 1, '默认模型：提供方与端点沿用 [llm] 配置', now(), now()
+WHERE NOT EXISTS (SELECT 1 FROM public.llm_model WHERE name = 'Qwen/Qwen3.8-27B');

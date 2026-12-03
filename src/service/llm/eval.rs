@@ -404,6 +404,9 @@ async fn run_tasks(
             sink: sink.clone(),
             bridge: enable_tools.then(|| tool_port.clone() as Arc<dyn ToolPort>),
             memory,
+            knowledge: None,
+            summarizer: None,
+            exporter: None,
             context_token_budget: llm.context_token_budget,
             tool_result_max_tokens: llm.tool_result_max_tokens,
             tool_result_total_tokens: llm.tool_result_total_tokens,
@@ -418,12 +421,17 @@ async fn run_tasks(
             timeout: Duration::from_secs(llm.timeout_seconds.max(1)),
             // 评测对象就是待发布提示词：system / user 都按线上链路注入
             system_prompt,
+            output_contract: crate::domain::OutputContract {
+                schema: prompt.output_schema.clone(),
+                tool_mode: prompt.tool_mode,
+            },
             locale: None,
             user_prompt: prompt.user.clone(),
             prompt_version: prompt.version_id,
             working_state_enabled: llm.working_state_enabled,
             last_error: None,
             model_name: None,
+            catalog: None,
             temperature: llm.temperature,
             max_tokens: llm.max_tokens,
             trace_id: None,
@@ -858,6 +866,8 @@ async fn post_scenarios_baseline() {
             user,
             post_id: prompt.post_id,
             tool_whitelist: prompt.tool_whitelist.clone(),
+            output_schema: prompt.output_schema.clone(),
+            tool_mode: prompt.tool_mode,
         };
         let system_chars = rendered.system.chars().count();
 
@@ -1013,7 +1023,7 @@ fn write_finance_report(summary: &FinanceReportSummary) -> anyhow::Result<String
 /// 财务报告生成评测：岗位提示词 + 真实财务工具 + 真实数据范围。
 ///
 /// 运行前提：
-/// 1. 已执行 `backend/sql/finance_module.sql`（财务种子数据与角色授权）；
+/// 1. 已执行 `backend/sql/lingomesh_init.sql`（含财务种子数据与角色授权）；
 /// 2. 已运行 `script/import_post_agents.py --scenarios backend/eval/finance_scenarios.json`；
 /// 3. `backend/.env` 配置了 `LLM_API_KEY`，且 `DATABASE_URL` 指向开发库。
 ///
@@ -1061,7 +1071,7 @@ async fn finance_report_baseline() {
     let ids = crate::infra::db::test_db::snowflake();
     let store = Arc::new(PgStore::new(pool.clone(), ids.clone()));
 
-    // 幂等对账：确保 finance.* 已登记（授权仍由 finance_module.sql 显式写入）
+    // 幂等对账：确保 finance.* 已登记（授权仍由 lingomesh_init.sql 显式写入）
     let system = SystemChannel::new(pool.clone(), ids.clone());
     system
         .reconcile_tools(&crate::service::tool_catalog::catalog())
@@ -1079,6 +1089,7 @@ async fn finance_report_baseline() {
         logs: store.clone(),
         files: store.clone(),
         file_refs: store.clone(),
+        messages: store.clone(),
         storages: store.clone(),
         configs: store.clone(),
         finance: store.clone(),
@@ -1088,6 +1099,7 @@ async fn finance_report_baseline() {
         prompts: store.clone(),
         knowledge: store.clone(),
         agents: store.clone(),
+        llm_models: store.clone(),
     });
     let cache: Arc<Cache> = Arc::new(Cache::Memory(MemoryCache::new()));
     let storage_policy = Arc::new(StoragePolicy {
@@ -1117,7 +1129,7 @@ async fn finance_report_baseline() {
         .await
         .unwrap_or_else(|error| {
             panic!(
-                "财务评测用户 {} 不存在（请先执行 finance_module.sql）: {error}",
+                "财务评测用户 {} 不存在（请先执行 lingomesh_init.sql）: {error}",
                 case.user_name
             )
         });
@@ -1175,6 +1187,8 @@ async fn finance_report_baseline() {
             user: user_prompt,
             post_id: prompt.post_id,
             tool_whitelist: prompt.tool_whitelist.clone(),
+            output_schema: prompt.output_schema.clone(),
+            tool_mode: prompt.tool_mode,
         };
 
         let bridge = ToolBridge::new(
@@ -1211,6 +1225,9 @@ async fn finance_report_baseline() {
             sink: sink.clone(),
             bridge: Some(Arc::new(bridge) as Arc<dyn ToolPort>),
             memory: None,
+            knowledge: None,
+            summarizer: None,
+            exporter: None,
             context_token_budget: llm.context_token_budget,
             tool_result_max_tokens: llm.tool_result_max_tokens,
             tool_result_total_tokens: llm.tool_result_total_tokens,
@@ -1224,12 +1241,17 @@ async fn finance_report_baseline() {
             },
             timeout: Duration::from_secs(llm.timeout_seconds.max(1)),
             system_prompt: rendered.system,
+            output_contract: crate::domain::OutputContract {
+                schema: rendered.output_schema.clone(),
+                tool_mode: rendered.tool_mode,
+            },
             locale: None,
             user_prompt: rendered.user,
             prompt_version: rendered.version_id,
             working_state_enabled: llm.working_state_enabled,
             last_error: None,
             model_name: None,
+            catalog: None,
             temperature: llm.temperature,
             max_tokens: llm.max_tokens,
             trace_id: None,

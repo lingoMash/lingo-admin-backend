@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use crate::config::RetrievalMode;
 use crate::domain::llm::estimate_text_tokens;
 use crate::domain::{
     KbEmbedder, KbFolder, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbVectorQuery,
@@ -76,6 +77,10 @@ pub struct KnowledgeSearchService<'a> {
     tools: &'a dyn ToolRepository,
     /// 文本嵌入；None 时只做关键词检索
     embedder: Option<&'a dyn KbEmbedder>,
+    /// 检索方式：keyword / vector / hybrid
+    retrieval: RetrievalMode,
+    /// 向量召回的最低余弦相似度
+    min_similarity: f64,
 }
 
 impl<'a> KnowledgeSearchService<'a> {
@@ -90,20 +95,27 @@ impl<'a> KnowledgeSearchService<'a> {
             roles,
             tools,
             embedder: None,
+            retrieval: RetrievalMode::Hybrid,
+            min_similarity: 0.5,
         }
     }
 
-    /// 注入文本嵌入：启用后关键词与向量混合召回。
+    /// 注入文本嵌入：启用后按检索方式参与向量召回。
     pub fn with_embedder(mut self, embedder: Option<&'a dyn KbEmbedder>) -> Self {
         self.embedder = embedder;
         self
     }
 
-    /// 向量召回的最低相似度：未启用嵌入时向量结果为空，不设限。
+    /// 注入检索方式与向量相似度阈值。
+    pub fn with_retrieval(mut self, retrieval: RetrievalMode, min_similarity: f64) -> Self {
+        self.retrieval = retrieval;
+        self.min_similarity = min_similarity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// 向量召回的最低相似度；未启用嵌入时向量结果为空，不设限。
     fn vector_min_similarity(&self) -> f64 {
-        self.embedder
-            .map(|embedder| embedder.min_similarity())
-            .unwrap_or(0.0)
+        self.min_similarity
     }
 
     /// 执行检索：工具授权 → 分词 → SQL 过滤 → 引用与日志。
@@ -141,25 +153,38 @@ impl<'a> KnowledgeSearchService<'a> {
 
         let access = build_kb_access(self.roles, caller).await?;
         let started = Instant::now();
-        let escaped: Vec<String> = terms.iter().map(|term| escape_like(term)).collect();
-        let keyword_hits = self
-            .knowledge
-            .search_chunks(
-                &access,
-                &KbSearchQuery {
-                    terms: escaped,
-                    space_ids: space_ids.clone(),
-                    limit,
-                },
-            )
-            .await?;
-        let vector_hits = self.vector_hits(&access, query, &space_ids, limit).await;
-        let hits = merge_hits(
-            keyword_hits,
-            vector_hits,
-            limit,
-            self.vector_min_similarity(),
-        );
+        let keyword_hits = if self.retrieval == RetrievalMode::Vector {
+            Vec::new()
+        } else {
+            let escaped: Vec<String> = terms.iter().map(|term| escape_like(term)).collect();
+            self.knowledge
+                .search_chunks(
+                    &access,
+                    &KbSearchQuery {
+                        terms: escaped,
+                        space_ids: space_ids.clone(),
+                        limit,
+                    },
+                )
+                .await?
+        };
+        let vector_hits = if self.retrieval == RetrievalMode::Keyword {
+            Vec::new()
+        } else {
+            self.vector_hits(&access, query, &space_ids, limit).await
+        };
+        let hits = match self.retrieval {
+            RetrievalMode::Keyword => keyword_hits,
+            RetrievalMode::Vector => {
+                vector_only_hits(vector_hits, limit, self.vector_min_similarity())
+            }
+            RetrievalMode::Hybrid => merge_hits(
+                keyword_hits,
+                vector_hits,
+                limit,
+                self.vector_min_similarity(),
+            ),
+        };
         let citations = self.build_citations(&hits, &terms).await?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
 
@@ -283,6 +308,21 @@ impl<'a> KnowledgeSearchService<'a> {
 
 /// 向量相似度折算为关键词分的权重：语义命中可进入结果，但精确词命中优先。
 const VECTOR_SCORE_WEIGHT: f64 = 4.0;
+
+/// 纯向量检索：过滤低于相似度阈值的命中，按相似度倒序取前 `limit` 条。
+fn vector_only_hits(
+    mut vector: Vec<KbSearchHit>,
+    limit: i64,
+    min_similarity: f64,
+) -> Vec<KbSearchHit> {
+    vector.retain(|hit| hit.similarity.clamp(0.0, 1.0) >= min_similarity);
+    for hit in &mut vector {
+        hit.score = hit.similarity.clamp(0.0, 1.0);
+    }
+    vector.sort_by(|left, right| right.score.total_cmp(&left.score));
+    vector.truncate(usize::try_from(limit.max(1)).unwrap_or(usize::MAX));
+    vector
+}
 
 /// 合并关键词与向量召回：按 `chunk_id` 去重，得分相加后取前 `limit` 条。
 ///
@@ -585,6 +625,19 @@ mod tests {
     }
 
     #[test]
+    fn vector_only_ranks_by_similarity_and_filters_low_scores() {
+        let hits = vector_only_hits(
+            vec![hit(1, 0.0, 0.4), hit(2, 0.0, 0.9), hit(3, 0.0, 0.7)],
+            2,
+            0.5,
+        );
+        assert_eq!(hits.len(), 2, "低于阈值的命中被过滤并按上限截断");
+        assert_eq!(hits[0].chunk_id, 2, "按相似度倒序");
+        assert!((hits[0].score - 0.9).abs() < 1e-6);
+        assert_eq!(hits[1].chunk_id, 3);
+    }
+
+    #[test]
     fn snippet_centers_on_first_hit() {
         let content = format!("{}主板维修{}", "前".repeat(300), "后".repeat(300));
         let snippet = make_snippet(&content, &["主板".to_string()], 60);
@@ -689,10 +742,12 @@ mod tests {
 #[cfg(test)]
 mod pg_tests {
     use super::*;
+    use crate::config::AppConfig;
     use crate::domain::{
         KbChunkDraft, KbDocumentDraft, KbFolderDraft, KbSpaceDraft, KbSpaceType, ScopeCondition,
     };
     use crate::infra::db::{PgStore, test_db};
+    use crate::infra::llm::OpenAiEmbedder;
     use crate::utils::id::Snowflake;
 
     const TOOLS: &[&str] = &[
@@ -744,6 +799,7 @@ mod pg_tests {
         dept_id
     }
 
+    /// 写入评测文档：`embedder` 存在时先算向量，失败返回 `None` 由调用方降级为关键词。
     async fn seed_document(
         store: &PgStore,
         space_id: i64,
@@ -751,7 +807,41 @@ mod pg_tests {
         title: &str,
         chunks: &[&str],
         operator: i64,
-    ) -> i64 {
+        embedder: Option<&dyn KbEmbedder>,
+    ) -> Option<i64> {
+        let (vectors, embedding_model, embedding_dimension) = match embedder {
+            Some(embedder) => {
+                let texts: Vec<String> = chunks.iter().map(|chunk| (*chunk).to_string()).collect();
+                let vectors = match embedder.embed(&texts).await {
+                    Ok(vectors) if vectors.len() == chunks.len() => vectors,
+                    Ok(vectors) => {
+                        tracing::warn!(
+                            expected = chunks.len(),
+                            actual = vectors.len(),
+                            "评测文档嵌入条数异常，降级为关键词写入"
+                        );
+                        return None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "评测文档嵌入失败，降级为关键词写入");
+                        return None;
+                    }
+                };
+                let dimension = match i32::try_from(embedder.dimension()) {
+                    Ok(dimension) => dimension,
+                    Err(_) => {
+                        tracing::warn!("嵌入维度超出 i32 范围，降级为关键词写入");
+                        return None;
+                    }
+                };
+                (
+                    Some(vectors),
+                    Some(embedder.model().to_string()),
+                    Some(dimension),
+                )
+            }
+            None => (None, None, None),
+        };
         let document = store
             .create_document(
                 space_id,
@@ -770,13 +860,16 @@ mod pg_tests {
         let drafts: Vec<KbChunkDraft> = chunks
             .iter()
             .enumerate()
-            .map(|(index, content)| KbChunkDraft {
-                seq: i32::try_from(index + 1).unwrap_or(i32::MAX),
-                content: content.to_string(),
-                token_count: i32::try_from(estimate_text_tokens(content)).unwrap_or(i32::MAX),
-                embedding: None,
-                embedding_model: None,
-                embedding_dimension: None,
+            .map(|(index, content)| {
+                let embedding = vectors.as_ref().map(|vectors| vectors[index].clone());
+                KbChunkDraft {
+                    seq: i32::try_from(index + 1).unwrap_or(i32::MAX),
+                    content: content.to_string(),
+                    token_count: i32::try_from(estimate_text_tokens(content)).unwrap_or(i32::MAX),
+                    embedding_model: embedding.as_ref().and_then(|_| embedding_model.clone()),
+                    embedding_dimension: embedding.as_ref().and_then(|_| embedding_dimension),
+                    embedding,
+                }
             })
             .collect();
         store
@@ -787,7 +880,7 @@ mod pg_tests {
             .set_document_indexed(document.id, None, drafts.len() as i32)
             .await
             .unwrap();
-        document.id
+        Some(document.id)
     }
 
     #[tokio::test]
@@ -867,8 +960,10 @@ mod pg_tests {
                 "电源模块检测清单与更换判定。",
             ],
             user_id,
+            None,
         )
-        .await;
+        .await
+        .expect("关键词模式写入评测文档失败");
         let expense_doc = seed_document(
             &store,
             company.id,
@@ -876,8 +971,10 @@ mod pg_tests {
             "公司报销制度",
             &["差旅报销需要发票与审批单，额度按职级执行。"],
             user_id,
+            None,
         )
-        .await;
+        .await
+        .expect("关键词模式写入评测文档失败");
 
         // 他人个人空间：即使内容匹配也必须在 SQL 内被过滤
         let personal = store
@@ -911,8 +1008,10 @@ mod pg_tests {
             "秘密主板资料",
             &["主板机密：禁止外传。"],
             other_id,
+            None,
         )
-        .await;
+        .await
+        .expect("关键词模式写入评测文档失败");
 
         let service = KnowledgeSearchService::new(&store, &store, &store);
         let repair = service
@@ -1027,58 +1126,230 @@ mod pg_tests {
         assert!(store.delete_space(personal.id, other_id).await.unwrap());
     }
 
+    #[derive(serde::Deserialize)]
+    struct GoldenDocument {
+        title: String,
+        chunks: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct GoldenCase {
+        query: String,
+        expected_doc: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Golden {
+        name: String,
+        top_k: i64,
+        min_recall: f64,
+        min_citation_accuracy: f64,
+        #[serde(default)]
+        min_similarity: Option<f64>,
+        documents: Vec<GoldenDocument>,
+        #[serde(default)]
+        cases: Vec<GoldenCase>,
+        #[serde(default)]
+        semantic_cases: Vec<GoldenCase>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CaseResult {
+        query: String,
+        expected: Option<String>,
+        top_title: Option<String>,
+        hit: bool,
+        citations: usize,
+        no_answer: bool,
+        latency_ms: i64,
+    }
+
+    /// 单个检索模式的指标。
+    struct ModeMetrics {
+        recall: f64,
+        citation_accuracy: f64,
+        no_answer_accuracy: f64,
+        p95_latency_ms: i64,
+        total_cases: usize,
+        cases: Vec<CaseResult>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct ModeReport {
+        mode: String,
+        recall: f64,
+        citation_accuracy: f64,
+        no_answer_accuracy: f64,
+        p95_latency_ms: i64,
+        total_cases: usize,
+        passed: bool,
+        cases: Vec<CaseResult>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Report {
+        name: String,
+        recall: f64,
+        citation_accuracy: f64,
+        no_answer_accuracy: f64,
+        p95_latency_ms: i64,
+        total_cases: usize,
+        passed: bool,
+        generated_at: String,
+        embedding_enabled: bool,
+        min_similarity: f64,
+        recommended_default: String,
+        recommendation_reason: String,
+        modes: Vec<ModeReport>,
+        cases: Vec<CaseResult>,
+    }
+
+    /// 比率：分母为 0 时视为 100%，与既有基线口径一致。
+    fn ratio(hits: usize, total: usize) -> f64 {
+        if total == 0 {
+            1.0
+        } else {
+            hits as f64 / total as f64
+        }
+    }
+
+    /// 模式标识：与配置枚举一致的小写写法。
+    fn mode_label(mode: RetrievalMode) -> &'static str {
+        match mode {
+            RetrievalMode::Keyword => "keyword",
+            RetrievalMode::Vector => "vector",
+            RetrievalMode::Hybrid => "hybrid",
+        }
+    }
+
+    /// 跑一组用例并汇总指标。
+    async fn evaluate_cases(
+        service: &KnowledgeSearchService<'_>,
+        caller: &CallerContext,
+        space_id: i64,
+        cases: &[&GoldenCase],
+        top_k: i64,
+        doc_ids: &HashMap<String, i64>,
+    ) -> ModeMetrics {
+        let mut recall_hits = 0usize;
+        let mut citation_hits = 0usize;
+        let mut expected_cases = 0usize;
+        let mut no_answer_hits = 0usize;
+        let mut no_answer_cases = 0usize;
+        let mut latencies = Vec::new();
+        let mut results = Vec::new();
+
+        for case in cases {
+            // 限定评测空间：避免其它用例或开发库数据影响黄金集结果
+            let result = service
+                .search(
+                    caller,
+                    &case.query,
+                    Some(vec![space_id]),
+                    top_k,
+                    None,
+                    "kb.ask",
+                )
+                .await
+                .unwrap();
+            latencies.push(result.elapsed_ms);
+            let top_title = result.citations.first().map(|item| item.title.clone());
+            let hit = match &case.expected_doc {
+                Some(title) => {
+                    expected_cases += 1;
+                    let expected_id = doc_ids.get(title).copied();
+                    let matched = expected_id
+                        .is_some_and(|id| result.citations.iter().any(|item| item.doc_id == id));
+                    if matched {
+                        recall_hits += 1;
+                    }
+                    if top_title.as_deref() == Some(title.as_str()) {
+                        citation_hits += 1;
+                    }
+                    matched
+                }
+                None => {
+                    no_answer_cases += 1;
+                    if result.no_answer {
+                        no_answer_hits += 1;
+                    }
+                    result.no_answer
+                }
+            };
+            results.push(CaseResult {
+                query: case.query.clone(),
+                expected: case.expected_doc.clone(),
+                top_title,
+                hit,
+                citations: result.citations.len(),
+                no_answer: result.no_answer,
+                latency_ms: result.elapsed_ms,
+            });
+        }
+
+        latencies.sort_unstable();
+        let p95_index = (latencies.len() * 95 / 100).min(latencies.len().saturating_sub(1));
+        ModeMetrics {
+            recall: ratio(recall_hits, expected_cases),
+            citation_accuracy: ratio(citation_hits, expected_cases),
+            no_answer_accuracy: ratio(no_answer_hits, no_answer_cases),
+            p95_latency_ms: latencies.get(p95_index).copied().unwrap_or(0),
+            total_cases: cases.len(),
+            cases: results,
+        }
+    }
+
+    /// 在达标模式里选引用准确率最高、同分看召回与延迟的模式；无达标则回退关键词。
+    fn recommend_mode(
+        modes: &[ModeReport],
+        min_recall: f64,
+        min_citation: f64,
+    ) -> (String, String) {
+        let mut eligible: Vec<&ModeReport> = modes
+            .iter()
+            .filter(|report| {
+                report.recall >= min_recall
+                    && report.citation_accuracy >= min_citation
+                    && report.no_answer_accuracy >= 1.0
+            })
+            .collect();
+        if eligible.is_empty() {
+            return (
+                "keyword".to_string(),
+                format!(
+                    "没有模式满足阈值（召回≥{min_recall:.2}、引用准确率≥{min_citation:.2}、无答案=1.0），保留 keyword"
+                ),
+            );
+        }
+        eligible.sort_by(|left, right| {
+            right
+                .citation_accuracy
+                .total_cmp(&left.citation_accuracy)
+                .then_with(|| right.recall.total_cmp(&left.recall))
+                .then_with(|| right.no_answer_accuracy.total_cmp(&left.no_answer_accuracy))
+                .then_with(|| left.p95_latency_ms.cmp(&right.p95_latency_ms))
+        });
+        let best = eligible[0];
+        (
+            best.mode.clone(),
+            format!(
+                "按引用准确率、召回率、无答案正确率与延迟排序，{} 最优（recall={:.3}，citation={:.3}，no_answer={:.3}，p95={}ms）",
+                best.mode,
+                best.recall,
+                best.citation_accuracy,
+                best.no_answer_accuracy,
+                best.p95_latency_ms
+            ),
+        )
+    }
+
     /// 黄金集评测：召回率、引用准确率、无答案正确率与 P95 延迟。
     ///
-    /// 需要真实数据库；报告写入 `eval/reports`，可重复运行。
+    /// 有可用嵌入时对比 keyword / vector / hybrid 并给出推荐默认；
+    /// 嵌入不可用时只评测关键词，避免外部依赖阻断评测。
     #[tokio::test]
     #[ignore = "知识库评测基线：cargo test kb_search_baseline -- --ignored --nocapture"]
     async fn kb_search_baseline() {
-        #[derive(serde::Deserialize)]
-        struct GoldenDocument {
-            title: String,
-            chunks: Vec<String>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct GoldenCase {
-            query: String,
-            expected_doc: Option<String>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct Golden {
-            name: String,
-            top_k: i64,
-            min_recall: f64,
-            min_citation_accuracy: f64,
-            documents: Vec<GoldenDocument>,
-            cases: Vec<GoldenCase>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct CaseResult {
-            query: String,
-            expected: Option<String>,
-            top_title: Option<String>,
-            hit: bool,
-            citations: usize,
-            no_answer: bool,
-            latency_ms: i64,
-        }
-
-        #[derive(serde::Serialize)]
-        struct Report {
-            name: String,
-            recall: f64,
-            citation_accuracy: f64,
-            no_answer_accuracy: f64,
-            p95_latency_ms: i64,
-            total_cases: usize,
-            passed: bool,
-            generated_at: String,
-            cases: Vec<CaseResult>,
-        }
-
         let golden: Golden =
             serde_json::from_str(include_str!("../../eval/kb_golden.json")).unwrap();
         let Some(pool) = test_db::connect().await else {
@@ -1123,109 +1394,184 @@ mod pg_tests {
             )
             .await
             .unwrap();
+        // 嵌入：配置启用且接口可用才参与模式对比，任何失败都降级为关键词。
+        dotenvy::dotenv().ok();
+        let config = AppConfig::load(None).ok();
+        let mut embedder: Option<OpenAiEmbedder> = config.as_ref().and_then(|config| {
+            if !config.llm.embedding.enabled {
+                println!("[kb-eval] llm.embedding.enabled=false，仅评测关键词模式");
+                return None;
+            }
+            match OpenAiEmbedder::from_config(config) {
+                Ok(embedder) => Some(embedder),
+                Err(error) => {
+                    println!("[kb-eval] 嵌入客户端构造失败，仅评测关键词模式：{error}");
+                    None
+                }
+            }
+        });
+        let probe = match embedder.as_ref() {
+            Some(active) => active
+                .embed(&["知识库检索评测探测".to_string()])
+                .await
+                .err(),
+            None => None,
+        };
+        if let Some(error) = probe {
+            println!("[kb-eval] 嵌入接口不可用，仅评测关键词模式：{error}");
+            embedder = None;
+        }
+        let min_similarity = golden
+            .min_similarity
+            .or_else(|| config.as_ref().map(|config| config.llm.rag.min_similarity))
+            .unwrap_or(0.5);
+
         let mut doc_ids = HashMap::new();
+        let mut vector_enabled = embedder.is_some();
         for document in &golden.documents {
             let chunks: Vec<&str> = document.chunks.iter().map(String::as_str).collect();
-            let doc_id = seed_document(
+            let active = if vector_enabled {
+                embedder.as_ref().map(|item| item as &dyn KbEmbedder)
+            } else {
+                None
+            };
+            let seeded = seed_document(
                 &store,
                 space.id,
                 folder.id,
                 &document.title,
                 &chunks,
                 user_id,
+                active,
             )
             .await;
-            doc_ids.insert(document.title.clone(), doc_id);
-        }
-
-        let service = KnowledgeSearchService::new(&store, &store, &store);
-        let mut recall_hits = 0usize;
-        let mut citation_hits = 0usize;
-        let mut expected_cases = 0usize;
-        let mut no_answer_hits = 0usize;
-        let mut no_answer_cases = 0usize;
-        let mut latencies = Vec::new();
-        let mut results = Vec::new();
-
-        for case in &golden.cases {
-            // 限定评测空间：避免其它用例或开发库数据影响黄金集结果
-            let result = service
-                .search(
-                    &caller,
-                    &case.query,
-                    Some(vec![space.id]),
-                    golden.top_k,
-                    None,
-                    "kb.ask",
-                )
-                .await
-                .unwrap();
-            latencies.push(result.elapsed_ms);
-            let top_title = result.citations.first().map(|item| item.title.clone());
-            let hit = match &case.expected_doc {
-                Some(title) => {
-                    expected_cases += 1;
-                    let expected_id = doc_ids.get(title).copied();
-                    let matched = expected_id
-                        .is_some_and(|id| result.citations.iter().any(|item| item.doc_id == id));
-                    if matched {
-                        recall_hits += 1;
-                    }
-                    if top_title.as_deref() == Some(title.as_str()) {
-                        citation_hits += 1;
-                    }
-                    matched
+            match seeded {
+                Some(doc_id) => {
+                    doc_ids.insert(document.title.clone(), doc_id);
                 }
                 None => {
-                    no_answer_cases += 1;
-                    if result.no_answer {
-                        no_answer_hits += 1;
-                    }
-                    result.no_answer
+                    vector_enabled = false;
+                    println!(
+                        "[kb-eval] 文档「{}」嵌入失败，后续按关键词写入并跳过向量模式",
+                        document.title
+                    );
+                    let doc_id = seed_document(
+                        &store,
+                        space.id,
+                        folder.id,
+                        &document.title,
+                        &chunks,
+                        user_id,
+                        None,
+                    )
+                    .await
+                    .expect("关键词模式写入评测文档失败");
+                    doc_ids.insert(document.title.clone(), doc_id);
                 }
-            };
-            results.push(CaseResult {
-                query: case.query.clone(),
-                expected: case.expected_doc.clone(),
-                top_title,
-                hit,
-                citations: result.citations.len(),
-                no_answer: result.no_answer,
-                latency_ms: result.elapsed_ms,
+            }
+        }
+        if !vector_enabled {
+            embedder = None;
+        }
+
+        let embedder_port = if vector_enabled {
+            embedder.as_ref().map(|item| item as &dyn KbEmbedder)
+        } else {
+            None
+        };
+        let keyword_service = KnowledgeSearchService::new(&store, &store, &store)
+            .with_retrieval(RetrievalMode::Keyword, min_similarity);
+        let exact_cases: Vec<&GoldenCase> = golden.cases.iter().collect();
+        let baseline = evaluate_cases(
+            &keyword_service,
+            &caller,
+            space.id,
+            &exact_cases,
+            golden.top_k,
+            &doc_ids,
+        )
+        .await;
+        let baseline_passed = baseline.recall >= golden.min_recall
+            && baseline.citation_accuracy >= golden.min_citation_accuracy
+            && baseline.no_answer_accuracy >= 1.0;
+
+        let mut modes = vec![RetrievalMode::Keyword];
+        if vector_enabled {
+            modes.push(RetrievalMode::Vector);
+            modes.push(RetrievalMode::Hybrid);
+        }
+        let mut comparison_cases: Vec<&GoldenCase> = golden.cases.iter().collect();
+        if vector_enabled {
+            comparison_cases.extend(golden.semantic_cases.iter());
+        }
+
+        let mut mode_reports = Vec::new();
+        for mode in &modes {
+            let service = KnowledgeSearchService::new(&store, &store, &store)
+                .with_embedder(if mode.uses_vector() {
+                    embedder_port
+                } else {
+                    None
+                })
+                .with_retrieval(*mode, min_similarity);
+            let metrics = evaluate_cases(
+                &service,
+                &caller,
+                space.id,
+                &comparison_cases,
+                golden.top_k,
+                &doc_ids,
+            )
+            .await;
+            let passed = metrics.recall >= golden.min_recall
+                && metrics.citation_accuracy >= golden.min_citation_accuracy
+                && metrics.no_answer_accuracy >= 1.0;
+            mode_reports.push(ModeReport {
+                mode: mode_label(*mode).to_string(),
+                recall: metrics.recall,
+                citation_accuracy: metrics.citation_accuracy,
+                no_answer_accuracy: metrics.no_answer_accuracy,
+                p95_latency_ms: metrics.p95_latency_ms,
+                total_cases: metrics.total_cases,
+                passed,
+                cases: metrics.cases,
             });
         }
 
-        let recall = if expected_cases == 0 {
-            1.0
+        let (recommended_default, recommendation_reason) = if vector_enabled {
+            recommend_mode(
+                &mode_reports,
+                golden.min_recall,
+                golden.min_citation_accuracy,
+            )
         } else {
-            recall_hits as f64 / expected_cases as f64
+            (
+                "keyword".to_string(),
+                "未启用嵌入，vector/hybrid 不可用，保留 keyword".to_string(),
+            )
         };
-        let citation_accuracy = if expected_cases == 0 {
-            1.0
-        } else {
-            citation_hits as f64 / expected_cases as f64
-        };
-        let no_answer_accuracy = if no_answer_cases == 0 {
-            1.0
-        } else {
-            no_answer_hits as f64 / no_answer_cases as f64
-        };
-        latencies.sort_unstable();
-        let p95_index = (latencies.len() * 95 / 100).min(latencies.len().saturating_sub(1));
-        let p95_latency_ms = latencies.get(p95_index).copied().unwrap_or(0);
-        let passed = recall >= golden.min_recall
-            && citation_accuracy >= golden.min_citation_accuracy
-            && no_answer_accuracy >= 1.0;
+        let recommended_passed = mode_reports
+            .iter()
+            .find(|item| item.mode == recommended_default)
+            .map(|item| item.passed)
+            .unwrap_or(false);
+        let passed = baseline_passed && (!vector_enabled || recommended_passed);
+
         let report = Report {
-            name: golden.name,
-            recall,
-            citation_accuracy,
-            no_answer_accuracy,
-            p95_latency_ms,
-            total_cases: golden.cases.len(),
+            name: golden.name.clone(),
+            recall: baseline.recall,
+            citation_accuracy: baseline.citation_accuracy,
+            no_answer_accuracy: baseline.no_answer_accuracy,
+            p95_latency_ms: baseline.p95_latency_ms,
+            total_cases: baseline.total_cases,
             passed,
             generated_at: chrono::Utc::now().to_rfc3339(),
-            cases: results,
+            embedding_enabled: vector_enabled,
+            min_similarity,
+            recommended_default,
+            recommendation_reason,
+            modes: mode_reports,
+            cases: baseline.cases,
         };
 
         let dir = std::path::Path::new("eval/reports");
@@ -1235,18 +1581,52 @@ mod pg_tests {
         std::fs::write(dir.join(format!("kb-baseline-{stamp}.json")), &body).unwrap();
         std::fs::write(dir.join("kb-baseline-latest.json"), &body).unwrap();
         println!(
-            "KB baseline: recall={recall:.3} citation={citation_accuracy:.3} no_answer={no_answer_accuracy:.3} p95={p95_latency_ms}ms passed={passed}"
+            "KB baseline[{}]: keyword(标准用例) recall={:.3} citation={:.3} no_answer={:.3} p95={}ms passed={}",
+            report.name,
+            report.recall,
+            report.citation_accuracy,
+            report.no_answer_accuracy,
+            report.p95_latency_ms,
+            baseline_passed
+        );
+        for item in &report.modes {
+            println!(
+                "  [{}] recall={:.3} citation={:.3} no_answer={:.3} p95={}ms passed={}",
+                item.mode,
+                item.recall,
+                item.citation_accuracy,
+                item.no_answer_accuracy,
+                item.p95_latency_ms,
+                item.passed
+            );
+        }
+        println!(
+            "recommended_default={} reason={}",
+            report.recommended_default, report.recommendation_reason
         );
 
-        assert!(recall >= golden.min_recall, "召回率不足: {recall}");
         assert!(
-            citation_accuracy >= golden.min_citation_accuracy,
-            "引用准确率不足: {citation_accuracy}"
+            report.recall >= golden.min_recall,
+            "关键词基线召回率不足: {}",
+            report.recall
         );
         assert!(
-            no_answer_accuracy >= 1.0,
-            "无答案判定不足: {no_answer_accuracy}"
+            report.citation_accuracy >= golden.min_citation_accuracy,
+            "关键词基线引用准确率不足: {}",
+            report.citation_accuracy
         );
+        assert!(
+            report.no_answer_accuracy >= 1.0,
+            "关键词基线无答案判定不足: {}",
+            report.no_answer_accuracy
+        );
+        if vector_enabled {
+            assert!(
+                report.passed,
+                "推荐模式 {} 未达阈值：{}",
+                report.recommended_default, report.recommendation_reason
+            );
+        }
 
         assert!(store.delete_space(space.id, user_id).await.unwrap());
     }

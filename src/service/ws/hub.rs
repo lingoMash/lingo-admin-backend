@@ -184,6 +184,18 @@ impl Hub {
         self.connections().values().map(HashMap::len).sum()
     }
 
+    /// 在线用户 id 快照（去重）；供推送按接收人落库使用。
+    pub fn online_user_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .snapshot()
+            .into_iter()
+            .map(|meta| meta.user_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     fn connections(&self) -> MutexGuard<'_, HashMap<i64, HashMap<String, Connection>>> {
         // 锁中毒说明上次持锁线程 panic；实时通道继续可用的收益高于传播 panic
         self.connections

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// 系统提示词长度上限（字符）。
 pub const SYSTEM_MAX_CHARS: usize = 8000;
@@ -25,6 +26,52 @@ pub const NAME_MAX_CHARS: usize = 128;
 pub const DESCRIPTION_MAX_CHARS: usize = 1000;
 /// 提示词编码长度上限（字符）。
 pub const CODE_MAX_CHARS: usize = 64;
+/// 输出 JSON Schema 序列化后的字节上限。
+pub const OUTPUT_SCHEMA_MAX_BYTES: usize = 8192;
+/// 回填给模型的契约错误摘要长度上限（字符）。
+const OUTPUT_ERROR_MAX_CHARS: usize = 300;
+
+/// 工具策略：控制该提示词版本是否向模型暴露工具。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMode {
+    /// 按工具白名单与授权正常暴露（默认）
+    #[default]
+    Auto,
+    /// 不向模型暴露任何工具，只允许直接作答
+    None,
+}
+
+impl ToolMode {
+    /// 落库 / 接口字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+        }
+    }
+
+    /// 解析字符串；未知值返回 None，由调用方决定报错或降级。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// 输出契约：可选 JSON Schema 与工具策略。
+///
+/// 空契约（无 schema + `auto`）等价于不约束，行为与历史版本一致；
+/// schema 只约束最终回复的正文，不约束工具调用参数。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutputContract {
+    /// 最终回复需满足的 JSON Schema；None 表示不校验格式
+    pub schema: Option<Value>,
+    /// 工具暴露策略
+    pub tool_mode: ToolMode,
+}
 
 /// 提示词正文所属通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +219,16 @@ pub struct Prompt {
     pub post_id: Option<i64>,
     /// 工具白名单；None 表示不限制，Some([]) 表示无工具
     pub tool_whitelist: Option<Vec<String>>,
+    /// 最终回复的 JSON Schema；None 表示不校验
+    pub output_schema: Option<Value>,
+    /// 工具暴露策略
+    pub tool_mode: ToolMode,
+    /// 灰度目标版本号；为空表示没有进行中的灰度
+    pub release_version_no: Option<i32>,
+    /// 灰度对照组版本号；与目标版本一起生效
+    pub release_baseline_version_no: Option<i32>,
+    /// 灰度比例（1–99，命中目标版本的百分比）
+    pub release_percent: i16,
     /// 1 启用 / 0 停用
     pub status: i16,
     /// 是否默认提示词
@@ -186,6 +243,46 @@ pub struct Prompt {
     pub created_at: DateTime<Utc>,
     /// 更新时间
     pub updated_at: DateTime<Utc>,
+}
+
+/// 灰度比例下限与上限：0 表示直接停止，100 表示无需灰度。
+pub const RELEASE_PERCENT_MIN: i16 = 1;
+/// 灰度比例上限。
+pub const RELEASE_PERCENT_MAX: i16 = 99;
+
+impl Prompt {
+    /// 进行中的灰度配置：目标版本、对照版本与比例。
+    ///
+    /// 任一字段缺失或比例越界都视为没有灰度，避免脏数据改变线上流量。
+    pub fn active_release(&self) -> Option<(i32, i32, i16)> {
+        let target = self.release_version_no?;
+        let baseline = self.release_baseline_version_no?;
+        if target == baseline
+            || !(RELEASE_PERCENT_MIN..=RELEASE_PERCENT_MAX).contains(&self.release_percent)
+        {
+            return None;
+        }
+        Some((target, baseline, self.release_percent))
+    }
+}
+
+/// 按提示词与用户计算稳定灰度分桶：0–99，同一输入恒定。
+///
+/// 使用 FNV-1a 对两个 id 的固定字节序哈希，重启、扩缩容与多实例结果一致；
+/// 不依赖进程内随机种子，避免同一用户在不同节点命中不同版本。
+pub fn gray_bucket(prompt_id: i64, user_id: i64) -> u8 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for byte in prompt_id
+        .to_le_bytes()
+        .iter()
+        .chain(user_id.to_le_bytes().iter())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    (hash % 100) as u8
 }
 
 /// 提示词写入参数。
@@ -207,6 +304,10 @@ pub struct PromptDraft {
     pub post_id: Option<i64>,
     /// 工具白名单；None 表示不限制，Some([]) 表示无工具
     pub tool_whitelist: Option<Vec<String>>,
+    /// 最终回复的 JSON Schema；None 表示不校验
+    pub output_schema: Option<Value>,
+    /// 工具暴露策略
+    pub tool_mode: ToolMode,
     /// 1 启用 / 0 停用
     pub status: i16,
 }
@@ -277,6 +378,12 @@ pub struct PromptSnapshot {
     /// 工具白名单；旧版本快照缺失时按不限制处理
     #[serde(default)]
     pub tool_whitelist: Option<Vec<String>>,
+    /// 最终回复的 JSON Schema；旧版本快照缺失时不校验
+    #[serde(default)]
+    pub output_schema: Option<Value>,
+    /// 工具暴露策略；旧版本快照缺失时按 auto 处理
+    #[serde(default)]
+    pub tool_mode: ToolMode,
     /// 1 启用 / 0 停用
     pub status: i16,
     /// 是否默认
@@ -297,6 +404,8 @@ impl PromptSnapshot {
             custom_variables: prompt.custom_variables.clone(),
             post_id: prompt.post_id,
             tool_whitelist: prompt.tool_whitelist.clone(),
+            output_schema: prompt.output_schema.clone(),
+            tool_mode: prompt.tool_mode,
             status: prompt.status,
             is_default: prompt.is_default,
             version_no: prompt.version_no,
@@ -435,7 +544,7 @@ pub trait PromptRepository: Send + Sync {
     /// 设为默认：清空其它默认后置位。
     async fn set_default(&self, id: i64, operator: Option<i64>) -> anyhow::Result<Option<Prompt>>;
 
-    /// 启停；停用默认项时同步取消默认。
+    /// 启停；停用默认项时同步取消默认，停用同时结束灰度。
     async fn set_status(
         &self,
         id: i64,
@@ -443,13 +552,27 @@ pub trait PromptRepository: Send + Sync {
         operator: Option<i64>,
     ) -> anyhow::Result<Option<Prompt>>;
 
+    /// 设置灰度：目标版本、对照版本与比例；只改控制面状态，不产生新版本。
+    async fn set_release(
+        &self,
+        id: i64,
+        target_version_no: i32,
+        baseline_version_no: i32,
+        percent: i16,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<Prompt>>;
+
+    /// 结束灰度：清空灰度字段，流量回到主表当前内容。
+    async fn clear_release(&self, id: i64, operator: Option<i64>)
+    -> anyhow::Result<Option<Prompt>>;
+
     /// 版本历史（版本号倒序）。
     async fn versions(&self, prompt_id: i64) -> anyhow::Result<Vec<PromptVersion>>;
 
     /// 按版本主键查询快照；用于 run 恢复。
     async fn find_version(&self, version_id: i64) -> anyhow::Result<Option<PromptVersion>>;
 
-    /// 回滚：把目标版本快照复制为新版本并覆盖主表。
+    /// 回滚：把目标版本快照复制为新版本并覆盖主表；任何进行中的灰度随之结束。
     async fn rollback(
         &self,
         id: i64,
@@ -544,6 +667,10 @@ pub struct RenderedPrompt {
     pub post_id: Option<i64>,
     /// 工具白名单；None 表示不限制
     pub tool_whitelist: Option<Vec<String>>,
+    /// 最终回复的 JSON Schema；None 表示不校验
+    pub output_schema: Option<Value>,
+    /// 工具暴露策略
+    pub tool_mode: ToolMode,
 }
 
 impl RenderedPrompt {
@@ -595,6 +722,79 @@ pub fn validate_custom_variables(custom: &BTreeMap<String, String>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// 校验输出契约：工具策略组合、schema 结构与可编译性。
+///
+/// 保存期就拒绝不可编译的 schema，避免运行期才发现契约无效；
+/// 校验只做静态检查，不调用模型。
+pub fn validate_output_contract(
+    schema: Option<&Value>,
+    tool_mode: ToolMode,
+    tool_whitelist: Option<&[String]>,
+) -> Result<(), String> {
+    if tool_mode == ToolMode::None && tool_whitelist.is_some_and(|entries| !entries.is_empty()) {
+        return Err("工具策略为 none 时不能同时配置工具白名单".to_string());
+    }
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    if !schema.is_object() {
+        return Err("输出 JSON Schema 必须是 JSON 对象".to_string());
+    }
+    let bytes = serde_json::to_vec(schema)
+        .map_err(|error| format!("输出 JSON Schema 序列化失败：{error}"))?
+        .len();
+    if bytes > OUTPUT_SCHEMA_MAX_BYTES {
+        return Err(format!(
+            "输出 JSON Schema 不能超过 {OUTPUT_SCHEMA_MAX_BYTES} 字节，当前 {bytes} 字节"
+        ));
+    }
+    jsonschema::validator_for(schema).map_err(|error| format!("输出 JSON Schema 非法：{error}"))?;
+    Ok(())
+}
+
+/// 校验最终回复是否符合输出契约。
+///
+/// 容忍一层 ```json 代码围栏；错误摘要会回填给模型做一次纠偏，
+/// 因此截断到固定长度，避免把校验明细整段塞进上下文。
+pub fn validate_output(schema: &Value, content: &str) -> Result<(), String> {
+    let value = parse_json_output(content)?;
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|error| format!("输出 JSON Schema 非法：{error}"))?;
+    let errors: Vec<String> = validator
+        .iter_errors(&value)
+        .map(|error| error.to_string())
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let joined = errors.join("；");
+    let mut summary: String = joined.chars().take(OUTPUT_ERROR_MAX_CHARS).collect();
+    if joined.chars().count() > OUTPUT_ERROR_MAX_CHARS {
+        summary.push('…');
+    }
+    Err(summary)
+}
+
+/// 解析模型回复中的 JSON：去掉一层 ```json 围栏与首尾空白。
+pub fn parse_json_output(content: &str) -> Result<Value, String> {
+    let text = strip_code_fence(content.trim());
+    serde_json::from_str(text).map_err(|error| format!("回复不是合法 JSON：{error}"))
+}
+
+/// 去掉一层 Markdown 代码围栏；没有围栏时原样返回。
+fn strip_code_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    // 跳过语言标记（如 json）所在行
+    let rest = match rest.find('\n') {
+        Some(index) => &rest[index + 1..],
+        None => return text,
+    };
+    let trimmed = rest.trim_end();
+    trimmed.strip_suffix("```").unwrap_or(trimmed).trim()
 }
 
 /// 校验单段提示词：长度、变量存在性与系统提示禁用规则。
@@ -712,6 +912,82 @@ mod tests {
             "后端工程师",
             Utc.with_ymd_and_hms(2026, 11, 29, 7, 4, 5).unwrap(),
         )
+    }
+
+    fn prompt_with_release(target: Option<i32>, baseline: Option<i32>, percent: i16) -> Prompt {
+        Prompt {
+            id: 7,
+            code: "assistant".to_string(),
+            name: "助手".to_string(),
+            description: None,
+            system_content: "你是助手".to_string(),
+            user_content: String::new(),
+            custom_variables: BTreeMap::new(),
+            post_id: None,
+            tool_whitelist: None,
+            output_schema: None,
+            tool_mode: ToolMode::Auto,
+            release_version_no: target,
+            release_baseline_version_no: baseline,
+            release_percent: percent,
+            status: 1,
+            is_default: true,
+            version_no: 2,
+            created_by: None,
+            updated_by: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn gray_bucket_is_stable_and_bounded() {
+        let first = gray_bucket(7, 42);
+        assert_eq!(first, gray_bucket(7, 42), "同一输入必须命中同一分桶");
+        assert!(first < 100, "分桶范围必须是 0–99");
+        assert_ne!(
+            gray_bucket(7, 42),
+            gray_bucket(8, 42),
+            "不同提示词应按各自维度分桶"
+        );
+
+        // 分桶应覆盖多个取值，避免恒定为 0 导致灰度失效
+        let buckets: std::collections::BTreeSet<u8> =
+            (1..=64).map(|user_id| gray_bucket(7, user_id)).collect();
+        assert!(buckets.len() > 8, "分桶分布过于集中：{buckets:?}");
+    }
+
+    #[test]
+    fn active_release_requires_complete_valid_fields() {
+        assert_eq!(
+            prompt_with_release(Some(2), Some(1), 20).active_release(),
+            Some((2, 1, 20))
+        );
+        assert_eq!(
+            prompt_with_release(None, Some(1), 20).active_release(),
+            None,
+            "缺少目标版本视为未启用灰度"
+        );
+        assert_eq!(
+            prompt_with_release(Some(2), None, 20).active_release(),
+            None,
+            "缺少对照版本视为未启用灰度"
+        );
+        assert_eq!(
+            prompt_with_release(Some(2), Some(1), 0).active_release(),
+            None,
+            "比例 0 应走停止接口而不是灰度"
+        );
+        assert_eq!(
+            prompt_with_release(Some(2), Some(1), 100).active_release(),
+            None,
+            "比例 100 应走转正而不是灰度"
+        );
+        assert_eq!(
+            prompt_with_release(Some(2), Some(2), 20).active_release(),
+            None,
+            "目标与对照相同时灰度没有意义"
+        );
     }
 
     #[test]
@@ -834,6 +1110,11 @@ mod tests {
             custom_variables: custom(&[("product_name", "LingoMesh")]),
             post_id: Some(9),
             tool_whitelist: Some(vec!["user.*".to_string()]),
+            output_schema: Some(serde_json::json!({ "type": "object" })),
+            tool_mode: ToolMode::None,
+            release_version_no: Some(4),
+            release_baseline_version_no: Some(3),
+            release_percent: 20,
             status: 1,
             is_default: true,
             version_no: 3,
@@ -852,5 +1133,83 @@ mod tests {
         assert_eq!(restored.custom_variables["product_name"], "LingoMesh");
         assert_eq!(restored.code, "assistant");
         assert_eq!(restored.status, 1);
+        assert_eq!(restored.tool_mode, ToolMode::None);
+        assert_eq!(restored.output_schema.unwrap()["type"], "object");
+    }
+
+    #[test]
+    fn tool_mode_round_trips_and_rejects_unknown() {
+        assert_eq!(ToolMode::parse("AUTO"), Some(ToolMode::Auto));
+        assert_eq!(ToolMode::parse(" none "), Some(ToolMode::None));
+        assert_eq!(ToolMode::parse("required"), None);
+        assert_eq!(ToolMode::default(), ToolMode::Auto);
+        assert_eq!(
+            serde_json::to_value(ToolMode::None).unwrap(),
+            serde_json::json!("none")
+        );
+    }
+
+    #[test]
+    fn validates_output_contract_shape_and_compilation() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": { "answer": { "type": "string" } }
+        });
+        assert!(validate_output_contract(Some(&schema), ToolMode::Auto, None).is_ok());
+        assert!(validate_output_contract(None, ToolMode::None, Some(&[])).is_ok());
+
+        assert!(
+            validate_output_contract(None, ToolMode::None, Some(&["user.list".to_string()]))
+                .unwrap_err()
+                .contains("白名单")
+        );
+        assert!(
+            validate_output_contract(Some(&serde_json::json!([1])), ToolMode::Auto, None)
+                .unwrap_err()
+                .contains("JSON 对象")
+        );
+        assert!(
+            validate_output_contract(
+                Some(
+                    &serde_json::json!({ "type": "object", "properties": { "x": { "type": 1 } } })
+                ),
+                ToolMode::Auto,
+                None
+            )
+            .is_err(),
+            "不可编译的 schema 应在保存期被拒绝"
+        );
+        let oversized =
+            serde_json::json!({ "type": "object", "title": "字".repeat(OUTPUT_SCHEMA_MAX_BYTES) });
+        assert!(
+            validate_output_contract(Some(&oversized), ToolMode::Auto, None)
+                .unwrap_err()
+                .contains("不能超过")
+        );
+    }
+
+    #[test]
+    fn validates_final_output_and_strips_code_fence() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": { "answer": { "type": "string" } }
+        });
+        assert!(validate_output(&schema, "{\"answer\":\"好的\"}").is_ok());
+        assert!(
+            validate_output(&schema, "```json\n{\"answer\":\"好的\"}\n```").is_ok(),
+            "一层 json 代码围栏应被容忍"
+        );
+
+        let error = validate_output(&schema, "不是 JSON").unwrap_err();
+        assert!(error.contains("JSON"), "{error}");
+        let error = validate_output(&schema, "{\"answer\":1}").unwrap_err();
+        assert!(
+            error.contains("answer") || error.contains("string"),
+            "{error}"
+        );
+        let error = validate_output(&schema, "{}").unwrap_err();
+        assert!(!error.is_empty(), "缺少必填字段应返回校验错误");
     }
 }

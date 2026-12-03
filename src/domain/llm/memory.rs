@@ -1,7 +1,8 @@
 //! 长期记忆契约：作用域、仓储端口与检索评分纯函数。
 //!
-//! L5 起步只做「关键词 + 重要度 + 时间衰减」：检索在应用侧打分，SQL 只按
-//! 作用域与有效期粗筛，避免中文分词扩展进入默认迁移链。向量召回留作可选演进。
+//! 关键词检索在应用侧打分（关键词 + 重要度 + 时间衰减），SQL 只按作用域与有效期粗筛；
+//! 向量检索复用 `llm_memory_embedding` 与 pgvector 余弦距离；混合检索按名次做 RRF 融合，
+//! 避免关键词分与余弦相似度量纲不一致。
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -180,6 +181,8 @@ pub struct MemoryRecord {
     pub dedupe_key: Option<String>,
     /// 被哪条新记忆替代
     pub superseded_by: Option<i64>,
+    /// 派生记忆所依据的原记忆 id；删除原记忆时级联失效
+    pub source_ids: Vec<i64>,
     /// 重要度 1-5
     pub importance: u8,
     /// 状态
@@ -205,6 +208,8 @@ pub struct NewMemory {
     pub content: String,
     /// 来源消息 id
     pub source_message_id: Option<i64>,
+    /// 派生记忆所依据的原记忆 id；普通记忆为空
+    pub source_ids: Vec<i64>,
     /// 记忆来源
     pub source: MemorySource,
     /// 置信度 0-1
@@ -215,6 +220,15 @@ pub struct NewMemory {
     pub importance: u8,
     /// 过期时间
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// 用户可见的记忆分页结果。
+#[derive(Debug, Clone)]
+pub struct MemoryPage {
+    /// 总条数
+    pub total: i64,
+    /// 当前页记忆
+    pub list: Vec<MemoryRecord>,
 }
 
 /// 记忆仓储：只做作用域内粗筛，评分与截断由领域纯函数完成。
@@ -247,6 +261,60 @@ pub trait MemoryRepository: Send + Sync {
         scope_id: i64,
         keep: i64,
     ) -> anyhow::Result<u64>;
+
+    /// 写入或覆盖记忆向量；模型与维度必须与查询一致。默认实现为无操作。
+    async fn upsert_embedding(
+        &self,
+        _memory_id: i64,
+        _model: &str,
+        _dimension: i32,
+        _embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// 作用域内按余弦相似度召回，返回记录与相似度（0..1）；默认实现返回空。
+    async fn search_vector(
+        &self,
+        _scope_kind: MemoryScopeKind,
+        _scope_id: i64,
+        _model: &str,
+        _dimension: i32,
+        _embedding: &[f32],
+        _limit: i64,
+    ) -> anyhow::Result<Vec<(MemoryRecord, f64)>> {
+        Ok(Vec::new())
+    }
+
+    /// 缺少当前模型向量的有效记忆：用于存量回填。默认实现返回空。
+    async fn list_missing_embeddings(
+        &self,
+        _model: &str,
+        _dimension: i32,
+        _limit: i64,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// 用户可见的记忆分页：用户级 + 归属该用户的会话级，过滤已删除。默认实现返回空页。
+    async fn page_for_user(
+        &self,
+        _user_id: i64,
+        _page: i64,
+        _page_size: i64,
+    ) -> anyhow::Result<MemoryPage> {
+        Ok(MemoryPage {
+            total: 0,
+            list: Vec::new(),
+        })
+    }
+
+    /// 软删除记忆并沿 `source_ids` 级联失效派生记录，同时清理向量。
+    ///
+    /// `user_id` 用于归属校验；返回失效条数，0 表示不存在或无权限。默认实现返回 0。
+    async fn soft_delete_cascade(&self, _id: i64, _user_id: i64) -> anyhow::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// 检索评分权重：关键词命中优先，其次重要度，最后时间新鲜度。
@@ -378,6 +446,54 @@ pub fn select_memories(
         .filter(|record| !is_expired(record, now))
         .map(|record| (score_memory(&record, keywords, now), record))
         .filter(|(score, _)| *score >= min_score)
+        .collect();
+    select_ranked(scored, now, limit)
+}
+
+/// RRF 平滑系数：名次越靠后衰减越慢，业界常用 60。
+pub const RRF_K: f64 = 60.0;
+/// 混合检索的关键词路权重
+const RRF_KEYWORD_WEIGHT: f64 = 1.0;
+/// 混合检索的向量路权重：两路等权，量纲差异由名次抹平
+const RRF_VECTOR_WEIGHT: f64 = 1.0;
+
+/// 递归倒数排名融合（RRF）：两路候选按各自名次计分并按记忆 id 合并。
+///
+/// 输入必须已按相关性降序；融合只看名次，不比较关键词分与余弦相似度的绝对大小。
+/// 同一 id 在两路都命中时得分相加，天然提升双路一致命中的记忆。
+pub fn rrf_fuse(
+    keyword: &[MemoryRecord],
+    vector: &[(MemoryRecord, f64)],
+) -> Vec<(f64, MemoryRecord)> {
+    let mut fused: HashMap<i64, (f64, MemoryRecord)> = HashMap::new();
+    for (index, record) in keyword.iter().enumerate() {
+        let score = RRF_KEYWORD_WEIGHT / (RRF_K + index as f64 + 1.0);
+        fused
+            .entry(record.id)
+            .and_modify(|(current, _)| *current += score)
+            .or_insert_with(|| (score, record.clone()));
+    }
+    for (index, (record, _)) in vector.iter().enumerate() {
+        let score = RRF_VECTOR_WEIGHT / (RRF_K + index as f64 + 1.0);
+        fused
+            .entry(record.id)
+            .and_modify(|(current, _)| *current += score)
+            .or_insert_with(|| (score, record.clone()));
+    }
+    fused.into_values().collect()
+}
+
+/// 对已打分（或已融合）的候选执行失效过滤、同键去重、单值属性冲突消解与截断。
+///
+/// 关键词、向量与混合三条检索路径共用同一套选择规则，保证注入顺序与冲突消解一致。
+pub fn select_ranked(
+    scored: Vec<(f64, MemoryRecord)>,
+    now: DateTime<Utc>,
+    limit: usize,
+) -> Vec<MemoryRecord> {
+    let scored: Vec<(f64, MemoryRecord)> = scored
+        .into_iter()
+        .filter(|(_, record)| !is_expired(record, now))
         .collect();
 
     let mut winners: HashMap<String, (f64, MemoryRecord)> = HashMap::new();
@@ -795,6 +911,7 @@ mod tests {
             confidence: 1.0,
             dedupe_key: None,
             superseded_by: None,
+            source_ids: Vec::new(),
             importance,
             status: MemoryStatus::Active,
             expires_at: None,

@@ -224,6 +224,7 @@ impl Worker {
         let service = MemoryService::new(
             self.state.repos.memories.clone(),
             self.state.config.llm.memory.clone(),
+            self.state.kb_embedder.clone(),
         );
         match service.maintain().await {
             Ok(0) => {}

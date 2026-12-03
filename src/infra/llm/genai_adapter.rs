@@ -88,40 +88,47 @@ impl ChatModel for GenaiModel {
             options = options.with_max_tokens(max_tokens);
         }
 
+        let model_name = model.clone();
         let response = self
             .client
             .exec_chat_stream(model, to_genai_request(request), Some(&options))
             .await
             .map_err(map_error)?;
 
-        let stream = response.stream.filter_map(|item| async move {
-            match item {
-                Ok(ChatStreamEvent::Start) | Ok(ChatStreamEvent::ThoughtSignatureChunk(_)) => None,
-                Ok(ChatStreamEvent::Chunk(chunk)) => {
-                    Some(Ok(ChatEvent::ContentDelta(chunk.content)))
+        let stream = response.stream.filter_map(move |item| {
+            let model_name = model_name.clone();
+            async move {
+                match item {
+                    Ok(ChatStreamEvent::Start) | Ok(ChatStreamEvent::ThoughtSignatureChunk(_)) => {
+                        None
+                    }
+                    Ok(ChatStreamEvent::Chunk(chunk)) => {
+                        Some(Ok(ChatEvent::ContentDelta(chunk.content)))
+                    }
+                    Ok(ChatStreamEvent::ReasoningChunk(chunk)) => {
+                        Some(Ok(ChatEvent::ReasoningDelta(chunk.content)))
+                    }
+                    Ok(ChatStreamEvent::ToolCallChunk(chunk)) => {
+                        Some(Ok(ChatEvent::ToolCall(ToolCall {
+                            id: chunk.tool_call.call_id,
+                            name: chunk.tool_call.fn_name,
+                            arguments: chunk.tool_call.fn_arguments,
+                        })))
+                    }
+                    Ok(ChatStreamEvent::Heartbeat) => Some(Ok(ChatEvent::Heartbeat)),
+                    Ok(ChatStreamEvent::End(end)) => Some(Ok(ChatEvent::End {
+                        model: Some(model_name),
+                        usage: end.captured_usage.map(usage_of).unwrap_or_default(),
+                        finish_reason: end
+                            .captured_stop_reason
+                            .map(|reason| reason.raw().to_string()),
+                        content: end
+                            .captured_content
+                            .and_then(|content| content.into_first_text()),
+                        reasoning: end.captured_reasoning_content,
+                    })),
+                    Err(error) => Some(Err(map_error(error))),
                 }
-                Ok(ChatStreamEvent::ReasoningChunk(chunk)) => {
-                    Some(Ok(ChatEvent::ReasoningDelta(chunk.content)))
-                }
-                Ok(ChatStreamEvent::ToolCallChunk(chunk)) => {
-                    Some(Ok(ChatEvent::ToolCall(ToolCall {
-                        id: chunk.tool_call.call_id,
-                        name: chunk.tool_call.fn_name,
-                        arguments: chunk.tool_call.fn_arguments,
-                    })))
-                }
-                Ok(ChatStreamEvent::Heartbeat) => Some(Ok(ChatEvent::Heartbeat)),
-                Ok(ChatStreamEvent::End(end)) => Some(Ok(ChatEvent::End {
-                    usage: end.captured_usage.map(usage_of).unwrap_or_default(),
-                    finish_reason: end
-                        .captured_stop_reason
-                        .map(|reason| reason.raw().to_string()),
-                    content: end
-                        .captured_content
-                        .and_then(|content| content.into_first_text()),
-                    reasoning: end.captured_reasoning_content,
-                })),
-                Err(error) => Some(Err(map_error(error))),
             }
         });
 

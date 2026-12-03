@@ -8,8 +8,10 @@ pub mod knowledge;
 pub mod llm_agent;
 pub mod llm_conversation;
 pub mod llm_memory;
+pub mod llm_model;
 pub mod llm_run;
 pub mod menu;
+pub mod message;
 pub mod post;
 pub mod prompt;
 pub mod role;
@@ -55,18 +57,22 @@ pub async fn connect(cfg: &DatabaseConfig, log_sql: bool) -> anyhow::Result<PgPo
 /// 人工导入脚本目录（文档与报错提示使用）。
 const SQL_DIR: &str = "backend/sql";
 
+/// 必需的模块表：启动与测试库初始化都以该清单判定是否已完整初始化。
+const REQUIRED_TABLES: [&str; 7] = [
+    "public.sys_user",
+    "public.sys_tool",
+    "public.kb_space",
+    "public.llm_agent",
+    "public.llm_model",
+    "public.fin_account",
+    "public.sys_message",
+];
+
 /// 启动校验：确认数据库已按单一初始化脚本人工初始化。
 ///
 /// 应用启动不再自动建表或写入种子配置；建表、模块增量与可配置项全部收敛在
 /// `lingomesh_init.sql`，由运维手工导入。这里只做存在性检查，缺表时直接失败。
 pub async fn ensure_initialized(pool: &PgPool) -> anyhow::Result<()> {
-    const REQUIRED_TABLES: [&str; 5] = [
-        "public.sys_user",
-        "public.sys_tool",
-        "public.kb_space",
-        "public.llm_agent",
-        "public.fin_account",
-    ];
     let mut missing = Vec::new();
     for table in REQUIRED_TABLES {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
@@ -94,11 +100,42 @@ pub(crate) async fn init_test_database(pool: &PgPool) -> anyhow::Result<()> {
     static INIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = INIT_LOCK.lock().await;
 
-    let initialized: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind("public.sys_user")
-        .fetch_one(pool)
-        .await?;
-    if !initialized {
+    // 任一必需表缺失即视为未完整初始化：脚本为幂等快照，可安全重建测试库
+    let mut missing = Vec::new();
+    for table in REQUIRED_TABLES {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await?;
+        if !exists {
+            missing.push(table);
+        }
+    }
+    // 存量测试库可能已建表但缺少新增列：同样视为需要重建，避免新查询报缺列
+    let missing_column: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'llm_memory'
+               AND column_name = 'source_ids'
+         )
+         OR NOT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'sys_prompt'
+               AND column_name = 'output_schema'
+         )
+         OR NOT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'sys_prompt'
+               AND column_name = 'release_version_no'
+         )",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !missing.is_empty() || missing_column {
+        eprintln!("测试库缺少模块表 {missing:?} 或增量列，重新导入初始化脚本");
         apply_script(pool, include_str!("../../../sql/lingomesh_init.sql")).await?;
     }
     Ok(())

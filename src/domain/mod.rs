@@ -7,6 +7,7 @@ pub mod finance;
 pub mod knowledge;
 pub mod llm;
 pub mod menu;
+pub mod message;
 pub mod post;
 pub mod prompt;
 pub mod role;
@@ -38,10 +39,14 @@ pub use knowledge::{
     KbSpaceQuery, KbSpaceType, KbSummarySave, KbVectorQuery, KnowledgeRepository,
 };
 pub use menu::{Menu, MenuInput, MenuRepository};
+pub use message::{
+    MessageCreateInput, MessagePage, MessageQuery, MessageRepository, MessageUnread, UserMessage,
+};
 pub use post::{Post, PostInput, PostRepository};
 pub use prompt::{
-    NewPromptEvalReport, Prompt, PromptAction, PromptDraft, PromptEvalReport, PromptQuery,
-    PromptRepository, PromptSnapshot, PromptVersion, RenderedPrompt, VariableSource,
+    NewPromptEvalReport, OutputContract, Prompt, PromptAction, PromptDraft, PromptEvalReport,
+    PromptQuery, PromptRepository, PromptSnapshot, PromptVersion, RenderedPrompt, ToolMode,
+    VariableSource,
 };
 pub use role::{Role, RoleGrants, RoleInput, RoleRepository, UserRole};
 pub use scope::ScopeCondition;

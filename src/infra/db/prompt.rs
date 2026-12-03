@@ -6,7 +6,7 @@ use sqlx::{FromRow, types::Json};
 
 use crate::domain::{
     NewPromptEvalReport, Prompt, PromptAction, PromptDraft, PromptEvalReport, PromptQuery,
-    PromptRepository, PromptSnapshot, PromptVersion,
+    PromptRepository, PromptSnapshot, PromptVersion, ToolMode,
 };
 
 use super::PgStore;
@@ -22,6 +22,11 @@ struct PromptRow {
     custom_variables: Json<BTreeMap<String, String>>,
     post_id: Option<i64>,
     tool_whitelist: Option<Json<Vec<String>>>,
+    output_schema: Option<Json<serde_json::Value>>,
+    tool_mode: String,
+    release_version_no: Option<i32>,
+    release_baseline_version_no: Option<i32>,
+    release_percent: i16,
     status: i16,
     is_default: bool,
     version_no: i32,
@@ -43,6 +48,12 @@ impl From<PromptRow> for Prompt {
             custom_variables: row.custom_variables.0,
             post_id: row.post_id,
             tool_whitelist: row.tool_whitelist.map(|value| value.0),
+            output_schema: row.output_schema.map(|value| value.0),
+            // 历史脏数据或未知取值按 auto 处理，不阻断读取
+            tool_mode: ToolMode::parse(&row.tool_mode).unwrap_or_default(),
+            release_version_no: row.release_version_no,
+            release_baseline_version_no: row.release_baseline_version_no,
+            release_percent: row.release_percent,
             status: row.status,
             is_default: row.is_default,
             version_no: row.version_no,
@@ -129,7 +140,9 @@ impl From<EvalRow> for PromptEvalReport {
 macro_rules! prompt_columns {
     () => {
         "id, code, name, description, system_content, user_content, custom_variables, post_id,
-         tool_whitelist, status, is_default, version_no, created_by, updated_by, created_at, updated_at"
+         tool_whitelist, output_schema, tool_mode, release_version_no,
+         release_baseline_version_no, release_percent, status, is_default, version_no, created_by,
+         updated_by, created_at, updated_at"
     };
 }
 
@@ -253,8 +266,9 @@ impl PromptRepository for PgStore {
         let row = sqlx::query_as::<_, PromptRow>(concat!(
             "INSERT INTO sys_prompt
                 (id, code, name, description, system_content, user_content, custom_variables,
-                 post_id, tool_whitelist, status, is_default, version_no, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, 1, $11, $11)
+                 post_id, tool_whitelist, output_schema, tool_mode, status, is_default, version_no,
+                 created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, false, 1, $13, $13)
              RETURNING ",
             prompt_columns!()
         ))
@@ -267,6 +281,8 @@ impl PromptRepository for PgStore {
         .bind(Json(&draft.custom_variables))
         .bind(draft.post_id)
         .bind(draft.tool_whitelist.as_ref().map(Json))
+        .bind(draft.output_schema.as_ref().map(Json))
+        .bind(draft.tool_mode.as_str())
         .bind(draft.status)
         .bind(operator)
         .fetch_one(&mut *tx)
@@ -300,9 +316,10 @@ impl PromptRepository for PgStore {
             "UPDATE sys_prompt SET
                 name = $2, description = $3, system_content = $4, user_content = $5,
                 custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
+                output_schema = $10, tool_mode = $11,
                 is_default = CASE WHEN $9 = 1 AND $7 IS NULL THEN is_default ELSE false END,
-                version_no = version_no + 1, updated_by = $10, updated_at = now()
-             WHERE id = $1 AND version_no = $11
+                version_no = version_no + 1, updated_by = $12, updated_at = now()
+             WHERE id = $1 AND version_no = $13
              RETURNING ",
             prompt_columns!()
         ))
@@ -315,6 +332,8 @@ impl PromptRepository for PgStore {
         .bind(draft.post_id)
         .bind(draft.tool_whitelist.as_ref().map(Json))
         .bind(draft.status)
+        .bind(draft.output_schema.as_ref().map(Json))
+        .bind(draft.tool_mode.as_str())
         .bind(operator)
         .bind(expected_version)
         .fetch_optional(&mut *tx)
@@ -411,6 +430,10 @@ impl PromptRepository for PgStore {
             "UPDATE sys_prompt SET
                 status = $2,
                 is_default = CASE WHEN $2 = 1 AND post_id IS NULL THEN is_default ELSE false END,
+                release_version_no = CASE WHEN $2 = 1 THEN release_version_no ELSE NULL END,
+                release_baseline_version_no = CASE WHEN $2 = 1
+                    THEN release_baseline_version_no ELSE NULL END,
+                release_percent = CASE WHEN $2 = 1 THEN release_percent ELSE 0 END,
                 updated_by = $3, updated_at = now()
              WHERE id = $1
              RETURNING ",
@@ -418,6 +441,57 @@ impl PromptRepository for PgStore {
         ))
         .bind(id)
         .bind(status)
+        .bind(operator)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn set_release(
+        &self,
+        id: i64,
+        target_version_no: i32,
+        baseline_version_no: i32,
+        percent: i16,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<Prompt>> {
+        // 灰度只改控制面状态：不递增版本号、不写历史
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "UPDATE sys_prompt SET
+                release_version_no = $2,
+                release_baseline_version_no = $3,
+                release_percent = $4,
+                updated_by = $5, updated_at = now()
+             WHERE id = $1 AND status = 1
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
+        .bind(target_version_no)
+        .bind(baseline_version_no)
+        .bind(percent)
+        .bind(operator)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn clear_release(
+        &self,
+        id: i64,
+        operator: Option<i64>,
+    ) -> anyhow::Result<Option<Prompt>> {
+        let row = sqlx::query_as::<_, PromptRow>(concat!(
+            "UPDATE sys_prompt SET
+                release_version_no = NULL,
+                release_baseline_version_no = NULL,
+                release_percent = 0,
+                updated_by = $2, updated_at = now()
+             WHERE id = $1
+             RETURNING ",
+            prompt_columns!()
+        ))
+        .bind(id)
         .bind(operator)
         .fetch_optional(&self.pool)
         .await?;
@@ -473,8 +547,11 @@ impl PromptRepository for PgStore {
             "UPDATE sys_prompt SET
                 name = $2, description = $3, system_content = $4, user_content = $5,
                 custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
+                output_schema = $10, tool_mode = $11,
                 is_default = CASE WHEN $9 = 1 AND $7 IS NULL THEN is_default ELSE false END,
-                version_no = version_no + 1, updated_by = $10, updated_at = now()
+                release_version_no = NULL, release_baseline_version_no = NULL,
+                release_percent = 0,
+                version_no = version_no + 1, updated_by = $12, updated_at = now()
              WHERE id = $1
              RETURNING ",
             prompt_columns!()
@@ -488,6 +565,8 @@ impl PromptRepository for PgStore {
         .bind(snapshot.post_id)
         .bind(snapshot.tool_whitelist.as_ref().map(Json))
         .bind(snapshot.status)
+        .bind(snapshot.output_schema.as_ref().map(Json))
+        .bind(snapshot.tool_mode.as_str())
         .bind(operator)
         .fetch_optional(&mut *tx)
         .await?;
@@ -605,8 +684,87 @@ mod pg_tests {
             )]),
             post_id: None,
             tool_whitelist: None,
+            output_schema: None,
+            tool_mode: ToolMode::Auto,
             status: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn release_state_survives_update_and_ends_on_rollback_or_disable() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let code = format!("pg_release_{}", ids.next_id().unwrap());
+
+        let created = store.create(&draft(&code), Some(1)).await.unwrap();
+        let mut changed = draft(&code);
+        changed.system_content = "你是 v2 助手".to_string();
+        let updated = store
+            .update(created.id, &changed, 1, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(updated.active_release().is_none());
+
+        let releasing = store
+            .set_release(created.id, 2, 1, 30, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(releasing.active_release(), Some((2, 1, 30)));
+        assert_eq!(releasing.version_no, 2, "灰度不改变内容版本号");
+
+        // 灰度期间的正常编辑保留实验配置
+        let mut edited = draft(&code);
+        edited.system_content = "你是 v3 助手".to_string();
+        let edited = store
+            .update(created.id, &edited, 2, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.version_no, 3);
+        assert_eq!(edited.active_release(), Some((2, 1, 30)));
+
+        // 回滚会写入新版本并结束灰度
+        let rolled = store
+            .rollback(created.id, 1, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rolled.version_no, 4);
+        assert!(rolled.active_release().is_none(), "回滚后灰度必须结束");
+
+        // 重新开启后可显式停止
+        let releasing = store
+            .set_release(created.id, 3, 1, 10, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(releasing.active_release(), Some((3, 1, 10)));
+        let cleared = store
+            .clear_release(created.id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cleared.active_release().is_none());
+
+        // 停用同样清空灰度，避免重新启用时恢复旧实验
+        store
+            .set_release(created.id, 3, 1, 10, Some(1))
+            .await
+            .unwrap();
+        let disabled = store
+            .set_status(created.id, 0, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(disabled.active_release().is_none());
+        assert_eq!(disabled.release_percent, 0);
+
+        store.delete(created.id, Some(1)).await.unwrap();
     }
 
     #[tokio::test]
@@ -626,12 +784,25 @@ mod pg_tests {
 
         let mut changed = draft(&code);
         changed.system_content = "你是 {{user_name}}，请简洁回答".to_string();
+        changed.output_schema = Some(serde_json::json!({
+            "type": "object",
+            "required": ["answer"]
+        }));
+        changed.tool_mode = ToolMode::None;
         let updated = store
             .update(created.id, &changed, 1, Some(1))
             .await
             .unwrap()
             .expect("版本匹配应更新成功");
         assert_eq!(updated.version_no, 2);
+        assert_eq!(updated.tool_mode, ToolMode::None);
+        assert_eq!(updated.output_schema.as_ref().unwrap()["type"], "object");
+        let latest = store.versions(created.id).await.unwrap().remove(0);
+        assert_eq!(
+            latest.snapshot.tool_mode,
+            ToolMode::None,
+            "版本快照需保留输出契约"
+        );
 
         // 旧版本号提交冲突
         assert!(

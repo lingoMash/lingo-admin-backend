@@ -35,8 +35,8 @@ cargo test post_scenarios_baseline --features llm-genai -- --ignored --nocapture
 ## 财务报告评测
 
 ```powershell
-# 1. 应用财务表、岗位、角色、用户与演示数据（幂等；需后端已完成工具对账）
-Get-Content ..\backend\sql\finance_module.sql -Raw | psql $env:DATABASE_URL
+# 1. 财务表、岗位、角色、用户与演示数据已合并到 backend/sql/lingomesh_init.sql（幂等）；
+#    若已导入初始化脚本则跳过本步，无需再执行独立增量脚本
 
 # 2. 导入 9 个财务技能岗位与业务经理岗位的提示词
 python ..\script\import_post_agents.py --scenarios backend/eval/finance_scenarios.json `
@@ -58,7 +58,9 @@ cargo test finance_report_baseline --features llm-genai -- --ignored --nocapture
 cargo test kb_search_baseline --features nats-bus,llm-genai -- --ignored --nocapture
 ```
 
-- 用例定义在 `eval/kb_golden.json`：固定文档、问题、期望命中文档与无答案问题。
+- 用例定义在 `eval/kb_golden.json`：固定文档、标准问题（`cases`）、口语化 / 近义问题（`semantic_cases`）与无答案问题。
 - 每次运行在测试库创建独立公司空间并写入固定文档，检索限定该空间，避免历史数据干扰。
-- 指标：召回率、Top-1 引用准确率、无答案正确率、P95 延迟；低于阈值直接失败。
-- 报告写入 `eval/reports/kb-baseline-YYYYMMDD-HHMMSS.json` 与 `kb-baseline-latest.json`（已被 `.gitignore` 忽略）。
+- 指标：召回率、Top-1 引用准确率、无答案正确率、P95 延迟。
+- `[llm.embedding].enabled=true` 且嵌入接口可用时，对 keyword / vector / hybrid 三种模式各跑一遍，`semantic_cases` 一并纳入对比；嵌入客户端构造失败、探测失败或文档写入时嵌入失败都会自动降级为仅 keyword，不阻断评测。
+- 相似度阈值优先取 `kb_golden.json` 的 `min_similarity`，其次 `[llm.rag].min_similarity`，默认 0.5；关键词基线（仅 `cases`）必须达标，有嵌入时推荐的模式也必须达标，否则用例失败。
+- 报告写入 `eval/reports/kb-baseline-YYYYMMDD-HHMMSS.json` 与 `kb-baseline-latest.json`（已被 `.gitignore` 忽略）。报告顶层保留关键词基线字段，`modes[]` 给出各模式指标，`recommended_default` 与 `recommendation_reason` 给出推荐默认模式及依据。

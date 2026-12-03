@@ -17,16 +17,19 @@ use tracing::Instrument;
 use crate::config::LlmObservabilityConfig;
 use crate::domain::llm::{
     ChatEvent, ChatEventStream, ChatModel, ChatRequest, Completion, ConversationRepository,
-    ModelError, ModelErrorKind, NextAction, RecoveredRun, RetryPolicy, Role, RunCounters,
-    RunLimits, RunRepository, RunSnapshot, RunState, RunStatus, StepInput, StepKind, StopReason,
-    TokenUsage, ToolCall, ToolResult, cost_micros, escape_context_delimiters, rebuild_from_steps,
-    understand_intent,
+    ModelCatalog, ModelError, ModelErrorKind, NextAction, RecoveredRun, RetryPolicy, Role,
+    RunCounters, RunLimits, RunRepository, RunSnapshot, RunState, RunStatus, StepInput, StepKind,
+    StopReason, SummaryStrategy, TokenUsage, ToolCall, ToolResult, cost_micros,
+    escape_context_delimiters, rebuild_from_steps, understand_intent,
 };
+use crate::domain::prompt::{OutputContract, validate_output};
+use crate::infra::export::{RunTrace, StepTrace, TraceExporter};
 use crate::infra::observability;
 use crate::service::access::CallerContext;
 use crate::service::llm::context;
 use crate::service::llm::conversation::summarize_title;
 use crate::service::llm::memory::{MemoryInjection, MemoryPort};
+use crate::service::llm::rag::KnowledgePort;
 use crate::service::llm::tool_bridge::{ToolPort, ToolSurface};
 
 /// 工具尚未接入时的回填文案：让模型知道本轮无法得到工具结果。
@@ -104,6 +107,12 @@ pub struct RunJob {
     pub bridge: Option<Arc<dyn ToolPort>>,
     /// 记忆注入：为空时不注入长期记忆
     pub memory: Option<Arc<dyn MemoryPort>>,
+    /// 知识库预检索：为空时不注入文档片段
+    pub knowledge: Option<Arc<dyn KnowledgePort>>,
+    /// 语义摘要：为空时使用抽取式摘要
+    pub summarizer: Option<Arc<dyn SummaryStrategy>>,
+    /// 链路导出：为空时不外发
+    pub exporter: Option<Arc<dyn TraceExporter>>,
     /// 上下文 token 预算；0 表示不压缩
     pub context_token_budget: i64,
     /// 单条工具结果 token 上限
@@ -121,6 +130,8 @@ pub struct RunJob {
     pub timeout: Duration,
     /// 静态系统提示
     pub system_prompt: String,
+    /// 输出契约：最终回复的 JSON Schema 与工具策略；空契约不约束
+    pub output_contract: OutputContract,
     /// 调用者界面语言（BCP 47）；用于追加回答语言约束
     pub locale: Option<String>,
     /// 用户提示：每轮前置拼接到最后一条用户消息，仅本次调用生效
@@ -133,6 +144,8 @@ pub struct RunJob {
     pub last_error: Option<String>,
     /// Agent 版本指定的模型名；为空使用适配器默认
     pub model_name: Option<String>,
+    /// 模型清单：为空时按适配器默认模型与全局单价运行
+    pub catalog: Option<Arc<ModelCatalog>>,
     /// 采样温度
     pub temperature: Option<f64>,
     /// 最大输出 token
@@ -215,10 +228,20 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
     }
 
     // 长期记忆：本轮起跑召回一次，作为用户消息前的参考数据；不进 system，也不落库
-    let memory: Option<MemoryInjection> = match job.memory.as_ref() {
+    let mut memory: Option<MemoryInjection> = match job.memory.as_ref() {
         Some(memory) => memory.recall(&job.user_text).await,
         None => None,
     };
+    // 压缩后补召回至多一次：旧消息被折叠后，重新按当前问题召回长期记忆
+    let mut memory_recalled_after_compaction = false;
+    // 知识库：起跑前预检索一次，注入 retrieved 段并并入引用
+    let knowledge = match job.knowledge.as_ref() {
+        Some(knowledge) => knowledge.retrieve(&job.user_text).await,
+        None => None,
+    };
+    if let Some(retrieval) = knowledge.as_ref() {
+        merge_citations(&retrieval.citations, &mut citations);
+    }
 
     loop {
         state.tick(Utc::now());
@@ -235,6 +258,47 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
         }
 
         match state.decide(&job.limits) {
+            // 正常完成时先校验输出契约：不合法且仍有额度时带纠偏指令重试一次
+            NextAction::Finish(StopReason::Completed) => {
+                if let Some(schema) = job.output_contract.schema.as_ref() {
+                    let content = state
+                        .completion()
+                        .map(|completion| completion.content.as_str())
+                        .unwrap_or_default();
+                    let has_tool_calls = state
+                        .completion()
+                        .is_some_and(|completion| !completion.tool_calls.is_empty());
+                    if !has_tool_calls && !content.trim().is_empty() {
+                        match validate_output(schema, content) {
+                            Ok(()) => {}
+                            Err(error) if state.can_retry_contract() => {
+                                tracing::warn!(
+                                    run_id = job.run_id,
+                                    error = %error,
+                                    "输出契约校验失败，追加纠偏指令重试"
+                                );
+                                state.begin_contract_retry(error);
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    run_id = job.run_id,
+                                    error = %error,
+                                    "输出契约校验失败且已无重试额度"
+                                );
+                            }
+                        }
+                    }
+                }
+                return finish(
+                    &job,
+                    state.snapshot(),
+                    StopReason::Completed,
+                    state.completion(),
+                    &citations,
+                )
+                .await;
+            }
             NextAction::Finish(stop) => {
                 return finish(&job, state.snapshot(), stop, state.completion(), &citations).await;
             }
@@ -309,6 +373,9 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 };
                 let exposed = surface.defs;
                 let tool_hint = surface.hint;
+                // 纠偏指令：相关性重试用固定文案，输出契约失败用校验摘要
+                let retry_hint = state.retry_directive();
+                let retry = state.retry_requested() || retry_hint.is_some();
                 let built = match context::ContextBuilder::new(job.repo.as_ref())
                     .build(context::ContextInput {
                         conversation_id: job.conversation_id,
@@ -318,7 +385,10 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         tool_hint: tool_hint.as_deref(),
                         user_prompt: job.user_prompt.as_deref(),
                         prompt_version: job.prompt_version,
-                        retry: state.retry_requested(),
+                        retry,
+                        retry_hint,
+                        retrieved: knowledge.as_ref().map(|retrieval| retrieval.block.as_str()),
+                        summarizer: job.summarizer.as_deref(),
                         memory_block: memory.as_ref().map(|memory| memory.block.as_str()),
                         memory_ids: memory
                             .as_ref()
@@ -350,9 +420,23 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                         .await);
                     }
                 };
+                // 压缩后补召回一次：折叠掉的旧消息可能包含记忆线索；下一次模型调用生效
+                if built.compacted && !memory_recalled_after_compaction {
+                    memory_recalled_after_compaction = true;
+                    if let Some(port) = job.memory.as_ref() {
+                        memory = port.recall(&job.user_text).await;
+                    }
+                }
                 let mut context_meta = built.meta;
+                // 路由前先解析目标模型：请求与失败记录使用同一名称
+                let requested_model = job
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.resolve(job.model_name.as_deref()).ok())
+                    .map(|spec| spec.name.clone())
+                    .or_else(|| job.model_name.clone());
                 let request = ChatRequest {
-                    model: job.model_name.clone(),
+                    model: requested_model.clone(),
                     system: built.system,
                     messages: built.messages,
                     tools: exposed,
@@ -360,6 +444,9 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                     temperature: job.temperature,
                     max_tokens: job.max_tokens,
                 };
+                let requested_name = requested_model
+                    .clone()
+                    .unwrap_or_else(|| job.model.model().to_string());
 
                 let started = Instant::now();
                 let step_span = observability::step_span(
@@ -367,7 +454,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                     StepKind::ModelCall.as_str(),
                 );
                 let model_span =
-                    observability::model_call_span(job.model.provider(), job.model.model());
+                    observability::model_call_span(job.model.provider(), &requested_name);
                 let next = match call_model(&job, request, started)
                     .instrument(model_span.clone())
                     .instrument(step_span)
@@ -376,18 +463,21 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         let latency = elapsed_ms(started);
-                        let step = StepInput::model_failure(&error, job.model.model(), latency)
+                        let step = StepInput::model_failure(&error, &requested_name, latency)
                             .with_context_meta(context_meta.clone());
                         return Err(fail(&job, error, Some(step)).await);
                     }
                 };
 
                 let latency = elapsed_ms(started);
-                let cost = cost_micros(
-                    &next.completion.usage,
-                    job.observability.price_input_micros,
-                    job.observability.price_output_micros,
-                );
+                // 实际模型以结束事件为准：路由降级后仍按真实模型计价
+                let used_model = next
+                    .completion
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| requested_name.clone());
+                let (price_input, price_output) = model_prices(&job, &used_model);
+                let cost = cost_micros(&next.completion.usage, price_input, price_output);
                 observability::record_model_usage(
                     &model_span,
                     &next.completion.usage,
@@ -398,7 +488,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 // capture_content 关闭时只记长度与指纹，正文不进入日志
                 tracing::debug!(
                     run_id = job.run_id,
-                    model = job.model.model(),
+                    model = %used_model,
                     input_tokens = next.completion.usage.input,
                     output_tokens = next.completion.usage.output,
                     cost_micros = cost,
@@ -419,7 +509,7 @@ async fn run_inner(job: RunJob) -> Result<RunOutcome, ModelError> {
                 enrich_context_meta(&mut context_meta, completion.usage.input);
                 match persist_step(
                     &job,
-                    StepInput::model_call(&completion, job.model.model(), latency)
+                    StepInput::model_call(&completion, &used_model, latency)
                         .with_cost(cost, first_token_ms)
                         .with_context_meta(context_meta),
                 )
@@ -451,6 +541,18 @@ fn enrich_context_meta(meta: &mut serde_json::Value, actual_input: i64) {
             serde_json::json!(actual_input.saturating_sub(estimated)),
         );
     }
+}
+
+/// 解析模型单价：清单命中时用模型单价，否则回退全局单价。
+fn model_prices(job: &RunJob, model: &str) -> (i64, i64) {
+    job.catalog
+        .as_ref()
+        .and_then(|catalog| catalog.find(model))
+        .map(|spec| (spec.price_input_micros, spec.price_output_micros))
+        .unwrap_or((
+            job.observability.price_input_micros,
+            job.observability.price_output_micros,
+        ))
 }
 
 /// 生成最小工作记忆：目标、进度、最近错误、下一步；每轮从运行状态重算。
@@ -610,11 +712,15 @@ pub async fn stream_with_tracking(
             }
             ChatEvent::Heartbeat => {}
             ChatEvent::End {
+                model,
                 usage,
                 finish_reason,
                 content,
                 reasoning,
             } => {
+                if model.is_some() {
+                    completion.model = model;
+                }
                 completion.usage = usage;
                 completion.finish_reason = finish_reason;
                 // 提供方只在结束态给出完整内容时补发一次增量
@@ -701,7 +807,7 @@ async fn finish(
     }
 
     if persisted && job.title_pending {
-        summarize_and_emit_title(job, &content).await;
+        spawn_title_summary(job, &content);
     }
 
     // 终态落库先于回执：客户端看到 done 时 run 已可查询
@@ -726,7 +832,67 @@ async fn finish(
         citations: citations.to_vec(),
     };
     job.sink.emit(RunEvent::Finished(outcome.clone()));
+    export_trace(job, &outcome).await;
     Ok(outcome)
+}
+
+/// 导出 run / step 轨迹：best-effort，失败只告警。
+async fn export_trace(job: &RunJob, outcome: &RunOutcome) {
+    let Some(exporter) = job.exporter.as_ref() else {
+        return;
+    };
+    let steps = match job.run_repo.as_ref() {
+        Some(repo) => match repo.steps(job.run_id).await {
+            Ok(steps) => steps,
+            Err(error) => {
+                tracing::warn!(error = %error, run_id = job.run_id, "读取 run 步骤失败，仅导出汇总");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let finished_at = Utc::now();
+    let started_at = steps
+        .first()
+        .map(|step| step.created_at)
+        .unwrap_or(finished_at);
+    let trace = RunTrace {
+        run_id: job.run_id,
+        conversation_id: job.conversation_id,
+        user_id: job.user_id,
+        trace_id: format!("{:032x}", u64::try_from(job.run_id).unwrap_or(0)),
+        model: job.model.model().to_string(),
+        status: if outcome.stop == StopReason::Completed {
+            "succeeded".to_string()
+        } else {
+            "stopped".to_string()
+        },
+        stop_reason: outcome.stop.as_str().to_string(),
+        started_at,
+        finished_at,
+        input_tokens: outcome.usage.input,
+        output_tokens: outcome.usage.output,
+        cost_micros: steps.iter().map(|step| step.cost_micros).sum(),
+        steps: steps
+            .iter()
+            .map(|step| StepTrace {
+                seq: step.seq,
+                kind: step.kind.as_str().to_string(),
+                status: step.status.clone(),
+                model: step.model.clone(),
+                input_tokens: step.input_tokens,
+                output_tokens: step.output_tokens,
+                cost_micros: step.cost_micros,
+                latency_ms: step.latency_ms,
+                first_token_ms: step.first_token_ms,
+                error: step.error.clone(),
+                started_at: step.created_at,
+            })
+            .collect(),
+    };
+    if let Err(error) = exporter.export(&trace).await {
+        tracing::warn!(error = %error, run_id = job.run_id, "链路导出失败");
+    }
 }
 
 /// 从工具结果中提取知识库引用：按 chunkId 去重，最多保留 20 条。
@@ -760,31 +926,64 @@ fn collect_citations(results: &[ToolResult], citations: &mut Vec<serde_json::Val
     }
 }
 
-/// 标题总结：失败保持初始标题，不影响本次回复的回执。
-async fn summarize_and_emit_title(job: &RunJob, assistant_text: &str) {
-    let Some(title) = summarize_title(job.model.as_ref(), &job.user_text, assistant_text).await
-    else {
-        return;
-    };
-    match job
-        .repo
-        .update_title_if_default(
-            job.conversation_id,
-            &title,
-            crate::domain::llm::DEFAULT_CONVERSATION_TITLE,
-        )
-        .await
-    {
-        Ok(true) => job.sink.emit(RunEvent::Title { title }),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                conversation_id = job.conversation_id,
-                "会话标题写入失败"
-            );
+/// 合并预检索引用：按 chunkId 去重，最多保留 20 条。
+fn merge_citations(incoming: &[Value], citations: &mut Vec<Value>) {
+    const MAX_CITATIONS: usize = 20;
+    for hit in incoming {
+        if citations.len() >= MAX_CITATIONS {
+            return;
+        }
+        let Some(chunk_id) = hit.get("chunkId").and_then(Value::as_str) else {
+            continue;
+        };
+        let duplicate = citations
+            .iter()
+            .any(|existing| existing.get("chunkId").and_then(Value::as_str) == Some(chunk_id));
+        if !duplicate {
+            citations.push(hit.clone());
         }
     }
+}
+
+/// 标题总结：后台任务执行，慢模型不拖住回复回执；失败保持初始标题。
+///
+/// 标题按调用者界面语言生成，前端在标题生成前用本地化默认标题兜底。
+fn spawn_title_summary(job: &RunJob, assistant_text: &str) {
+    let model = job.model.clone();
+    let repo = job.repo.clone();
+    let sink = job.sink.clone();
+    let conversation_id = job.conversation_id;
+    let user_text = job.user_text.clone();
+    let assistant_text = assistant_text.to_string();
+    let locale = job.locale.clone();
+    tokio::spawn(async move {
+        let Some(title) = summarize_title(
+            model.as_ref(),
+            &user_text,
+            &assistant_text,
+            locale.as_deref(),
+        )
+        .await
+        else {
+            return;
+        };
+        match repo
+            .update_title_if_default(
+                conversation_id,
+                &title,
+                crate::domain::llm::DEFAULT_CONVERSATION_TITLE,
+            )
+            .await
+        {
+            Ok(true) => sink.emit(RunEvent::Title { title }),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                conversation_id,
+                "会话标题写入失败"
+            ),
+        }
+    });
 }
 
 /// 统一失败收尾：可选落库失败步骤 → 把 run 置 failed → 投递 Error → 返回可上抛的错误。
@@ -875,9 +1074,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::domain::llm::{ChatRequest, Conversation, ConversationMessage, ToolDef};
+    use crate::domain::llm::{ChatRequest, Conversation, ConversationMessage, ModelSpec, ToolDef};
     use crate::domain::scope::ScopeCondition;
     use crate::service::access::CallerContext;
+    use crate::service::llm::rag::KnowledgeRetrieval;
     use crate::service::llm::tool_bridge::{ToolPort, ToolSurface};
 
     /// 固定事件流的模型桩；记录调用次数并可在第 N 次返回工具调用。
@@ -1148,6 +1348,7 @@ mod tests {
 
     fn end(finish_reason: &str) -> ChatEvent {
         ChatEvent::End {
+            model: Some("stub".to_string()),
             usage: usage(3, 2),
             finish_reason: Some(finish_reason.to_string()),
             content: None,
@@ -1186,6 +1387,9 @@ mod tests {
             sink,
             bridge: None,
             memory: None,
+            knowledge: None,
+            summarizer: None,
+            exporter: None,
             context_token_budget: 0,
             tool_result_max_tokens: 4000,
             tool_result_total_tokens: 8000,
@@ -1194,17 +1398,47 @@ mod tests {
             limits,
             timeout: Duration::from_secs(1),
             system_prompt: "你是助手".to_string(),
+            output_contract: OutputContract::default(),
             locale: None,
             user_prompt: None,
             prompt_version: None,
             working_state_enabled: true,
             last_error: None,
             model_name: None,
+            catalog: None,
             temperature: None,
             max_tokens: None,
             trace_id: None,
             observability: LlmObservabilityConfig::default(),
         }
+    }
+
+    #[test]
+    fn model_prices_prefer_catalog_then_fall_back_to_global() {
+        let mut job = job(
+            Arc::new(StubModel::new(vec![])),
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+        job.observability.price_input_micros = 1;
+        job.observability.price_output_micros = 2;
+        assert_eq!(model_prices(&job, "missing"), (1, 2));
+
+        job.catalog = Some(Arc::new(ModelCatalog::new(
+            "primary",
+            vec![ModelSpec {
+                name: "primary".to_string(),
+                provider: String::new(),
+                base_url: String::new(),
+                api_key_env: String::new(),
+                price_input_micros: 500_000,
+                price_output_micros: 2_000_000,
+                fallback_order: 0,
+                enabled: true,
+            }],
+        )));
+        assert_eq!(model_prices(&job, "primary"), (500_000, 2_000_000));
     }
 
     #[tokio::test]
@@ -1237,6 +1471,46 @@ mod tests {
 
         let events = sink.events.lock().unwrap();
         assert_eq!(events.as_slice(), ["content", "content", "finished"]);
+    }
+
+    #[tokio::test]
+    async fn retries_once_when_reply_violates_output_contract() {
+        let model = Arc::new(SequenceModel::new(vec![
+            vec![
+                Ok(ChatEvent::ContentDelta("不是 JSON".to_string())),
+                Ok(end("stop")),
+            ],
+            vec![
+                Ok(ChatEvent::ContentDelta(
+                    "```json\n{\"answer\":\"好的\"}\n```".to_string(),
+                )),
+                Ok(end("stop")),
+            ],
+        ]));
+        let repo = Arc::new(StubRepo::default());
+        let sink = Arc::new(RecordingSink::default());
+        let mut job = job(model.clone(), repo.clone(), sink, RunLimits::default());
+        job.output_contract = OutputContract {
+            schema: Some(json!({
+                "type": "object",
+                "required": ["answer"],
+                "properties": { "answer": { "type": "string" } }
+            })),
+            tool_mode: crate::domain::ToolMode::Auto,
+        };
+
+        let outcome = run(job).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::Completed);
+        assert_eq!(model.call_count(), 2, "契约失败只纠偏一次");
+        let requests = model.requests();
+        let retried = requests[1].messages.last().unwrap().content.as_str();
+        assert!(
+            retried.contains("不符合输出契约"),
+            "重试请求需附带契约纠偏指令：{retried}"
+        );
+        let messages = repo.messages.lock().unwrap();
+        assert_eq!(messages.len(), 1, "只落库最终合法回复");
+        assert_eq!(messages[0].content, "```json\n{\"answer\":\"好的\"}\n```");
     }
 
     #[tokio::test]
@@ -1682,6 +1956,34 @@ mod tests {
         }
     }
 
+    /// 记录导出轨迹的桩。
+    #[derive(Default)]
+    struct RecordingExporter {
+        traces: Mutex<Vec<RunTrace>>,
+    }
+
+    #[async_trait]
+    impl TraceExporter for RecordingExporter {
+        async fn export(&self, trace: &RunTrace) -> anyhow::Result<()> {
+            self.traces.lock().unwrap().push(trace.clone());
+            Ok(())
+        }
+    }
+
+    /// 固定预检索结果的桩：注入块与一条引用。
+    struct StubKnowledge;
+
+    #[async_trait]
+    impl KnowledgePort for StubKnowledge {
+        async fn retrieve(&self, query: &str) -> Option<KnowledgeRetrieval> {
+            assert_eq!(query, "查一下用户");
+            Some(KnowledgeRetrieval {
+                block: "<knowledge_context>文档片段</knowledge_context>".to_string(),
+                citations: vec![json!({"chunkId": "99", "docId": "3"})],
+            })
+        }
+    }
+
     /// 取最后一条用户消息正文。
     fn last_user_content(request: &ChatRequest) -> String {
         request
@@ -1724,6 +2026,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn injects_prefetched_knowledge_and_reports_citations() {
+        let model = Arc::new(RequestRecordingModel::default());
+        let sink = Arc::new(RecordingSink::default());
+        let mut job = job(
+            model.clone(),
+            Arc::new(StubRepo::default()),
+            sink,
+            RunLimits::default(),
+        );
+        job.knowledge = Some(Arc::new(StubKnowledge));
+        let outcome = run(job).await.unwrap();
+
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let last_user = last_user_content(&requests[0]);
+        assert!(
+            last_user.contains("<knowledge_context>"),
+            "预检索块应注入本轮用户消息"
+        );
+        assert!(last_user.contains("文档片段"));
+        assert!(
+            outcome
+                .citations
+                .iter()
+                .any(|citation| citation["chunkId"] == "99"),
+            "预检索引用应随 run 收尾下发"
+        );
+    }
+
+    #[tokio::test]
+    async fn exports_run_trace_after_finish() {
+        let model = Arc::new(RequestRecordingModel::default());
+        let exporter = Arc::new(RecordingExporter::default());
+        let mut job = job(
+            model,
+            Arc::new(StubRepo::default()),
+            Arc::new(RecordingSink::default()),
+            RunLimits::default(),
+        );
+        job.exporter = Some(exporter.clone());
+        let outcome = run(job).await.unwrap();
+
+        let traces = exporter.traces.lock().unwrap();
+        assert_eq!(traces.len(), 1, "收尾应导出一次轨迹");
+        assert_eq!(traces[0].run_id, outcome.run_id);
+        assert_eq!(traces[0].conversation_id, 7);
+        assert_eq!(traces[0].stop_reason, "completed");
+        assert_eq!(traces[0].trace_id.len(), 32);
+    }
+
+    #[tokio::test]
     async fn context_meta_records_memory_identity_prompt_version_and_usage_delta() {
         // 有正文回复，避免空输出触发重试
         let model = Arc::new(RequestRecordingModel::default());
@@ -1744,7 +2097,15 @@ mod tests {
         let meta = &metas[0];
         assert_eq!(
             meta["sectionOrder"],
-            json!(["pinned", "summary", "recent", "memory", "working", "tool"])
+            json!([
+                "pinned",
+                "summary",
+                "recent",
+                "retrieved",
+                "memory",
+                "working",
+                "tool"
+            ])
         );
         assert_eq!(meta["memoryIds"], json!([7]));
         assert_eq!(meta["memoryHash"], "fingerprint");

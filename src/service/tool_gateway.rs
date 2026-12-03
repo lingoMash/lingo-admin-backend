@@ -3,6 +3,7 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 
 use crate::cache::Cache;
+use crate::config::RetrievalMode;
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
     FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
@@ -58,6 +59,10 @@ pub struct ToolGateway<'a> {
     pub knowledge: &'a dyn KnowledgeRepository,
     /// 知识库文本嵌入；None 时检索降级为关键词
     pub kb_embedder: Option<&'a dyn KbEmbedder>,
+    /// 知识库检索方式：keyword / vector / hybrid
+    pub kb_retrieval: RetrievalMode,
+    /// 知识库向量召回的最低相似度
+    pub kb_min_similarity: f64,
     /// 缓存入口：参数读取走缓存，写后失效
     pub cache: &'a Cache,
     /// 存储策略：上传上限与预签名有效期
@@ -485,6 +490,8 @@ mod pg_tests {
             finance: &store,
             knowledge: &store,
             kb_embedder: None,
+            kb_retrieval: RetrievalMode::Hybrid,
+            kb_min_similarity: 0.5,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -689,6 +696,8 @@ mod pg_tests {
             finance: &store,
             knowledge: &store,
             kb_embedder: None,
+            kb_retrieval: RetrievalMode::Hybrid,
+            kb_min_similarity: 0.5,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -798,6 +807,8 @@ mod pg_tests {
             finance: &store,
             knowledge: &store,
             kb_embedder: None,
+            kb_retrieval: RetrievalMode::Hybrid,
+            kb_min_similarity: 0.5,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,

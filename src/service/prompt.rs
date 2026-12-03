@@ -12,9 +12,10 @@ use chrono::Utc;
 use crate::config::LlmEvalConfig;
 use crate::domain::llm::estimate_text_tokens;
 use crate::domain::prompt::{
-    BUILTIN_VARIABLES, CODE_MAX_CHARS, DESCRIPTION_MAX_CHARS, NAME_MAX_CHARS, PromptSection,
-    RenderedPrompt, VariableValues, render_prompt, valid_custom_key, validate_content,
-    validate_custom_variables,
+    BUILTIN_VARIABLES, CODE_MAX_CHARS, DESCRIPTION_MAX_CHARS, NAME_MAX_CHARS, PromptAction,
+    PromptSection, RELEASE_PERCENT_MAX, RELEASE_PERCENT_MIN, RenderedPrompt, ToolMode,
+    VariableValues, gray_bucket, render_prompt, valid_custom_key, validate_content,
+    validate_custom_variables, validate_output_contract,
 };
 use crate::domain::{
     DeptRepository, PostRepository, Prompt, PromptDraft, PromptEvalReport, PromptQuery,
@@ -224,6 +225,10 @@ impl<'a> PromptService<'a> {
         draft.tool_whitelist = patch
             .tool_whitelist
             .unwrap_or_else(|| existing.tool_whitelist.clone());
+        draft.output_schema = patch
+            .output_schema
+            .unwrap_or_else(|| existing.output_schema.clone());
+        draft.tool_mode = patch.tool_mode.unwrap_or(existing.tool_mode);
         let draft = normalize(&draft, false)?;
         // 全局默认与岗位绑定互斥：默认项一旦绑定岗位，find_default 将不再返回它
         if existing.is_default && draft.post_id.is_some() && draft.status == 1 {
@@ -354,6 +359,156 @@ impl<'a> PromptService<'a> {
             })
     }
 
+    /// 开启或调整灰度：按比例把部分用户切到目标版本，其余留在对照版本。
+    ///
+    /// 只改控制面状态，不产生新版本；进行中可重复调用以调整比例或版本。
+    pub async fn start_release(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+        version_no: i32,
+        baseline_version_no: Option<i32>,
+        percent: i16,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.release").await?;
+        if !(RELEASE_PERCENT_MIN..=RELEASE_PERCENT_MAX).contains(&percent) {
+            return Err(AppError::bad_request(
+                "prompt.release_percent_invalid",
+                format!("灰度比例必须在 {RELEASE_PERCENT_MIN}–{RELEASE_PERCENT_MAX} 之间"),
+            ));
+        }
+        let prompt = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
+        if prompt.status != 1 {
+            return Err(AppError::bad_request(
+                "prompt.disabled_no_release",
+                "停用的提示词不能灰度",
+            ));
+        }
+        if !prompt.is_default && prompt.post_id.is_none() {
+            return Err(AppError::bad_request(
+                "prompt.release_inactive",
+                "只有默认或岗位提示词会参与运行期解析，无法灰度",
+            ));
+        }
+        // 删除快照没有可运行内容，不参与灰度
+        let versions: Vec<PromptVersion> = self
+            .prompts
+            .versions(id)
+            .await?
+            .into_iter()
+            .filter(|version| version.action != PromptAction::Delete)
+            .collect();
+        if !versions
+            .iter()
+            .any(|version| version.version_no == version_no)
+        {
+            return Err(AppError::bad_request(
+                "prompt.release_version_missing",
+                "灰度目标版本不存在",
+            ));
+        }
+        let baseline_version_no = match baseline_version_no {
+            Some(value) => {
+                if !versions.iter().any(|version| version.version_no == value) {
+                    return Err(AppError::bad_request(
+                        "prompt.release_baseline_missing",
+                        "灰度对照版本不存在",
+                    ));
+                }
+                value
+            }
+            // 缺省对照上一版：取小于目标版本的最大版本号
+            None => versions
+                .iter()
+                .map(|version| version.version_no)
+                .filter(|value| *value < version_no)
+                .max()
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "prompt.release_baseline_missing",
+                        "灰度目标版本没有可对照的历史版本，请显式指定对照版本",
+                    )
+                })?,
+        };
+        if baseline_version_no == version_no {
+            return Err(AppError::bad_request(
+                "prompt.release_same_version",
+                "灰度目标版本不能与对照版本相同",
+            ));
+        }
+        self.prompts
+            .set_release(
+                id,
+                version_no,
+                baseline_version_no,
+                percent,
+                Some(caller.user_id),
+            )
+            .await?
+            .ok_or_else(|| {
+                AppError::not_found("prompt.not_found_or_disabled", "提示词不存在或已停用")
+            })
+    }
+
+    /// 停止灰度：清空控制面状态，流量回到主表当前内容。
+    pub async fn stop_release(&self, caller: &CallerContext, id: i64) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.release").await?;
+        self.prompts
+            .clear_release(id, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))
+    }
+
+    /// 灰度转正：把目标版本复制为新版本并结束灰度。
+    pub async fn promote_release(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.release").await?;
+        let prompt = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
+        let (target, _, _) = prompt
+            .active_release()
+            .ok_or_else(|| AppError::bad_request("prompt.release_missing", "没有进行中的灰度"))?;
+        self.prompts
+            .rollback(id, target, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| {
+                AppError::not_found("prompt.target_version_missing", "提示词或目标版本不存在")
+            })
+    }
+
+    /// 一键回滚：恢复对照版本并结束灰度。
+    pub async fn rollback_release(
+        &self,
+        caller: &CallerContext,
+        id: i64,
+    ) -> Result<Prompt, AppError> {
+        ensure_tool(caller, self.tools, "prompt.release").await?;
+        let prompt = self
+            .prompts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::not_found("prompt.not_found", "提示词不存在"))?;
+        let (_, baseline, _) = prompt
+            .active_release()
+            .ok_or_else(|| AppError::bad_request("prompt.release_missing", "没有进行中的灰度"))?;
+        self.prompts
+            .rollback(id, baseline, Some(caller.user_id))
+            .await?
+            .ok_or_else(|| {
+                AppError::not_found("prompt.baseline_version_missing", "提示词或对照版本不存在")
+            })
+    }
+
     /// 预览：用调用者身份渲染并估算 token。
     pub async fn preview(
         &self,
@@ -384,6 +539,8 @@ impl<'a> PromptService<'a> {
             system,
             user,
             variables,
+            output_schema: normalized.output_schema.clone(),
+            tool_mode: normalized.tool_mode,
         })
     }
 
@@ -444,6 +601,8 @@ impl<'a> PromptService<'a> {
             user,
             post_id: prompt.post_id,
             tool_whitelist: prompt.tool_whitelist.clone(),
+            output_schema: prompt.output_schema.clone(),
+            tool_mode: prompt.tool_mode,
         };
         Ok((prompt, version, rendered))
     }
@@ -645,7 +804,7 @@ impl<'a> PromptRuntime<'a> {
             && let Some(prompt) = self.prompts.find_for_post(post_id).await?
         {
             let values = self.values_for(user.as_ref()).await;
-            return self.render(&prompt, &values).await;
+            return self.render(&prompt, &values, user_id).await;
         }
         self.resolve_default(user_id).await
     }
@@ -656,7 +815,7 @@ impl<'a> PromptRuntime<'a> {
             return Ok(self.fallback());
         };
         let values = self.variable_values(user_id).await;
-        self.render(&prompt, &values).await
+        self.render(&prompt, &values, user_id).await
     }
 
     /// 恢复 run：按版本锚点读取同一快照重渲染；缺失时回退配置。
@@ -683,6 +842,8 @@ impl<'a> PromptRuntime<'a> {
             user,
             post_id: version.snapshot.post_id,
             tool_whitelist: version.snapshot.tool_whitelist.clone(),
+            output_schema: version.snapshot.output_schema.clone(),
+            tool_mode: version.snapshot.tool_mode,
         }))
     }
 
@@ -691,41 +852,81 @@ impl<'a> PromptRuntime<'a> {
         RenderedPrompt::fallback(self.fallback_system.trim().to_string())
     }
 
-    /// 渲染指定提示词，并固化当前版本锚点。
+    /// 渲染指定提示词，并固化实际使用版本的锚点。
+    ///
+    /// 有进行中的灰度时按 `gray_bucket(prompt_id, user_id)` 分桶：
+    /// 命中比例内使用目标版本快照，其余使用对照版本快照；
+    /// 任一快照缺失都回退主表内容，保证本轮可运行。
     async fn render(
         &self,
         prompt: &crate::domain::Prompt,
         values: &VariableValues,
+        user_id: i64,
     ) -> anyhow::Result<RenderedPrompt> {
-        let (system, user) = render_prompt(
-            &prompt.system_content,
-            &prompt.user_content,
-            &prompt.custom_variables,
-            values,
-        );
-        // 版本锚点必须存在：worker 恢复按此 id 重渲染
-        let version_id = self
-            .prompts
-            .versions(prompt.id)
-            .await?
-            .into_iter()
-            .find(|version| version.version_no == prompt.version_no)
-            .map(|version| version.id);
-        if version_id.is_none() {
-            tracing::warn!(
-                prompt_id = prompt.id,
-                version_no = prompt.version_no,
-                "提示词缺少版本快照，本轮不固化版本锚点"
-            );
-        }
+        let versions = self.prompts.versions(prompt.id).await?;
+        let selected_version_no = match prompt.active_release() {
+            Some((target, baseline, percent)) => {
+                if i16::from(gray_bucket(prompt.id, user_id)) < percent {
+                    target
+                } else {
+                    baseline
+                }
+            }
+            None => prompt.version_no,
+        };
+        let snapshot = versions
+            .iter()
+            .find(|version| version.version_no == selected_version_no);
+
+        let (system, user, post_id, tool_whitelist, output_schema, tool_mode) = match snapshot {
+            Some(version) => {
+                let (system, user) = render_prompt(
+                    &version.snapshot.system_content,
+                    &version.snapshot.user_content,
+                    &version.snapshot.custom_variables,
+                    values,
+                );
+                (
+                    system,
+                    user,
+                    version.snapshot.post_id,
+                    version.snapshot.tool_whitelist.clone(),
+                    version.snapshot.output_schema.clone(),
+                    version.snapshot.tool_mode,
+                )
+            }
+            None => {
+                tracing::warn!(
+                    prompt_id = prompt.id,
+                    version_no = selected_version_no,
+                    "提示词缺少版本快照，本轮回退主表内容"
+                );
+                let (system, user) = render_prompt(
+                    &prompt.system_content,
+                    &prompt.user_content,
+                    &prompt.custom_variables,
+                    values,
+                );
+                (
+                    system,
+                    user,
+                    prompt.post_id,
+                    prompt.tool_whitelist.clone(),
+                    prompt.output_schema.clone(),
+                    prompt.tool_mode,
+                )
+            }
+        };
         Ok(RenderedPrompt {
-            version_id,
+            version_id: snapshot.map(|version| version.id),
             prompt_id: Some(prompt.id),
-            version_no: Some(prompt.version_no),
+            version_no: Some(selected_version_no),
             system,
             user,
-            post_id: prompt.post_id,
-            tool_whitelist: prompt.tool_whitelist.clone(),
+            post_id,
+            tool_whitelist,
+            output_schema,
+            tool_mode,
         })
     }
 
@@ -782,6 +983,10 @@ pub struct PromptPatch {
     pub post_id: Option<Option<i64>>,
     /// None 保留原值；Some(None) 不限制；Some(Some(list)) 设置白名单
     pub tool_whitelist: Option<Option<Vec<String>>>,
+    /// None 保留原值；Some(None) 清空；Some(Some(schema)) 设置输出 Schema
+    pub output_schema: Option<Option<serde_json::Value>>,
+    /// None 保留原值；Some(mode) 设置工具策略
+    pub tool_mode: Option<ToolMode>,
 }
 
 /// 岗位草稿生成结果：候选模板与可编辑草稿。
@@ -808,6 +1013,10 @@ pub struct PreviewOutcome {
     pub user_tokens: i64,
     /// 变量与实际值
     pub variables: Vec<PreviewVariable>,
+    /// 最终回复的 JSON Schema
+    pub output_schema: Option<serde_json::Value>,
+    /// 工具暴露策略
+    pub tool_mode: ToolMode,
 }
 
 /// 预览变量条目。
@@ -923,6 +1132,12 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
     .map_err(|message| AppError::bad_request("prompt.invalid_content", message))?;
     validate_content(PromptSection::User, &draft.user_content, &custom_variables)
         .map_err(|message| AppError::bad_request("prompt.invalid_content", message))?;
+    validate_output_contract(
+        draft.output_schema.as_ref(),
+        draft.tool_mode,
+        tool_whitelist.as_deref(),
+    )
+    .map_err(|message| AppError::bad_request("prompt.invalid_output_contract", message))?;
 
     Ok(PromptDraft {
         code,
@@ -933,6 +1148,8 @@ fn normalize(draft: &PromptDraft, require_code: bool) -> Result<PromptDraft, App
         custom_variables,
         post_id: draft.post_id,
         tool_whitelist,
+        output_schema: draft.output_schema.clone(),
+        tool_mode: draft.tool_mode,
         status: draft.status,
     })
 }
@@ -1015,8 +1232,30 @@ mod tests {
             )]),
             post_id: None,
             tool_whitelist: None,
+            output_schema: None,
+            tool_mode: ToolMode::Auto,
             status: 1,
         }
+    }
+
+    #[test]
+    fn validates_output_contract_on_save() {
+        let mut draft = draft();
+        draft.tool_mode = ToolMode::None;
+        draft.tool_whitelist = Some(vec!["user.list".to_string()]);
+        assert!(
+            normalize(&draft, false).is_err(),
+            "none 策略与工具白名单互斥"
+        );
+
+        draft.tool_whitelist = None;
+        draft.output_schema = Some(serde_json::json!({ "type": "object" }));
+        let normalized = normalize(&draft, false).unwrap();
+        assert_eq!(normalized.tool_mode, ToolMode::None);
+        assert!(normalized.output_schema.is_some());
+
+        draft.output_schema = Some(serde_json::json!("不是对象"));
+        assert!(normalize(&draft, false).is_err(), "非对象 schema 应被拒绝");
     }
 
     #[test]
@@ -1112,6 +1351,8 @@ mod pg_tests {
             custom_variables: BTreeMap::new(),
             post_id: None,
             tool_whitelist: None,
+            output_schema: None,
+            tool_mode: ToolMode::Auto,
             status: 1,
         }
     }
@@ -1233,6 +1474,8 @@ mod pg_tests {
             draft: next,
             post_id: Some(Some(post_id)),
             tool_whitelist: None,
+            output_schema: None,
+            tool_mode: None,
         };
         let error = service
             .update(&caller, created.id, default.version_no, patch)
@@ -1350,6 +1593,119 @@ mod pg_tests {
         sqlx::query("DELETE FROM sys_post WHERE id = $1")
             .bind(post_id)
             .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gray_release_routes_users_by_version_and_can_rollback() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let _guard = test_db::DEFAULT_PROMPT_LOCK.lock().await;
+        sqlx::query("UPDATE sys_prompt SET is_default = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let code = format!("pg_gray_{}", ids.next_id().unwrap());
+        let created = PromptRepository::create(&store, &draft(&code), Some(1))
+            .await
+            .unwrap();
+        let default = store
+            .set_default(created.id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut changed = draft(&code);
+        changed.system_content = "你是灰度助手".to_string();
+        let current =
+            PromptRepository::update(&store, created.id, &changed, default.version_no, Some(1))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(current.version_no, 2);
+
+        let caller = CallerContext {
+            user_id: 1,
+            dept_id: None,
+            is_super: true,
+            scope: crate::domain::ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let service = PromptService::new(
+            &store,
+            &store,
+            &store,
+            &store,
+            &store,
+            crate::config::LlmEvalConfig::default(),
+        );
+
+        // 非法比例与不存在的版本在保存期被拒绝
+        assert!(
+            service
+                .start_release(&caller, created.id, 2, None, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .start_release(&caller, created.id, 9, None, 20)
+                .await
+                .is_err()
+        );
+
+        // 缺省对照版本取小于目标的最近版本
+        let releasing = service
+            .start_release(&caller, created.id, 2, None, 50)
+            .await
+            .unwrap();
+        assert_eq!(releasing.active_release(), Some((2, 1, 50)));
+
+        let runtime = PromptRuntime::new(&store, &store, &store, &store, "配置兜底");
+        let mut target_user = None;
+        let mut baseline_user = None;
+        for user_id in 1..=2000 {
+            if gray_bucket(created.id, user_id) < 50 {
+                target_user.get_or_insert(user_id);
+            } else {
+                baseline_user.get_or_insert(user_id);
+            }
+            if target_user.is_some() && baseline_user.is_some() {
+                break;
+            }
+        }
+        let target_user = target_user.expect("应能找到命中灰度分桶的用户");
+        let baseline_user = baseline_user.expect("应能找到对照组用户");
+
+        let hit = runtime.resolve_default(target_user).await.unwrap();
+        assert_eq!(hit.version_no, Some(2), "命中比例应使用目标版本");
+        assert_eq!(hit.system, "你是灰度助手");
+        let miss = runtime.resolve_default(baseline_user).await.unwrap();
+        assert_eq!(miss.version_no, Some(1), "对照组应使用对照版本");
+        assert_eq!(miss.system, "你是测试助手");
+
+        // 版本锚点指向实际使用的快照，恢复时不随灰度变化
+        let restored = runtime
+            .resolve_version(hit.version_id.unwrap(), target_user)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.system, "你是灰度助手");
+
+        // 一键回滚：恢复对照版本并结束灰度
+        let rolled = service.rollback_release(&caller, created.id).await.unwrap();
+        assert!(rolled.active_release().is_none(), "回滚后灰度必须结束");
+        assert_eq!(rolled.system_content, "你是测试助手");
+        let after = runtime.resolve_default(target_user).await.unwrap();
+        assert_eq!(after.version_no, Some(rolled.version_no));
+        assert_eq!(after.system, "你是测试助手");
+
+        PromptRepository::delete(&store, created.id, Some(1))
             .await
             .unwrap();
     }

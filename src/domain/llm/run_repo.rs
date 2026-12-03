@@ -9,9 +9,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+use crate::domain::scope::ScopeCondition;
+
 use super::intent::IntentHint;
 use super::model::{Completion, ModelError, ToolCall};
 use super::observability::QueueMetrics;
+use super::query::{RunQuery, RunStepDetail, RunSummary, RunSummaryPage, UsageQuery, UsageSummary};
 use super::run::{
     RunCounters, RunLimits, RunSnapshot, RunStatus, StepKind, StopReason, ToolResult, ToolRound,
 };
@@ -240,10 +243,26 @@ pub struct StoredStep {
     pub seq: u32,
     /// 步骤类别
     pub kind: StepKind,
+    /// 执行状态（succeeded / failed）
+    pub status: String,
+    /// 实际模型标识
+    pub model: Option<String>,
+    /// 本次输入 token
+    pub input_tokens: i64,
+    /// 本次输出 token
+    pub output_tokens: i64,
+    /// 本次成本（微元）
+    pub cost_micros: i64,
+    /// 本次耗时
+    pub latency_ms: Option<i64>,
+    /// 流式首包耗时
+    pub first_token_ms: Option<i64>,
     /// 响应快照
     pub response: Option<Value>,
     /// 失败原因
     pub error: Option<String>,
+    /// 步骤创建时间
+    pub created_at: DateTime<Utc>,
 }
 
 /// 续跑所需的循环状态：从已完成步骤还原。
@@ -338,6 +357,53 @@ pub trait RunRepository: Send + Sync {
 
     /// 队列健康度：按状态计数、重试与死信数、领取延迟均值。
     async fn queue_metrics(&self) -> anyhow::Result<QueueMetrics>;
+
+    /// 按数据范围分页读取运行；默认实现返回空页，供只实现写入路径的测试替身使用。
+    async fn page_scoped(
+        &self,
+        _scope: &ScopeCondition,
+        _query: &RunQuery,
+    ) -> anyhow::Result<RunSummaryPage> {
+        Ok(RunSummaryPage {
+            total: 0,
+            list: Vec::new(),
+        })
+    }
+
+    /// 按数据范围读取单条运行；范围外返回 None。默认实现返回 None。
+    async fn find_scoped(
+        &self,
+        _scope: &ScopeCondition,
+        _run_id: i64,
+    ) -> anyhow::Result<Option<RunSummary>> {
+        Ok(None)
+    }
+
+    /// 读取运行的步骤明细；默认实现返回空列表。
+    async fn step_details(&self, _run_id: i64) -> anyhow::Result<Vec<RunStepDetail>> {
+        Ok(Vec::new())
+    }
+
+    /// 当日用量合计：按自然日（Asia/Shanghai）统计用户与部门两个维度。
+    ///
+    /// 供起跑前配额闸门使用；`dept_id` 为空时部门维度返回 0。
+    /// 默认实现返回全 0，测试替身无需实现。
+    async fn usage_totals(
+        &self,
+        _user_id: i64,
+        _dept_id: Option<i64>,
+    ) -> anyhow::Result<super::UsageTotals> {
+        Ok(super::UsageTotals::default())
+    }
+
+    /// 按数据范围聚合用量；默认实现返回空汇总。
+    async fn usage_scoped(
+        &self,
+        _scope: &ScopeCondition,
+        _query: &UsageQuery,
+    ) -> anyhow::Result<UsageSummary> {
+        Ok(UsageSummary::default())
+    }
 }
 
 /// 从已完成步骤还原循环状态。
@@ -407,6 +473,7 @@ fn close_round(pending: &mut Option<(Vec<ToolCall>, ToolRound)>, rounds: &mut Ve
 /// 还原模型调用的正文与工具调用。
 fn parse_completion(value: &Value) -> Completion {
     Completion {
+        model: None,
         content: value
             .get("content")
             .and_then(Value::as_str)
@@ -459,6 +526,14 @@ mod tests {
         StoredStep {
             seq,
             kind: StepKind::ModelCall,
+            status: "succeeded".to_string(),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micros: 0,
+            latency_ms: None,
+            first_token_ms: None,
+            created_at: Utc::now(),
             response: Some(json!({
                 "content": content.unwrap_or_default(),
                 "reasoning": null,
@@ -477,6 +552,14 @@ mod tests {
         StoredStep {
             seq,
             kind: StepKind::ToolExecute,
+            status: "succeeded".to_string(),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micros: 0,
+            latency_ms: None,
+            first_token_ms: None,
+            created_at: Utc::now(),
             response: Some(json!({
                 "callId": id,
                 "name": name,
@@ -531,6 +614,14 @@ mod tests {
             StoredStep {
                 seq: 2,
                 kind: StepKind::ModelCall,
+                status: "failed".to_string(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: 0,
+                latency_ms: None,
+                first_token_ms: None,
+                created_at: Utc::now(),
                 response: None,
                 error: Some("超时".to_string()),
             },

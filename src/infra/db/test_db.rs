@@ -18,6 +18,8 @@ pub static DEFAULT_PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::con
 pub async fn connect() -> Option<PgPool> {
     dotenvy::dotenv().ok();
     let url = test_database_url()?;
+    // 测试库尚未创建时先补建；无法建库时继续尝试连接，由连接失败给出明确原因
+    ensure_test_database(&url).await;
     let pool = match PgPoolOptions::new().max_connections(4).connect(&url).await {
         Ok(pool) => pool,
         Err(error) => {
@@ -29,6 +31,34 @@ pub async fn connect() -> Option<PgPool> {
         panic!("测试库初始化失败: {error}");
     }
     Some(pool)
+}
+
+/// 库不存在时连维护库补建；并行用例同时补建时忽略「已存在」错误。
+async fn ensure_test_database(url: &str) {
+    let Some((base, database)) = url.rsplit_once('/') else {
+        return;
+    };
+    let maintenance = format!("{base}/postgres");
+    let Ok(pool) = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&maintenance)
+        .await
+    else {
+        return;
+    };
+    let exists: bool = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)",
+    )
+    .bind(database)
+    .fetch_one(&pool)
+    .await
+    .unwrap_or(false);
+    if !exists {
+        let _ = sqlx::raw_sql(&format!("CREATE DATABASE \"{database}\""))
+            .execute(&pool)
+            .await;
+    }
+    pool.close().await;
 }
 
 /// 测试用雪花 id 生成器：每个用例分配独立节点，进程内单调。

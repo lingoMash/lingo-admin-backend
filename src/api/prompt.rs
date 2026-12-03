@@ -34,6 +34,10 @@ pub struct PromptRequest {
     post_id: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_present")]
     tool_whitelist: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    output_schema: Option<Option<Value>>,
+    #[serde(default)]
+    tool_mode: Option<String>,
     #[serde(default = "default_status")]
     status: i16,
     #[serde(default)]
@@ -73,11 +77,11 @@ where
 }
 
 impl PromptRequest {
-    fn into_draft(self) -> PromptDraft {
-        self.into_patch().draft
+    fn into_draft(self) -> Result<PromptDraft, AppError> {
+        Ok(self.into_patch()?.draft)
     }
 
-    fn into_patch(self) -> PromptPatch {
+    fn into_patch(self) -> Result<PromptPatch, AppError> {
         let PromptRequest {
             code,
             name,
@@ -87,10 +91,18 @@ impl PromptRequest {
             custom_variables,
             post_id,
             tool_whitelist,
+            output_schema,
+            tool_mode,
             status,
             version_no: _,
         } = self;
-        PromptPatch {
+        let tool_mode = match tool_mode.as_deref() {
+            None => None,
+            Some(value) => Some(crate::domain::ToolMode::parse(value).ok_or_else(|| {
+                AppError::bad_request("prompt.tool_mode_invalid", "工具策略只能是 auto 或 none")
+            })?),
+        };
+        Ok(PromptPatch {
             draft: PromptDraft {
                 code,
                 name,
@@ -100,11 +112,15 @@ impl PromptRequest {
                 custom_variables,
                 post_id: post_id.flatten(),
                 tool_whitelist: tool_whitelist.clone().flatten(),
+                output_schema: output_schema.clone().flatten(),
+                tool_mode: tool_mode.unwrap_or_default(),
                 status,
             },
             post_id,
             tool_whitelist,
-        }
+            output_schema,
+            tool_mode,
+        })
     }
 }
 
@@ -144,6 +160,16 @@ pub struct PromptRollbackRequest {
     version_no: i32,
 }
 
+/// 灰度入参：目标版本、可选对照版本与比例。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptReleaseRequest {
+    version_no: i32,
+    #[serde(default)]
+    baseline_version_no: Option<i32>,
+    percent: i16,
+}
+
 fn service(state: &AppState) -> PromptService<'_> {
     PromptService::new(
         state.repos.prompts.as_ref(),
@@ -178,7 +204,7 @@ pub async fn create(
     Json(req): Json<PromptRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
-    let prompt = service(&state).create(&caller, &req.into_draft()).await?;
+    let prompt = service(&state).create(&caller, &req.into_draft()?).await?;
     Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
 }
 
@@ -205,7 +231,7 @@ pub async fn update(
         .ok_or_else(|| AppError::bad_request("prompt.version_missing", "缺少提示词版本号"))?;
     let caller = super::resolve_caller(&state, current.id).await?;
     let prompt = service(&state)
-        .update(&caller, id, version_no, req.into_patch())
+        .update(&caller, id, version_no, req.into_patch()?)
         .await?;
     Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
 }
@@ -273,6 +299,59 @@ pub async fn rollback(
     Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
 }
 
+/// 开启 / 调整灰度：PUT /api/v1/system/prompts/{id}/release
+pub async fn set_release(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+    Json(req): Json<PromptReleaseRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let prompt = service(&state)
+        .start_release(
+            &caller,
+            id,
+            req.version_no,
+            req.baseline_version_no,
+            req.percent,
+        )
+        .await?;
+    Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
+}
+
+/// 停止灰度：DELETE /api/v1/system/prompts/{id}/release
+pub async fn stop_release(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let prompt = service(&state).stop_release(&caller, id).await?;
+    Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
+}
+
+/// 灰度转正：POST /api/v1/system/prompts/{id}/release/promote
+pub async fn promote_release(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let prompt = service(&state).promote_release(&caller, id).await?;
+    Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
+}
+
+/// 一键回滚：POST /api/v1/system/prompts/{id}/release/rollback
+pub async fn rollback_release(
+    State(state): State<AppState>,
+    Extension(current): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let caller = super::resolve_caller(&state, current.id).await?;
+    let prompt = service(&state).rollback_release(&caller, id).await?;
+    Ok(Json(ApiResponse::ok(view::prompt_json(&prompt))))
+}
+
 /// 内置变量元数据：GET /api/v1/system/prompts/variables
 pub async fn variables(
     State(state): State<AppState>,
@@ -306,12 +385,14 @@ pub async fn preview(
     Json(req): Json<PromptRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let caller = super::resolve_caller(&state, current.id).await?;
-    let outcome = service(&state).preview(&caller, &req.into_draft()).await?;
+    let outcome = service(&state).preview(&caller, &req.into_draft()?).await?;
     Ok(Json(ApiResponse::ok(json!({
         "system": outcome.system,
         "user": outcome.user,
         "systemTokens": outcome.system_tokens,
         "userTokens": outcome.user_tokens,
+        "outputSchema": outcome.output_schema,
+        "toolMode": outcome.tool_mode.as_str(),
         "variables": outcome.variables.iter().map(|variable| json!({
             "name": variable.name,
             "label": variable.label,
@@ -404,6 +485,7 @@ mod tests {
         serde_json::from_value::<PromptRequest>(value)
             .unwrap()
             .into_patch()
+            .unwrap()
     }
 
     #[test]
@@ -433,6 +515,34 @@ mod tests {
 
         let text_id = parse(json!({ "name": "助手", "postId": "9" }));
         assert_eq!(text_id.post_id, Some(Some(9)), "雪花 id 兼容字符串");
+    }
+
+    #[test]
+    fn output_contract_patch_distinguishes_absent_null_and_value() {
+        let absent = parse(json!({ "name": "助手" }));
+        assert_eq!(absent.output_schema, None, "缺失表示保留原值");
+        assert_eq!(absent.tool_mode, None);
+        assert_eq!(absent.draft.tool_mode, crate::domain::ToolMode::Auto);
+
+        let cleared = parse(json!({ "name": "助手", "outputSchema": null }));
+        assert_eq!(cleared.output_schema, Some(None), "显式 null 表示清空");
+
+        let set = parse(json!({
+            "name": "助手",
+            "outputSchema": { "type": "object" },
+            "toolMode": "none"
+        }));
+        assert_eq!(set.output_schema, Some(Some(json!({ "type": "object" }))));
+        assert_eq!(set.tool_mode, Some(crate::domain::ToolMode::None));
+        assert_eq!(set.draft.tool_mode, crate::domain::ToolMode::None);
+
+        let invalid = serde_json::from_value::<PromptRequest>(json!({
+            "name": "助手",
+            "toolMode": "required"
+        }))
+        .unwrap()
+        .into_patch();
+        assert!(invalid.is_err(), "未知工具策略应被拒绝");
     }
 
     #[test]

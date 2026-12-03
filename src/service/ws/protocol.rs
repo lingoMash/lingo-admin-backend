@@ -302,6 +302,8 @@ pub struct ConversationSummaryPayload {
     pub id: String,
     /// 会话标题
     pub title: String,
+    /// 标题仍为后端初始占位值：前端据此按界面语言渲染本地化默认标题
+    pub title_pending: bool,
     /// 最后消息时间（毫秒时间戳）
     pub last_message_at: i64,
 }

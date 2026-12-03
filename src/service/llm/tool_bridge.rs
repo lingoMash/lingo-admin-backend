@@ -15,7 +15,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::cache::Cache;
 use crate::domain::llm::{
     MemoryKind, MemoryScopeKind, MemorySource, RiskPolicy, ToolCall, ToolDef, ToolResult, ToolRisk,
-    build_tool_hint, classify_risk, exposed_tools, tool_group,
+    build_tool_hint, classify_risk, exposed_tools, render_memory_block, tool_group,
 };
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
@@ -27,7 +27,10 @@ use crate::service::access::CallerContext;
 use crate::service::audit::AuditService;
 use crate::service::file::StoragePolicy;
 use crate::service::knowledge_search::NO_ANSWER_MESSAGE;
-use crate::service::llm::memory::{MEMORY_SAVE_TOOL, MemoryInput, MemoryWriter, save_tool_def};
+use crate::service::llm::memory::{
+    MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MemoryInput, MemoryReader, MemoryWriter, save_tool_def,
+    search_tool_def,
+};
 use crate::service::llm::policy::ToolLimits;
 use crate::service::tool_gateway::ToolGateway;
 use crate::state::{AppState, Repositories};
@@ -149,6 +152,8 @@ pub struct GatewayInvoker {
     finance: Arc<dyn FinanceRepository>,
     knowledge: Arc<dyn KnowledgeRepository>,
     kb_embedder: Option<Arc<dyn KbEmbedder>>,
+    kb_retrieval: crate::config::RetrievalMode,
+    kb_min_similarity: f64,
     cache: Arc<Cache>,
     storage_policy: Arc<StoragePolicy>,
     audit: Arc<AuditService>,
@@ -164,6 +169,8 @@ impl GatewayInvoker {
             state.audit.clone(),
         );
         invoker.kb_embedder = state.kb_embedder.clone();
+        invoker.kb_retrieval = state.config.llm.rag.retrieval;
+        invoker.kb_min_similarity = state.config.llm.rag.min_similarity;
         invoker
     }
 
@@ -190,6 +197,8 @@ impl GatewayInvoker {
             finance: repos.finance.clone(),
             knowledge: repos.knowledge.clone(),
             kb_embedder: None,
+            kb_retrieval: crate::config::RetrievalMode::Hybrid,
+            kb_min_similarity: 0.5,
             cache,
             storage_policy,
             audit,
@@ -221,6 +230,8 @@ impl ToolInvoker for GatewayInvoker {
             finance: self.finance.as_ref(),
             knowledge: self.knowledge.as_ref(),
             kb_embedder: self.kb_embedder.as_deref(),
+            kb_retrieval: self.kb_retrieval,
+            kb_min_similarity: self.kb_min_similarity,
             cache: self.cache.as_ref(),
             storage_policy: self.storage_policy.as_ref(),
             audit: self.audit.as_ref(),
@@ -258,6 +269,8 @@ pub struct ToolBridge {
     limits: ToolLimits,
     /// 内置记忆写入端口；未开启记忆时为空，模型看不到 `memory.save`
     memory: Option<Arc<dyn MemoryWriter>>,
+    /// 内置记忆检索端口；未开启记忆时为空，模型看不到 `memory.search`
+    memory_reader: Option<Arc<dyn MemoryReader>>,
     /// Agent 工具白名单；None 表示不限制
     whitelist: Option<Vec<String>>,
     /// 是否启用目录 → 检索 → 详情三级披露
@@ -290,6 +303,7 @@ impl ToolBridge {
             risk,
             limits,
             memory: None,
+            memory_reader: None,
             whitelist: None,
             progressive: false,
             disclosed: Mutex::new(HashSet::new()),
@@ -303,6 +317,12 @@ impl ToolBridge {
         self
     }
 
+    /// 挂载内置记忆检索：仅在记忆启用时由装配层调用。
+    pub fn with_memory_reader(mut self, memory: Arc<dyn MemoryReader>) -> Self {
+        self.memory_reader = Some(memory);
+        self
+    }
+
     /// 绑定 Agent 工具白名单；None 表示不限制。
     pub fn with_whitelist(mut self, whitelist: Option<Vec<String>>) -> Self {
         self.whitelist = whitelist;
@@ -311,10 +331,7 @@ impl ToolBridge {
 
     /// 白名单是否允许指定工具名：None 放行全部，Some([]) 全部拒绝。
     fn whitelist_allows(&self, name: &str) -> bool {
-        match self.whitelist.as_deref() {
-            None => true,
-            Some(entries) => entries.iter().any(|entry| matches_whitelist(entry, name)),
-        }
+        allows_tool(self.whitelist.as_deref(), name)
     }
 
     /// 启用目录 → 检索 → 详情三级披露。
@@ -405,9 +422,12 @@ impl ToolBridge {
             ..raw
         };
 
-        // 内置记忆工具不经业务网关：直接写记忆仓储，仍按写工具串行与超时
+        // 内置记忆工具不经业务网关：直接读写记忆仓储，写入仍按写工具串行与超时
         if name == MEMORY_SAVE_TOOL {
             return self.execute_memory(call, &arguments).await;
+        }
+        if name == MEMORY_SEARCH_TOOL {
+            return self.execute_memory_search(call, &arguments).await;
         }
 
         // 同一 run 内写工具按工具名串行，读工具完全并发
@@ -560,6 +580,47 @@ impl ToolBridge {
         }
     }
 
+    /// 内置记忆检索工具：只读，按查询补充召回；无命中返回空结果。
+    async fn execute_memory_search(&self, call: ToolCall, arguments: &Value) -> ToolResult {
+        let Some(memory) = self.memory_reader.clone() else {
+            return failure(call, "工具不可用：未向模型暴露");
+        };
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if query.is_empty() {
+            return failure(call, "参数错：query 不能为空");
+        }
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|value| usize::try_from(value.clamp(1, 8)).unwrap_or(8))
+            .unwrap_or(3);
+
+        match tokio::time::timeout(self.limits.timeout, memory.search(query, limit)).await {
+            Err(_) => failure(call, "超时：工具执行超时"),
+            Ok(Ok(records)) => {
+                let block = render_memory_block(&records);
+                let found = block.is_some();
+                ToolResult {
+                    call,
+                    output: render_value(json!({
+                        "found": found,
+                        "memories": block,
+                        "message": if found {
+                            "已返回相关记忆"
+                        } else {
+                            "未找到相关记忆"
+                        },
+                    })),
+                }
+            }
+            Ok(Err(error)) => failure(call, format!("下游错：{error}")),
+        }
+    }
+
     /// 非只读工具获取按名字串行的独占锁；只读返回 None。
     async fn write_guard(&self, name: &str) -> Option<OwnedMutexGuard<()>> {
         if classify_risk(name) == ToolRisk::ReadOnly {
@@ -604,6 +665,9 @@ impl ToolPort for ToolBridge {
         };
         if self.memory.is_some() && self.whitelist_allows(MEMORY_SAVE_TOOL) {
             defs.push(save_tool_def());
+        }
+        if self.memory_reader.is_some() && self.whitelist_allows(MEMORY_SEARCH_TOOL) {
+            defs.push(search_tool_def());
         }
         // 工具 schema 参与 system 前缀缓存：固定按名称排序，避免库返回顺序变化
         defs.sort_by(|left, right| left.name.cmp(&right.name));
@@ -677,6 +741,14 @@ fn filter_whitelist(tools: Vec<Tool>, whitelist: Option<&[String]>) -> Vec<Tool>
                 .any(|entry| matches_whitelist(entry, &tool.name))
         })
         .collect()
+}
+
+/// 白名单是否允许指定工具名：None 放行全部，Some([]) 全部拒绝。
+pub(crate) fn allows_tool(whitelist: Option<&[String]>, name: &str) -> bool {
+    match whitelist {
+        None => true,
+        Some(entries) => entries.iter().any(|entry| matches_whitelist(entry, name)),
+    }
 }
 
 /// 单个白名单条目匹配。
@@ -1331,6 +1403,7 @@ mod tests {
                 confidence: input.source.default_confidence(),
                 dedupe_key: None,
                 superseded_by: None,
+                source_ids: Vec::new(),
                 importance: input.importance,
                 status: crate::domain::llm::MemoryStatus::Active,
                 expires_at: None,
@@ -1487,6 +1560,123 @@ mod tests {
             .await;
         assert!(results[0].output.contains("content 不能为空"));
         assert!(memory.saved.lock().unwrap().is_empty());
+    }
+
+    /// 记忆检索桩：记录入参并回填一条记忆。
+    #[derive(Default)]
+    struct StubMemoryReader {
+        seen: Mutex<Vec<(String, usize)>>,
+    }
+
+    #[async_trait]
+    impl MemoryReader for StubMemoryReader {
+        async fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<MemoryRecord>> {
+            self.seen.lock().unwrap().push((query.to_string(), limit));
+            let now = chrono::Utc::now();
+            Ok(vec![MemoryRecord {
+                id: 5,
+                scope_kind: MemoryScopeKind::User,
+                scope_id: 7,
+                kind: MemoryKind::Preference,
+                content: format!("与「{query}」相关的记忆"),
+                source_message_id: None,
+                source: MemorySource::Tool,
+                confidence: 1.0,
+                dedupe_key: None,
+                superseded_by: None,
+                source_ids: Vec::new(),
+                importance: 3,
+                status: crate::domain::llm::MemoryStatus::Active,
+                expires_at: None,
+                created_at: now,
+                updated_at: now,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_search_tool_is_exposed_and_bypasses_gateway() {
+        let invoker = Arc::new(StubInvoker::default());
+        let reader = Arc::new(StubMemoryReader::default());
+        let bridge = bridge(
+            Vec::new(),
+            Vec::new(),
+            invoker.clone(),
+            false,
+            ToolLimits::default(),
+        )
+        .with_memory_reader(reader.clone());
+
+        let names: Vec<String> = bridge
+            .surface()
+            .await
+            .unwrap()
+            .defs
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(names.contains(&MEMORY_SEARCH_TOOL.to_string()));
+
+        let results = bridge
+            .execute(&[call(
+                MEMORY_SEARCH_TOOL,
+                json!({ "query": "偏好", "limit": 99 }),
+            )])
+            .await;
+        assert!(results[0].output.contains("\"found\":true"));
+        assert!(results[0].output.contains("<memory_context>"));
+        assert!(invoker.calls().is_empty(), "内置检索不得进入网关");
+        let seen = reader.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "偏好");
+        assert_eq!(seen[0].1, 8, "limit 收敛到硬上限 8");
+    }
+
+    #[tokio::test]
+    async fn memory_search_tool_is_hidden_without_reader() {
+        let invoker = Arc::new(StubInvoker::default());
+        let bridge = bridge(
+            Vec::new(),
+            Vec::new(),
+            invoker.clone(),
+            false,
+            ToolLimits::default(),
+        );
+
+        let names: Vec<String> = bridge
+            .surface()
+            .await
+            .unwrap()
+            .defs
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(!names.contains(&MEMORY_SEARCH_TOOL.to_string()));
+
+        let results = bridge
+            .execute(&[call(MEMORY_SEARCH_TOOL, json!({ "query": "偏好" }))])
+            .await;
+        assert!(results[0].output.contains("工具不可用"));
+        assert!(invoker.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_search_tool_rejects_blank_query() {
+        let reader = Arc::new(StubMemoryReader::default());
+        let bridge = bridge(
+            Vec::new(),
+            Vec::new(),
+            Arc::new(StubInvoker::default()),
+            false,
+            ToolLimits::default(),
+        )
+        .with_memory_reader(reader.clone());
+
+        let results = bridge
+            .execute(&[call(MEMORY_SEARCH_TOOL, json!({ "query": "   " }))])
+            .await;
+        assert!(results[0].output.contains("query 不能为空"));
+        assert!(reader.seen.lock().unwrap().is_empty());
     }
 
     /// 参数记录桩：用于断言知识空间收窄器改写后的入参。

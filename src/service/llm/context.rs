@@ -1,16 +1,18 @@
-//! 上下文装配：把 system、记忆、工作记忆、历史与工具收敛为一次模型输入。
+//! 上下文装配：把 system、摘要、历史、检索、记忆、工作记忆与工具收敛为一次模型输入。
 //!
 //! 边界：
 //! - 历史读取是唯一 I/O；排序、预算、截断与渲染都是纯函数，可直接单测；
+//! - 逻辑段顺序固定为 pinned / summary / recent / retrieved / memory / working / tool，
+//!   预算按同一顺序分配，段元数据与排序共用 [`CONTEXT_SECTION_ORDER`]；
 //! - system 只在这里合成，动态数据一律放在 user / tool 消息；
-//! - 记忆与工作记忆不落库，只对本次模型调用生效。
+//! - 检索、记忆与工作记忆不落库，只对本次模型调用生效。
 
 use serde_json::json;
 
 use crate::domain::llm::{
-    ChatMessage, ConversationRepository, Role, ToolDef, ToolResultBudget, ToolRound,
-    ToolRoundPrune, compact, compose_system_prompt, estimate_text_tokens, estimate_tokens,
-    language_directive, prune_tool_rounds,
+    ChatMessage, ConversationRepository, Role, SummaryStrategy, ToolDef, ToolResultBudget,
+    ToolRound, ToolRoundPrune, compact, compose_system_prompt, estimate_text_tokens,
+    estimate_tokens, language_directive, prune_tool_rounds,
 };
 use crate::service::llm::conversation::ConversationService;
 
@@ -25,6 +27,20 @@ const MAX_WORKING_TOKENS: i64 = 400;
 const MAX_SUMMARY_TOKENS: usize = 1000;
 /// recent 最低保留：6 轮约 12 条消息。
 const MIN_RECENT_MESSAGES: usize = 12;
+
+/// 逻辑段顺序：同时用于预算分配与 `context_meta` 回放定位。
+///
+/// `retrieved` 是外部检索段（知识库 / RAG）的接入点，未产生检索结果时跳过；
+/// 渲染顺序保证越靠近生成点的内容越具体：recent → retrieved → memory → 当前问题。
+pub const CONTEXT_SECTION_ORDER: [&str; 7] = [
+    "pinned",
+    "summary",
+    "recent",
+    "retrieved",
+    "memory",
+    "working",
+    "tool",
+];
 
 /// 上一轮回复与用户意图不匹配时追加的系统提示。
 pub const RETRY_DIRECTIVE: &str =
@@ -46,10 +62,16 @@ pub struct ContextInput<'a> {
     pub user_prompt: Option<&'a str>,
     /// 提示词版本 id；提示词管理未接线时为空
     pub prompt_version: Option<i64>,
-    /// 是否因上一轮回复不相关而重试
+    /// 是否重试本轮（相关性纠偏或输出契约纠偏）
     pub retry: bool,
+    /// 自定义纠偏指令；为空时使用固定文案 [`RETRY_DIRECTIVE`]
+    pub retry_hint: Option<&'a str>,
+    /// 外部检索块（知识库 / RAG）；为空表示本轮无检索结果
+    pub retrieved: Option<&'a str>,
     /// 记忆注入块；为空表示不注入
     pub memory_block: Option<&'a str>,
+    /// 语义摘要策略；为空或返回 None 时使用抽取式摘要
+    pub summarizer: Option<&'a dyn SummaryStrategy>,
     /// 本轮注入的记忆 id
     pub memory_ids: &'a [i64],
     /// 记忆块指纹
@@ -78,6 +100,8 @@ pub struct BuiltContext {
     pub rounds: Vec<ToolRound>,
     /// 段 token、记忆 / 摘要 / 工作记忆标记
     pub meta: serde_json::Value,
+    /// 历史是否被压缩：runner 据此在压缩后补召回一次长期记忆
+    pub compacted: bool,
 }
 
 /// 上下文装配器：历史读取异步，后续排序与渲染走纯函数。
@@ -135,13 +159,14 @@ impl<'a> ContextBuilder<'a> {
         // 重试纠偏属于本轮指令：先写入 user 段，再前置记忆，得到「记忆 → 纠偏 → 原文」。
         // 不进入 system，避免同一 run 内两次调用的 system 前缀不一致。
         if input.retry {
-            prepend_to_last_user(&mut messages, RETRY_DIRECTIVE);
+            prepend_to_last_user(&mut messages, input.retry_hint.unwrap_or(RETRY_DIRECTIVE));
         }
         // 管理员配置的用户提示词同属本轮指令：紧跟纠偏之后、原文之前，不落库
         if let Some(prompt) = input.user_prompt.filter(|text| !text.trim().is_empty()) {
             prepend_to_last_user(&mut messages, prompt);
         }
 
+        let mut compacted = false;
         if input.token_budget > 0 {
             let reserved = system_tokens + tools_tokens + tool_result_tokens + working_tokens;
             let history_budget = input.token_budget.saturating_sub(reserved);
@@ -158,13 +183,30 @@ impl<'a> ContextBuilder<'a> {
                     "上下文预算不足：最近 {keep} 条消息需要 {recent_tokens} token，可用 {history_budget}"
                 );
             }
-            let compaction = compact(
+            let mut compaction = compact(
                 &mut messages,
                 history_budget,
                 MIN_RECENT_MESSAGES,
                 MAX_SUMMARY_TOKENS,
             );
-            if compaction.is_compacted() {
+            compacted = compaction.is_compacted();
+            if compacted {
+                // 语义摘要替换抽取式结果；失败或为空时保留抽取式，不阻断本轮对话
+                if let Some(summarizer) = input.summarizer {
+                    if let Some(content) = summarizer
+                        .summarize(
+                            input.conversation_id,
+                            &compaction.dropped_messages,
+                            MAX_SUMMARY_TOKENS,
+                        )
+                        .await
+                    {
+                        if let Some(message) = messages.first_mut() {
+                            message.content = content;
+                        }
+                        compaction.estimated_tokens = estimate_tokens(&messages);
+                    }
+                }
                 tracing::debug!(
                     conversation_id = input.conversation_id,
                     dropped = compaction.dropped,
@@ -175,7 +217,9 @@ impl<'a> ContextBuilder<'a> {
             trim_history_to_budget(&mut messages, history_budget);
         }
 
-        // memory 是最后一级预算：放不下时整块放弃，不挤占 recent 与工具结果
+        // retrieved 与 memory 是 recent 之后的两级数据段：按段顺序依序让位，
+        // memory 最后放弃，保证与当前问题最相关的偏好不会先被挤掉。
+        let mut retrieved_used = input.retrieved.filter(|block| !block.trim().is_empty());
         let mut memory_used = input.memory_block.filter(|block| !block.trim().is_empty());
         if input.token_budget > 0 {
             let base = system_tokens
@@ -189,14 +233,18 @@ impl<'a> ContextBuilder<'a> {
                     input.token_budget
                 );
             }
-            if let Some(block) = memory_used {
-                if estimate_text_tokens(block) > input.token_budget.saturating_sub(base) {
-                    memory_used = None;
-                }
-            }
+            let remaining = input.token_budget - base;
+            let (fitted_retrieved, fitted_memory, _) =
+                fit_data_segments(retrieved_used, memory_used, remaining);
+            retrieved_used = fitted_retrieved;
+            memory_used = fitted_memory;
         }
 
+        // 先前置 memory 再前置 retrieved：最终顺序为 retrieved → memory → 本轮问题
         if let Some(block) = memory_used {
+            prepend_to_last_user(&mut messages, block);
+        }
+        if let Some(block) = retrieved_used {
             prepend_to_last_user(&mut messages, block);
         }
         if let Some(block) = working_state.as_deref() {
@@ -222,6 +270,7 @@ impl<'a> ContextBuilder<'a> {
                 ids: memory_ids,
                 hash: memory_hash,
             },
+            retrieved_used,
             input.prompt_version,
             working_state.as_deref(),
         );
@@ -230,6 +279,7 @@ impl<'a> ContextBuilder<'a> {
             messages,
             rounds: rounds.rounds,
             meta,
+            compacted,
         })
     }
 }
@@ -257,7 +307,7 @@ fn estimate_tool_result_tokens(pruned: &ToolRoundPrune) -> i64 {
 }
 
 /// 按 token 上限截断文本；用于工作记忆的硬上限。
-fn truncate_to_tokens(text: &str, max_tokens: i64) -> String {
+pub(crate) fn truncate_to_tokens(text: &str, max_tokens: i64) -> String {
     if max_tokens <= 0 {
         return String::new();
     }
@@ -367,6 +417,31 @@ struct MemoryMeta<'a> {
     hash: Option<&'a str>,
 }
 
+/// 按固定顺序分配 recent 之后的剩余预算：retrieved 先，memory 后（memory 最后让位）。
+///
+/// 段放不下时整块放弃，不做半截截断；返回保留的两段与剩余 token。
+fn fit_data_segments<'a>(
+    retrieved: Option<&'a str>,
+    memory: Option<&'a str>,
+    remaining: i64,
+) -> (Option<&'a str>, Option<&'a str>, i64) {
+    let mut available = remaining;
+    let retrieved = match retrieved {
+        Some(block) => {
+            let cost = estimate_text_tokens(block);
+            if cost <= available {
+                available -= cost;
+                Some(block)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let memory = memory.filter(|block| estimate_text_tokens(block) <= available);
+    (retrieved, memory, available)
+}
+
 /// 记录本次上下文装配的结构化元数据：只记 token 估算与标记，不记正文。
 fn context_meta(
     system: &str,
@@ -374,13 +449,17 @@ fn context_meta(
     tools: &[ToolDef],
     pruned: &ToolRoundPrune,
     memory: MemoryMeta<'_>,
+    retrieved: Option<&str>,
     prompt_version: Option<i64>,
     working_state: Option<&str>,
 ) -> serde_json::Value {
     let system_tokens = estimate_text_tokens(system);
     let memory_tokens = memory.block.map(estimate_text_tokens).unwrap_or(0);
+    let retrieved_tokens = retrieved.map(estimate_text_tokens).unwrap_or(0);
     let message_tokens = estimate_tokens(messages);
-    let history_tokens = message_tokens.saturating_sub(memory_tokens);
+    let history_tokens = message_tokens
+        .saturating_sub(memory_tokens)
+        .saturating_sub(retrieved_tokens);
     let working_tokens = working_state.map(estimate_text_tokens).unwrap_or(0);
     let tools_tokens = estimate_tools_tokens(tools);
     let tool_result_tokens = estimate_tool_result_tokens(pruned);
@@ -390,8 +469,10 @@ fn context_meta(
         .as_deref()
         .map(crate::infra::observability::stable_content_hash);
     json!({
-        "sectionOrder": ["pinned", "summary", "recent", "memory", "working", "tool"],
+        "sectionOrder": CONTEXT_SECTION_ORDER,
         "systemTokens": system_tokens,
+        "retrievedTokens": retrieved_tokens,
+        "retrievedPresent": retrieved.is_some(),
         "memoryTokens": memory_tokens,
         "historyTokens": history_tokens,
         "workingTokens": working_tokens,
@@ -509,6 +590,7 @@ mod tests {
             confidence: 1.0,
             dedupe_key: None,
             superseded_by: None,
+            source_ids: Vec::new(),
             importance: 4,
             status: MemoryStatus::Active,
             expires_at: None,
@@ -616,6 +698,9 @@ mod tests {
             user_prompt: None,
             prompt_version: None,
             retry,
+            retry_hint: None,
+            summarizer: None,
+            retrieved: None,
             memory_block: Some("<memory_context>偏好中文</memory_context>"),
             memory_ids: &ids,
             memory_hash: Some("hash"),
@@ -672,14 +757,25 @@ mod tests {
                 ids: &[3, 9],
                 hash: Some("fp"),
             },
+            None,
             Some(12),
             Some(working),
         );
         assert_eq!(
             meta["sectionOrder"],
-            json!(["pinned", "summary", "recent", "memory", "working", "tool"]),
+            json!([
+                "pinned",
+                "summary",
+                "recent",
+                "retrieved",
+                "memory",
+                "working",
+                "tool"
+            ]),
             "段顺序必须稳定，供回放定位"
         );
+        assert_eq!(meta["retrievedPresent"], false);
+        assert_eq!(meta["retrievedTokens"], 0);
         assert_eq!(meta["memoryIds"], json!([3, 9]));
         assert_eq!(meta["memoryHash"], "fp");
         assert_eq!(meta["memorySnapshot"], memory, "回放快照保留渲染块正文");
@@ -715,6 +811,7 @@ mod tests {
                 ids: &[],
                 hash: Some("fp"),
             },
+            None,
             None,
             None,
         );
@@ -777,6 +874,9 @@ mod tests {
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: None,
                 memory_block: Some(&memory),
                 memory_ids: &[1],
                 memory_hash: Some("test-hash"),
@@ -833,6 +933,9 @@ mod tests {
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: None,
                 memory_block: Some(&other_memory),
                 memory_ids: &[1],
                 memory_hash: Some("other-hash"),
@@ -882,6 +985,9 @@ mod tests {
                 user_prompt: Some("按表格回答"),
                 prompt_version: Some(42),
                 retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: None,
                 memory_block: None,
                 memory_ids: &[],
                 memory_hash: None,
@@ -920,6 +1026,9 @@ mod tests {
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: None,
                 memory_block: None,
                 memory_ids: &[],
                 memory_hash: None,
@@ -959,6 +1068,9 @@ mod tests {
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: None,
                 memory_block: Some(&memory),
                 memory_ids: &[1],
                 memory_hash: Some("hash"),
@@ -1007,6 +1119,9 @@ mod tests {
                 user_prompt: None,
                 prompt_version: None,
                 retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: None,
                 memory_block: None,
                 memory_ids: &[],
                 memory_hash: None,
@@ -1045,6 +1160,9 @@ mod tests {
             user_prompt: None,
             prompt_version: None,
             retry: false,
+            retry_hint: None,
+            summarizer: None,
+            retrieved: None,
             memory_block: None,
             memory_ids: &[],
             memory_hash: None,
@@ -1071,5 +1189,142 @@ mod tests {
             !system.contains("始终使用简体中文"),
             "未提供语言时不追加约束"
         );
+    }
+
+    #[tokio::test]
+    async fn retrieved_renders_between_recent_and_memory() {
+        let repo = StubRepo {
+            history: vec![ConversationMessage {
+                id: 1,
+                role: Role::User,
+                content: "本轮问题".to_string(),
+                created_at: Utc::now(),
+            }],
+        };
+        let built = ContextBuilder::new(&repo)
+            .build(ContextInput {
+                conversation_id: 1,
+                token_budget: 0,
+                system_prompt: "你是助手",
+                locale: None,
+                tool_hint: None,
+                user_prompt: None,
+                prompt_version: None,
+                retry: false,
+                retry_hint: None,
+                summarizer: None,
+                retrieved: Some("<retrieved_context>检索片段</retrieved_context>"),
+                memory_block: Some("<memory_context>偏好中文</memory_context>"),
+                memory_ids: &[],
+                memory_hash: None,
+                working_state: None,
+                tools: &[],
+                rounds: &[],
+                tool_result_max_tokens: 4000,
+                tool_result_total_tokens: 8000,
+                tool_result_max_rounds: 4,
+            })
+            .await
+            .unwrap();
+
+        let last_user = built.messages.last().expect("应保留本轮用户消息");
+        assert_eq!(last_user.role, Role::User);
+        let retrieved_at = last_user.content.find("检索片段").expect("应注入检索段");
+        let memory_at = last_user.content.find("偏好中文").expect("应注入记忆段");
+        assert!(retrieved_at < memory_at, "检索段应排在记忆段之前");
+        assert!(last_user.content.ends_with("本轮问题"));
+        assert_eq!(built.meta["retrievedPresent"], true);
+        assert!(built.meta["retrievedTokens"].as_i64().unwrap() > 0);
+    }
+
+    /// 返回固定语义摘要的策略桩。
+    struct StubSummary;
+
+    #[async_trait::async_trait]
+    impl SummaryStrategy for StubSummary {
+        async fn summarize(
+            &self,
+            _conversation_id: i64,
+            dropped: &[ChatMessage],
+            _max_tokens: usize,
+        ) -> Option<String> {
+            assert_eq!(dropped.len(), 4, "只折叠最早四条消息");
+            Some("<conversation_summary>\n语义摘要\n</conversation_summary>".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_summary_replaces_extractive_result() {
+        let content = "旧消息".repeat(80);
+        let repo = StubRepo {
+            history: (1..=16)
+                .map(|id| ConversationMessage {
+                    id,
+                    role: Role::User,
+                    content: content.clone(),
+                    created_at: Utc::now(),
+                })
+                .collect(),
+        };
+        let built = ContextBuilder::new(&repo)
+            .build(ContextInput {
+                conversation_id: 1,
+                token_budget: 4000,
+                system_prompt: "你是助手",
+                locale: None,
+                tool_hint: None,
+                user_prompt: None,
+                prompt_version: None,
+                retry: false,
+                retry_hint: None,
+                summarizer: Some(&StubSummary),
+                retrieved: None,
+                memory_block: None,
+                memory_ids: &[],
+                memory_hash: None,
+                working_state: None,
+                tools: &[],
+                rounds: &[],
+                tool_result_max_tokens: 4000,
+                tool_result_total_tokens: 8000,
+                tool_result_max_rounds: 4,
+            })
+            .await
+            .unwrap();
+
+        let summary = built.messages.first().expect("压缩后应有摘要消息");
+        assert!(summary.content.contains("语义摘要"));
+        assert!(
+            !summary.content.contains("以下是较早对话的摘要"),
+            "语义摘要应替换抽取式结果"
+        );
+        assert_eq!(built.meta["summaryPresent"], true);
+    }
+
+    #[test]
+    fn data_segments_yield_memory_before_retrieved() {
+        let retrieved = "检索片段";
+        let memory = "偏好中文";
+        let retrieved_tokens = estimate_text_tokens(retrieved);
+        let memory_tokens = estimate_text_tokens(memory);
+
+        // 剩余预算只够检索段：记忆整块放弃
+        let (kept_retrieved, kept_memory, _) =
+            fit_data_segments(Some(retrieved), Some(memory), retrieved_tokens);
+        assert_eq!(kept_retrieved, Some(retrieved));
+        assert_eq!(kept_memory, None);
+
+        // 两段都放得下
+        let (kept_retrieved, kept_memory, _) = fit_data_segments(
+            Some(retrieved),
+            Some(memory),
+            retrieved_tokens + memory_tokens,
+        );
+        assert_eq!(kept_retrieved, Some(retrieved));
+        assert_eq!(kept_memory, Some(memory));
+
+        // 检索段都放不下时两段都跳过，不做半截截断
+        let (kept_retrieved, kept_memory, _) = fit_data_segments(Some(retrieved), Some(memory), 0);
+        assert!(kept_retrieved.is_none() && kept_memory.is_none());
     }
 }

@@ -485,6 +485,8 @@ pub struct RunState {
     tool_results: Vec<ToolResult>,
     rounds: Vec<ToolRound>,
     retry_prompt_count: u8,
+    contract_retried: bool,
+    retry_directive: Option<String>,
     last_tool_signature: Option<String>,
 }
 
@@ -497,6 +499,8 @@ impl RunState {
             tool_results: Vec::new(),
             rounds: Vec::new(),
             retry_prompt_count: 0,
+            contract_retried: false,
+            retry_directive: None,
             last_tool_signature: None,
         }
     }
@@ -553,6 +557,7 @@ impl RunState {
     /// 进入纠偏重试：清空上一轮回复、工具结果与轮次，避免半轮结果进入下一轮。
     pub fn begin_retry(&mut self) {
         self.retry_prompt_count = self.retry_prompt_count.saturating_add(1);
+        self.retry_directive = None;
         self.completion = None;
         self.tool_results.clear();
         self.rounds.clear();
@@ -561,6 +566,25 @@ impl RunState {
     /// 是否已触发纠偏重试：决定系统提示是否追加纠偏指令。
     pub fn retry_requested(&self) -> bool {
         self.retry_prompt_count > 0
+    }
+
+    /// 输出契约失败后是否还能纠偏一次。
+    pub fn can_retry_contract(&self) -> bool {
+        !self.contract_retried
+    }
+
+    /// 进入输出契约纠偏重试：只允许一次，并带上校验摘要。
+    pub fn begin_contract_retry(&mut self, error: String) {
+        self.contract_retried = true;
+        self.retry_directive = Some(contract_retry_directive(&error));
+        self.completion = None;
+        self.tool_results.clear();
+        self.rounds.clear();
+    }
+
+    /// 当前重试附带的纠偏指令；无则返回 None。
+    pub fn retry_directive(&self) -> Option<&str> {
+        self.retry_directive.as_deref()
     }
 
     /// 记录一次模型输出：更新连续空输出计数并保存本轮结果。
@@ -612,6 +636,13 @@ impl RunState {
         self.snapshot.input_tokens = self.snapshot.input_tokens.saturating_add(usage.input);
         self.snapshot.output_tokens = self.snapshot.output_tokens.saturating_add(usage.output);
     }
+}
+
+/// 输出契约纠偏指令：明确要求只输出 JSON，并附校验摘要。
+fn contract_retry_directive(error: &str) -> String {
+    format!(
+        "上一次回复不符合输出契约：{error}。请只输出符合约定 JSON Schema 的 JSON，不要添加解释或代码围栏。"
+    )
 }
 
 /// 工具调用批次签名：同工具同参数视为重复。

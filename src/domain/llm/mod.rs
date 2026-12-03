@@ -15,7 +15,10 @@ mod conversation;
 mod intent;
 mod memory;
 mod model;
+mod model_catalog;
+mod model_repo;
 mod observability;
+mod query;
 mod repo;
 mod run;
 mod run_repo;
@@ -35,17 +38,24 @@ pub use intent::{
     is_relevant_completion, language_directive, understand_intent,
 };
 pub use memory::{
-    MemoryKind, MemoryRecord, MemoryRejection, MemoryRepository, MemoryScopeKind, MemorySource,
-    MemoryStatus, NewMemory, conflict_slot, extract_keywords, is_expired,
+    MemoryKind, MemoryPage, MemoryRecord, MemoryRejection, MemoryRepository, MemoryScopeKind,
+    MemorySource, MemoryStatus, NewMemory, conflict_slot, extract_keywords, is_expired,
     is_explicit_memory_request, normalize_dedupe_key, redact_snapshot_text, render_memory_block,
-    score_memory, screen_memory_content, select_memories, take_within_token_budget,
+    rrf_fuse, score_memory, screen_memory_content, select_memories, select_ranked,
+    take_within_token_budget,
 };
 pub use model::{
     ChatEvent, ChatEventStream, ChatMessage, ChatModel, ChatRequest, Compaction, Completion,
-    ModelError, ModelErrorKind, RetryPolicy, Role, TokenUsage, ToolCall, collect, compact,
-    escape_context_delimiters, estimate_text_tokens, estimate_tokens,
+    ModelError, ModelErrorKind, RetryPolicy, Role, SummaryStrategy, TokenUsage, ToolCall, collect,
+    compact, escape_context_delimiters, estimate_text_tokens, estimate_tokens,
 };
+pub use model_catalog::{ModelCatalog, ModelSpec};
+pub use model_repo::ModelRepository;
 pub use observability::{QueueMetrics, cost_micros};
+pub use query::{
+    ConversationPage, MessagePage, MessageRecord, RunQuery, RunStepDetail, RunSummary,
+    RunSummaryPage, UsageGroupBy, UsageItem, UsageQuery, UsageSummary, UsageTotals,
+};
 pub use repo::{AttachmentInput, ConversationRepository};
 pub use run::{
     NextAction, RunCounters, RunLimits, RunSnapshot, RunState, RunStatus, StepKind, StopReason,

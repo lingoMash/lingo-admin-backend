@@ -1,14 +1,17 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::FromRow;
+use sqlx::{FromRow, Postgres, QueryBuilder};
 
+use crate::domain::ScopeCondition;
 use crate::domain::llm::{
-    NewRun, QueueMetrics, RunCounters, RunRecord, RunRepository, RunStatus, StepInput, StepKind,
-    StopReason, StoredStep,
+    NewRun, QueueMetrics, RunCounters, RunQuery, RunRecord, RunRepository, RunStatus,
+    RunStepDetail, RunSummary, RunSummaryPage, StepInput, StepKind, StopReason, StoredStep,
+    UsageGroupBy, UsageItem, UsageQuery, UsageSummary, UsageTotals,
 };
 
 use super::PgStore;
+use super::scope_sql::{push_llm_run_scope, push_llm_usage_scope};
 
 /// 运行行的读取投影：所有查询共用同一组列，避免遗漏字段。
 const RUN_COLUMNS: &str = "id, conversation_id, user_id, dept_id, status, step_count, \
@@ -126,12 +129,159 @@ impl From<CounterRow> for RunCounters {
     }
 }
 
+/// 只读运行投影：比运行链路多带创建 / 开始 / 结束时间。
+#[derive(Debug, FromRow)]
+struct RunSummaryRow {
+    id: i64,
+    conversation_id: i64,
+    user_id: i64,
+    dept_id: Option<i64>,
+    status: String,
+    stop_reason: Option<String>,
+    step_count: i32,
+    tool_call_count: i32,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+    attempt: i32,
+    trace_id: Option<String>,
+    prompt_version_id: Option<i64>,
+    created_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+impl TryFrom<RunSummaryRow> for RunSummary {
+    type Error = anyhow::Error;
+
+    fn try_from(row: RunSummaryRow) -> Result<Self, Self::Error> {
+        let status = RunStatus::from_db(&row.status)
+            .ok_or_else(|| anyhow::anyhow!("未知运行状态：{}", row.status))?;
+        Ok(Self {
+            id: row.id,
+            conversation_id: row.conversation_id,
+            user_id: row.user_id,
+            dept_id: row.dept_id,
+            status,
+            stop_reason: row.stop_reason,
+            step_count: u32::try_from(row.step_count).unwrap_or(0),
+            tool_call_count: u32::try_from(row.tool_call_count).unwrap_or(0),
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            attempt: u32::try_from(row.attempt).unwrap_or(0),
+            trace_id: row.trace_id,
+            prompt_version_id: row.prompt_version_id,
+            created_at: row.created_at,
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+        })
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct RunStepDetailRow {
+    seq: i32,
+    kind: String,
+    status: String,
+    model: Option<String>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+    latency_ms: Option<i32>,
+    first_token_ms: Option<i32>,
+    error: Option<String>,
+    created_at: DateTime<Utc>,
+    request: Option<Value>,
+    response: Option<Value>,
+}
+
+impl TryFrom<RunStepDetailRow> for RunStepDetail {
+    type Error = anyhow::Error;
+
+    fn try_from(row: RunStepDetailRow) -> Result<Self, Self::Error> {
+        let kind = StepKind::from_db(&row.kind)
+            .ok_or_else(|| anyhow::anyhow!("未知步骤类别：{}", row.kind))?;
+        Ok(Self {
+            seq: row.seq,
+            kind,
+            status: row.status,
+            model: row.model,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            latency_ms: row.latency_ms,
+            first_token_ms: row.first_token_ms,
+            error: row.error,
+            created_at: row.created_at,
+            request: row.request,
+            response: row.response,
+        })
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct UsageItemRow {
+    bucket: String,
+    calls: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+}
+
+impl From<UsageItemRow> for UsageItem {
+    fn from(row: UsageItemRow) -> Self {
+        Self {
+            bucket: row.bucket,
+            calls: row.calls,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct UsageTotalRow {
+    calls: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct UsageTotalsRow {
+    user_tokens: i64,
+    user_cost_micros: i64,
+    dept_tokens: i64,
+    dept_cost_micros: i64,
+}
+
+impl From<UsageTotalsRow> for UsageTotals {
+    fn from(row: UsageTotalsRow) -> Self {
+        Self {
+            user_tokens: row.user_tokens,
+            user_cost_micros: row.user_cost_micros,
+            dept_tokens: row.dept_tokens,
+            dept_cost_micros: row.dept_cost_micros,
+        }
+    }
+}
+
 #[derive(Debug, FromRow)]
 struct StepRow {
     seq: i32,
     kind: String,
+    status: String,
+    model: Option<String>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+    latency_ms: Option<i32>,
+    first_token_ms: Option<i32>,
     response: Option<Value>,
     error: Option<String>,
+    created_at: DateTime<Utc>,
 }
 
 impl TryFrom<StepRow> for StoredStep {
@@ -143,8 +293,16 @@ impl TryFrom<StepRow> for StoredStep {
         Ok(Self {
             seq: u32::try_from(row.seq).unwrap_or(0),
             kind,
+            status: row.status,
+            model: row.model,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            latency_ms: row.latency_ms.map(i64::from),
+            first_token_ms: row.first_token_ms.map(i64::from),
             response: row.response,
             error: row.error,
+            created_at: row.created_at,
         })
     }
 }
@@ -538,7 +696,8 @@ impl RunRepository for PgStore {
 
     async fn steps(&self, run_id: i64) -> anyhow::Result<Vec<StoredStep>> {
         let rows = sqlx::query_as::<_, StepRow>(
-            "SELECT seq, kind, response, error
+            "SELECT seq, kind, status, model, input_tokens, output_tokens, cost_micros,
+                    latency_ms, first_token_ms, response, error, created_at
              FROM llm_run_step
              WHERE run_id = $1
              ORDER BY seq",
@@ -588,6 +747,184 @@ impl RunRepository for PgStore {
         .await?;
         Ok(row.into())
     }
+
+    async fn page_scoped(
+        &self,
+        scope: &ScopeCondition,
+        query: &RunQuery,
+    ) -> anyhow::Result<RunSummaryPage> {
+        let resolved = self.resolve_scope(scope).await?;
+        let page = query.page.max(1);
+        let page_size = query.page_size.clamp(1, 100);
+
+        let mut count_qb: QueryBuilder<'_, Postgres> =
+            QueryBuilder::new("SELECT COUNT(*) FROM llm_run r WHERE ");
+        push_llm_run_scope(&mut count_qb, &resolved);
+        push_run_filters(&mut count_qb, query);
+        let (total,): (i64,) = count_qb.build_query_as().fetch_one(&self.pool).await?;
+
+        let mut list_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+            "SELECT {RUN_SUMMARY_COLUMNS} FROM llm_run r WHERE "
+        ));
+        push_llm_run_scope(&mut list_qb, &resolved);
+        push_run_filters(&mut list_qb, query);
+        list_qb
+            .push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ")
+            .push_bind(page_size)
+            .push(" OFFSET ")
+            .push_bind((page - 1) * page_size);
+        let rows = list_qb
+            .build_query_as::<RunSummaryRow>()
+            .fetch_all(&self.pool)
+            .await?;
+
+        Ok(RunSummaryPage {
+            total,
+            list: rows
+                .into_iter()
+                .map(RunSummary::try_from)
+                .collect::<anyhow::Result<_>>()?,
+        })
+    }
+
+    async fn find_scoped(
+        &self,
+        scope: &ScopeCondition,
+        run_id: i64,
+    ) -> anyhow::Result<Option<RunSummary>> {
+        let resolved = self.resolve_scope(scope).await?;
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+            "SELECT {RUN_SUMMARY_COLUMNS} FROM llm_run r WHERE r.id = "
+        ));
+        qb.push_bind(run_id).push(" AND ");
+        push_llm_run_scope(&mut qb, &resolved);
+        let row = qb
+            .build_query_as::<RunSummaryRow>()
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn step_details(&self, run_id: i64) -> anyhow::Result<Vec<RunStepDetail>> {
+        let rows = sqlx::query_as::<_, RunStepDetailRow>(
+            "SELECT seq, kind, status, model, input_tokens, output_tokens, cost_micros,
+                    latency_ms, first_token_ms, error, created_at, request, response
+             FROM llm_run_step
+             WHERE run_id = $1
+             ORDER BY seq",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(RunStepDetail::try_from)
+            .collect::<anyhow::Result<_>>()
+    }
+
+    async fn usage_totals(
+        &self,
+        user_id: i64,
+        dept_id: Option<i64>,
+    ) -> anyhow::Result<UsageTotals> {
+        // 自然日口径与用量写入保持一致：Asia/Shanghai 当天
+        let row = sqlx::query_as::<_, UsageTotalsRow>(
+            "SELECT
+                 COALESCE(SUM(input_tokens + output_tokens)
+                     FILTER (WHERE user_id = $1), 0)::bigint AS user_tokens,
+                 COALESCE(SUM(cost_micros)
+                     FILTER (WHERE user_id = $1), 0)::bigint AS user_cost_micros,
+                 COALESCE(SUM(input_tokens + output_tokens)
+                     FILTER (WHERE $2::bigint IS NOT NULL AND dept_id = $2), 0)::bigint
+                     AS dept_tokens,
+                 COALESCE(SUM(cost_micros)
+                     FILTER (WHERE $2::bigint IS NOT NULL AND dept_id = $2), 0)::bigint
+                     AS dept_cost_micros
+             FROM llm_usage_daily
+             WHERE day = (now() AT TIME ZONE 'Asia/Shanghai')::date",
+        )
+        .bind(user_id)
+        .bind(dept_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
+    }
+
+    async fn usage_scoped(
+        &self,
+        scope: &ScopeCondition,
+        query: &UsageQuery,
+    ) -> anyhow::Result<UsageSummary> {
+        let resolved = self.resolve_scope(scope).await?;
+        let bucket_expr = match query.group_by {
+            UsageGroupBy::Day => "g.day::text",
+            UsageGroupBy::Model => "g.model",
+        };
+
+        let mut total_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+            "SELECT COALESCE(SUM(g.calls), 0)::bigint AS calls,
+                    COALESCE(SUM(g.input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(g.output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(g.cost_micros), 0)::bigint AS cost_micros
+             FROM llm_usage_daily g WHERE g.day >= ",
+        );
+        total_qb
+            .push_bind(query.from)
+            .push(" AND g.day <= ")
+            .push_bind(query.to)
+            .push(" AND ");
+        push_llm_usage_scope(&mut total_qb, &resolved);
+        let total: UsageTotalRow = total_qb.build_query_as().fetch_one(&self.pool).await?;
+
+        let mut item_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("SELECT ");
+        item_qb
+            .push(bucket_expr)
+            .push(
+                " AS bucket,
+                    COALESCE(SUM(g.calls), 0)::bigint AS calls,
+                    COALESCE(SUM(g.input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(g.output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(g.cost_micros), 0)::bigint AS cost_micros
+                 FROM llm_usage_daily g WHERE g.day >= ",
+            )
+            .push_bind(query.from)
+            .push(" AND g.day <= ")
+            .push_bind(query.to)
+            .push(" AND ");
+        push_llm_usage_scope(&mut item_qb, &resolved);
+        item_qb
+            .push(" GROUP BY ")
+            .push(bucket_expr)
+            .push(" ORDER BY bucket");
+        let items = item_qb
+            .build_query_as::<UsageItemRow>()
+            .fetch_all(&self.pool)
+            .await?;
+
+        Ok(UsageSummary {
+            calls: total.calls,
+            input_tokens: total.input_tokens,
+            output_tokens: total.output_tokens,
+            cost_micros: total.cost_micros,
+            items: items.into_iter().map(Into::into).collect(),
+        })
+    }
+}
+
+/// 运行摘要列：列表与详情共用，避免两处字段漂移。
+const RUN_SUMMARY_COLUMNS: &str = "r.id, r.conversation_id, r.user_id, r.dept_id, r.status, \
+     r.stop_reason, r.step_count, r.tool_call_count, r.input_tokens, r.output_tokens, \
+     r.cost_micros, r.attempt, r.trace_id, r.prompt_version_id, r.created_at, r.started_at, \
+     r.finished_at";
+
+/// 追加运行列表的可选过滤条件。
+fn push_run_filters(qb: &mut QueryBuilder<'_, Postgres>, query: &RunQuery) {
+    if let Some(status) = query.status {
+        qb.push(" AND r.status = ").push_bind(status.as_str());
+    }
+    if let Some(conversation_id) = query.conversation_id {
+        qb.push(" AND r.conversation_id = ")
+            .push_bind(conversation_id);
+    }
 }
 
 #[cfg(test)]
@@ -595,9 +932,10 @@ mod pg_tests {
     use serde_json::json;
 
     use super::*;
+    use crate::domain::ScopeCondition;
     use crate::domain::llm::{
         Completion, DEFAULT_CONVERSATION_TITLE, StopReason, TokenUsage, ToolCall, ToolResult,
-        rebuild_from_steps,
+        UsageGroupBy, UsageQuery, rebuild_from_steps,
     };
     use crate::infra::db::test_db;
 
@@ -1054,5 +1392,200 @@ mod pg_tests {
             "界面语言需往返一致"
         );
         assert_eq!(loaded.agent_version_id, Some(8), "Agent 版本锚点需往返一致");
+    }
+
+    #[tokio::test]
+    async fn run_queries_are_scope_filtered_and_usage_aggregates() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool, ids.clone());
+
+        let owner = ids.next_id().unwrap();
+        let peer = ids.next_id().unwrap();
+        let owner_conversation = crate::domain::llm::ConversationRepository::create(
+            &store,
+            owner,
+            DEFAULT_CONVERSATION_TITLE,
+        )
+        .await
+        .unwrap();
+        let peer_conversation = crate::domain::llm::ConversationRepository::create(
+            &store,
+            peer,
+            DEFAULT_CONVERSATION_TITLE,
+        )
+        .await
+        .unwrap();
+
+        let new_run = |conversation_id: i64, user_id: i64, dept_id: i64| NewRun {
+            conversation_id,
+            user_id,
+            dept_id: Some(dept_id),
+            max_steps: 24,
+            max_tool_calls: 48,
+            max_attempts: 3,
+            deadline_at: None,
+            prompt_version_id: None,
+            agent_id: None,
+            agent_version_id: None,
+            locale: None,
+        };
+        let owner_run = store
+            .create_running(new_run(owner_conversation.id, owner, 10), "query-test", 60)
+            .await
+            .unwrap()
+            .id;
+        let peer_run = store
+            .create(new_run(peer_conversation.id, peer, 20))
+            .await
+            .unwrap()
+            .id;
+
+        // 成功模型调用：既产生步骤明细，也写入按天用量
+        let completion = Completion {
+            content: "回答".to_string(),
+            usage: TokenUsage {
+                input: 11,
+                output: 7,
+                total: 18,
+            },
+            ..Completion::default()
+        };
+        store
+            .append_step(
+                owner_run,
+                &StepInput::model_call(&completion, "stub", 10).with_cost(50, Some(3)),
+            )
+            .await
+            .unwrap();
+
+        let steps = store.step_details(owner_run).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].model.as_deref(), Some("stub"));
+        assert_eq!(steps[0].status, "succeeded");
+
+        // 本人范围：只能读到自己
+        let self_scope = ScopeCondition::SelfOnly { user_id: owner };
+        let page = store
+            .page_scoped(&self_scope, &RunQuery::default())
+            .await
+            .unwrap();
+        assert!(page.list.iter().all(|run| run.id == owner_run));
+        assert!(
+            store
+                .find_scoped(&self_scope, peer_run)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .find_scoped(&self_scope, owner_run)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 部门范围：命中本部门，不命中他部门
+        let dept_scope = ScopeCondition::Depts {
+            include_descendants: false,
+            ids: vec![10],
+        };
+        let page = store
+            .page_scoped(&dept_scope, &RunQuery::default())
+            .await
+            .unwrap();
+        assert!(page.list.iter().any(|run| run.id == owner_run));
+        assert!(!page.list.iter().any(|run| run.id == peer_run));
+
+        // 用量按模型聚合：本人只有一次 stub 调用
+        let today = Utc::now().date_naive();
+        let usage = store
+            .usage_scoped(
+                &self_scope,
+                &UsageQuery {
+                    from: today - chrono::Duration::days(1),
+                    to: today + chrono::Duration::days(1),
+                    group_by: UsageGroupBy::Model,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage.calls, 1);
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.cost_micros, 50);
+        assert!(
+            usage
+                .items
+                .iter()
+                .any(|item| item.bucket == "stub" && item.calls == 1)
+        );
+
+        // 他人的用量不可见
+        let peer_usage = store
+            .usage_scoped(
+                &ScopeCondition::SelfOnly { user_id: peer },
+                &UsageQuery {
+                    from: today - chrono::Duration::days(1),
+                    to: today + chrono::Duration::days(1),
+                    group_by: UsageGroupBy::Day,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(peer_usage.calls, 0);
+        assert!(peer_usage.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_totals_sum_user_and_dept_for_today() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let store = PgStore::new(pool.clone(), test_db::snowflake());
+        let seed = Utc::now().timestamp_micros();
+        let user = seed;
+        let dept = seed + 1;
+        let peer = seed + 2;
+        for (user_id, input, output, cost) in [(user, 10, 5, 100), (peer, 20, 8, 200)] {
+            sqlx::query(
+                "INSERT INTO llm_usage_daily
+                     (user_id, dept_id, day, model, calls, input_tokens, output_tokens, cost_micros)
+                 VALUES ($1, $2, (now() AT TIME ZONE 'Asia/Shanghai')::date, $3, 1, $4, $5, $6)",
+            )
+            .bind(user_id)
+            .bind(dept)
+            .bind("quota-test-model")
+            .bind(input)
+            .bind(output)
+            .bind(cost)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let totals = store.usage_totals(user, Some(dept)).await.unwrap();
+        assert_eq!(totals.user_tokens, 15);
+        assert_eq!(totals.user_cost_micros, 100);
+        assert_eq!(totals.dept_tokens, 15 + 28);
+        assert_eq!(totals.dept_cost_micros, 300);
+
+        // 无部门时部门维度为 0
+        let no_dept = store.usage_totals(user, None).await.unwrap();
+        assert_eq!(no_dept.dept_tokens, 0);
+        assert_eq!(no_dept.dept_cost_micros, 0);
+
+        sqlx::query(
+            "DELETE FROM llm_usage_daily
+             WHERE model = 'quota-test-model' AND (user_id = $1 OR user_id = $2)",
+        )
+        .bind(user)
+        .bind(peer)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }

@@ -126,6 +126,18 @@ pub fn build(state: AppState) -> Router {
         .route("/system/prompts/{id}/status", put(api::prompt::set_status))
         .route("/system/prompts/{id}/versions", get(api::prompt::versions))
         .route("/system/prompts/{id}/rollback", post(api::prompt::rollback))
+        .route(
+            "/system/prompts/{id}/release",
+            axum::routing::put(api::prompt::set_release).delete(api::prompt::stop_release),
+        )
+        .route(
+            "/system/prompts/{id}/release/promote",
+            post(api::prompt::promote_release),
+        )
+        .route(
+            "/system/prompts/{id}/release/rollback",
+            post(api::prompt::rollback_release),
+        )
         .route("/system/prompts/{id}/eval", post(api::prompt::eval))
         .route("/system/prompts/{id}/evals", get(api::prompt::evals))
         // 知识库（空间 / 目录 / 文档 / 四档空间授权）
@@ -260,10 +272,28 @@ pub fn build(state: AppState) -> Router {
         .route("/llm/agents/{id}/disable", post(api::agent::disable))
         // 聊天附件签名链接刷新（按调用者范围签发）
         .route("/llm/attachments/links", post(api::llm::attachment_links))
+        // LLM 只读查询：我的会话 / 消息
+        .route("/llm/conversations", get(api::llm::conversations))
+        .route(
+            "/llm/conversations/{id}/messages",
+            get(api::llm::conversation_messages),
+        )
+        // 长期记忆：本人可见列表与删除（删除级联失效派生记忆）
+        .route("/llm/memories", get(api::llm::memories))
+        .route("/llm/memories/{id}", delete(api::llm::delete_memory))
+        // LLM 只读查询：运行与用量（按角色数据范围过滤）
+        .route("/llm/runs", get(api::llm::runs))
+        .route("/llm/runs/{id}", get(api::llm::run_detail))
+        .route("/llm/usage", get(api::llm::usage))
         // 消息推送（独立功能：可选用户、在线概览、系统通知下发）
         .route("/system/messages/targets", get(api::message::targets))
         .route("/system/messages/status", get(api::message::status))
         .route("/system/messages/push", post(api::message::push))
+        // 我的消息中心（接收人固定为当前登录用户）
+        .route("/system/messages", get(api::message::mine))
+        .route("/system/messages/unread", get(api::message::unread))
+        .route("/system/messages/read-all", put(api::message::read_all))
+        .route("/system/messages/{id}/read", put(api::message::read))
         // 在线用户监控（实时连接列表 / 强制下线）
         .route("/system/online/users", get(api::online::list))
         .route("/system/online/users/{id}", delete(api::online::kick))
