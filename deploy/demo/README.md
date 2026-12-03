@@ -20,6 +20,21 @@ cd lingo-admin-backend/deploy/demo
 PC_REPO=https://gitee.com/lingo_mash/lingo-admin-pc.git docker compose up -d --build
 ```
 
+## Docker registry access
+
+Docker Hub may be unreachable from mainland China. Configure a registry mirror for the Docker daemon before the first build, for example in `/etc/docker/daemon.json`:
+
+```json
+{
+  "registry-mirrors": [
+    "https://docker.1panel.live",
+    "https://docker.m.daocloud.io"
+  ]
+}
+```
+
+Then restart Docker (`sudo service docker restart`). The `rust:1-bookworm` build stage is large; if a layer stalls, retry or switch to a faster mirror.
+
 ## Demo accounts
 
 | Account | Password | Role | Visible content |
