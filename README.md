@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-000000?logo=rust)](https://www.rust-lang.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 
-公开代码仓：本仓（后端） · [PC 管理端](https://gitee.com/lingo_mash/lingo-admin-pc) · [移动端](https://gitee.com/lingo_mash/lingo-admin-app)。产品主仓为私有仓，不对外发布。
+公开代码仓：本仓（后端） · [PC 管理端](https://gitee.com/lingo_mash/lingo-admin-pc) · [移动端](https://gitee.com/lingo_mash/lingo-admin-app)。
 
 Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、文件存储、实时通道与 LLM 运行时。
 
