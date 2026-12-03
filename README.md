@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-000000?logo=rust)](https://www.rust-lang.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 
-Public repositories: this repository (backend) · [PC admin](https://gitee.com/lingo_mash/lingo-admin-pc) · [mobile](https://gitee.com/lingo_mash/lingo-admin-app).
+Public repositories: this repository (backend) · [PC admin](https://github.com/LingoMash/lingo-admin-pc) · [mobile](https://github.com/LingoMash/lingo-admin-app).
 
 [English](README.md) | [中文](README.zh.md)
 
