@@ -19,38 +19,38 @@ Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、�
 
 ## 最小 Quickstart
 
-以下命令除特别说明外均在 `backend/` 目录执行。
+以下命令除特别说明外均在 `backend/` 目录执行，默认使用 Linux / macOS 的 bash。Windows PowerShell 只需把 `cp` 换成 `Copy-Item`，其余 `psql` 与 `cargo` 命令相同。
 
 1. 安装 PostgreSQL 16 与 pgvector，并手工创建空数据库 `lingo_admin`。程序不会创建数据库、建表或写入种子数据；初始化前必须能从 PostgreSQL 加载 `vector` 扩展。
 2. 手工导入单一初始化脚本：
 
-```powershell
+```bash
 psql "postgres://<user>:<password>@localhost:5432/lingo_admin" -f sql/lingomesh_init.sql
 ```
 
 `lingomesh_init.sql` 已合并模块增量建表与可配置项种子（工具注册表、提示词 / 知识库菜单、种子提示词、默认 Agent、默认存储与上传设置）；后半段幂等，不会覆盖人工修改或角色授权。
 3. 创建本地环境文件，并设置 `DATABASE_URL` 与随机长串 `JWT_SECRET`：
 
-```powershell
-Copy-Item .env.example .env
+```bash
+cp .env.example .env
 ```
 
 4. 生成一对新的 SM2 密钥：
 
-```powershell
+```bash
 cargo run --bin sm2-keygen
 ```
 
 将输出的 `SM2_PRIVATE_KEY` 写入 `backend/.env`，并将同次输出的 `VITE_CRYPTO_PUBLIC_KEY` 写入 `pc/.env`。两者必须配对，真实私钥不得提交。默认 `crypto.enabled=true`，缺少私钥会阻止启动。
 5. 执行版本化迁移（全新库与存量库都执行）：
 
-```powershell
+```bash
 cargo run --bin lingo-admin-migrate
 ```
 
 6. 启动后端：
 
-```powershell
+```bash
 cargo run --features nats-bus,llm-genai
 ```
 
@@ -155,7 +155,7 @@ cross build --release --locked --target aarch64-unknown-linux-gnu --features nat
 
 每次模型调用会把渲染后的记忆段写入 `llm_run_step.context_meta.memorySnapshot`，并用稳定 SHA-256 指纹校验。记忆被删除或替代后，仍可从运行步骤复现当轮注入内容。
 
-```powershell
+```bash
 cargo run --bin llm-replay -- --run-id 123
 ```
 
