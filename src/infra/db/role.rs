@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, Transaction};
@@ -266,6 +268,33 @@ impl RoleRepository for PgStore {
             tool_ids: tool_rows.into_iter().map(|(id,)| id).collect(),
             dept_ids: dept_rows.into_iter().map(|(id,)| id).collect(),
         })
+    }
+
+    async fn all_grants(&self) -> anyhow::Result<HashMap<i64, RoleGrants>> {
+        let menu_rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT role_id, menu_id FROM sys_role_menu ORDER BY role_id, menu_id")
+                .fetch_all(&self.pool)
+                .await?;
+        let tool_rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT role_id, tool_id FROM sys_role_tool ORDER BY role_id, tool_id")
+                .fetch_all(&self.pool)
+                .await?;
+        let dept_rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT role_id, dept_id FROM sys_role_dept ORDER BY role_id, dept_id")
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut grants: HashMap<i64, RoleGrants> = HashMap::new();
+        for (role_id, menu_id) in menu_rows {
+            grants.entry(role_id).or_default().menu_ids.push(menu_id);
+        }
+        for (role_id, tool_id) in tool_rows {
+            grants.entry(role_id).or_default().tool_ids.push(tool_id);
+        }
+        for (role_id, dept_id) in dept_rows {
+            grants.entry(role_id).or_default().dept_ids.push(dept_id);
+        }
+        Ok(grants)
     }
 
     async fn replace_grants(

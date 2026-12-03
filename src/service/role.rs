@@ -717,10 +717,17 @@ pub async fn visible_roles(
     caller: &CallerContext,
 ) -> Result<Vec<RoleView>, AppError> {
     let all = roles.list_all().await?;
+    // 一次取全量授权与调用者授权集合，避免逐角色重复查询（角色数量多时是 N+1）。
+    let grants_by_role = roles.all_grants().await?;
+    let caller_sets = if caller.is_super {
+        None
+    } else {
+        Some(caller_grant_sets(roles, caller).await?)
+    };
     let mut views = Vec::new();
 
     for role in all {
-        let grants = roles.grants(role.id).await?;
+        let grants = grants_by_role.get(&role.id).cloned().unwrap_or_default();
         if caller.is_super {
             let editable = role.code != SUPER_ROLE_CODE;
             views.push(RoleView {
@@ -734,7 +741,10 @@ pub async fn visible_roles(
         if role.code == SUPER_ROLE_CODE {
             continue;
         }
-        if !role_visible_with_grants(roles, caller, &role, &grants).await? {
+        let Some(caller_sets) = caller_sets.as_ref() else {
+            continue;
+        };
+        if !role_visible_with_grants(caller, &role, &grants, caller_sets) {
             continue;
         }
         views.push(RoleView {
@@ -761,49 +771,84 @@ pub async fn assignable_role_ids(
         .collect())
 }
 
-async fn role_visible(
-    roles: &dyn RoleRepository,
-    caller: &CallerContext,
-    role: &Role,
-) -> Result<bool, AppError> {
-    let grants = roles.grants(role.id).await?;
-    role_visible_with_grants(roles, caller, role, &grants).await
+/// 调用者的有效授权集合：列表与单角色判定共用，避免重复查询。
+struct CallerGrantSets {
+    menus: HashSet<i64>,
+    tools: HashSet<i64>,
+    depts: HashSet<i64>,
 }
 
-async fn role_visible_with_grants(
+async fn caller_grant_sets(
     roles: &dyn RoleRepository,
     caller: &CallerContext,
-    role: &Role,
-    grants: &crate::domain::RoleGrants,
-) -> Result<bool, AppError> {
-    if caller.is_super {
-        return Ok(true);
-    }
-    if rank_data_scope(&role.data_scope) > caller.scope_rank {
-        return Ok(false);
-    }
-
-    let caller_menus: HashSet<i64> = roles
+) -> Result<CallerGrantSets, AppError> {
+    let menus = roles
         .menu_ids_of_user(caller.user_id)
         .await?
         .into_iter()
         .collect();
-    let caller_tools: HashSet<i64> = roles
+    let tools = roles
         .tool_ids_of_user(caller.user_id)
         .await?
         .into_iter()
         .collect();
-    let caller_depts: HashSet<i64> = caller
+    let depts = caller
         .dept_subtree
         .clone()
         .unwrap_or_default()
         .into_iter()
         .collect();
+    Ok(CallerGrantSets {
+        menus,
+        tools,
+        depts,
+    })
+}
 
-    let menu_ok = grants.menu_ids.iter().all(|id| caller_menus.contains(id));
-    let tool_ok = grants.tool_ids.iter().all(|id| caller_tools.contains(id));
-    let dept_ok = grants.dept_ids.iter().all(|id| caller_depts.contains(id));
-    Ok(menu_ok && tool_ok && dept_ok)
+async fn role_visible(
+    roles: &dyn RoleRepository,
+    caller: &CallerContext,
+    role: &Role,
+) -> Result<bool, AppError> {
+    if caller.is_super {
+        return Ok(true);
+    }
+    let grants = roles.grants(role.id).await?;
+    let caller_sets = caller_grant_sets(roles, caller).await?;
+    Ok(role_visible_with_grants(
+        caller,
+        role,
+        &grants,
+        &caller_sets,
+    ))
+}
+
+fn role_visible_with_grants(
+    caller: &CallerContext,
+    role: &Role,
+    grants: &crate::domain::RoleGrants,
+    caller_sets: &CallerGrantSets,
+) -> bool {
+    if caller.is_super {
+        return true;
+    }
+    if rank_data_scope(&role.data_scope) > caller.scope_rank {
+        return false;
+    }
+
+    let menu_ok = grants
+        .menu_ids
+        .iter()
+        .all(|id| caller_sets.menus.contains(id));
+    let tool_ok = grants
+        .tool_ids
+        .iter()
+        .all(|id| caller_sets.tools.contains(id));
+    let dept_ok = grants
+        .dept_ids
+        .iter()
+        .all(|id| caller_sets.depts.contains(id));
+    menu_ok && tool_ok && dept_ok
 }
 
 /// 补齐全量菜单中给定节点的祖先，保证展示树的父级完整。
@@ -1020,6 +1065,70 @@ mod tests {
         let keep: HashSet<i64> = [3, 4].into_iter().collect();
         let result = include_ancestors(&all, &keep);
         assert_eq!(result, [1, 2, 3, 4].into_iter().collect());
+    }
+
+    #[test]
+    fn role_visibility_requires_subset_of_caller_grants() {
+        let caller = CallerContext {
+            user_id: 1,
+            dept_id: Some(10),
+            is_super: false,
+            scope: crate::domain::ScopeCondition::Depts {
+                include_descendants: true,
+                ids: vec![10],
+            },
+            dept_subtree: Some(vec![10, 11]),
+            scope_rank: rank_data_scope("dept_and_children"),
+        };
+        let caller_sets = CallerGrantSets {
+            menus: [1, 2].into_iter().collect(),
+            tools: [5].into_iter().collect(),
+            depts: [10, 11].into_iter().collect(),
+        };
+        let role = Role {
+            id: 9,
+            code: "ops".into(),
+            name: "运营".into(),
+            data_scope: "dept".into(),
+            status: 1,
+            remark: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let allowed = crate::domain::RoleGrants {
+            menu_ids: vec![1],
+            tool_ids: vec![5],
+            dept_ids: vec![10],
+        };
+        assert!(role_visible_with_grants(
+            &caller,
+            &role,
+            &allowed,
+            &caller_sets
+        ));
+
+        let menu_out_of_scope = crate::domain::RoleGrants {
+            menu_ids: vec![1, 3],
+            ..allowed.clone()
+        };
+        assert!(!role_visible_with_grants(
+            &caller,
+            &role,
+            &menu_out_of_scope,
+            &caller_sets
+        ));
+
+        let wider_role = Role {
+            data_scope: "all".into(),
+            ..role
+        };
+        assert!(!role_visible_with_grants(
+            &caller,
+            &wider_role,
+            &allowed,
+            &caller_sets
+        ));
     }
 }
 

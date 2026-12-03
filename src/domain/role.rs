@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
@@ -107,6 +109,9 @@ pub trait RoleRepository: Send + Sync {
 
     /// 角色的菜单、工具与自定义部门授权。
     async fn grants(&self, role_id: i64) -> anyhow::Result<RoleGrants>;
+
+    /// 全部角色的授权集合：列表页批量判定，避免逐角色查询。
+    async fn all_grants(&self) -> anyhow::Result<HashMap<i64, RoleGrants>>;
 
     /// 一次替换菜单与工具授权（同一事务）。
     async fn replace_grants(
