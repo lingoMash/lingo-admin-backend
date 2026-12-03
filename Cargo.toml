@@ -2,6 +2,7 @@
 name = "lingo-admin-backend"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 # 存在 src/bin/sm2-keygen.rs 时需要显式指定默认二进制，保证 cargo run 与启动脚本可用
 default-run = "lingo-admin-backend"
 

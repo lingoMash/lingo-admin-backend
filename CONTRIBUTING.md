@@ -50,6 +50,7 @@ cargo clippy --all-targets --features nats-bus,llm-genai -- -D warnings
 cargo check --all-targets
 cargo check --all-targets --features nats-bus,llm-genai
 cargo test
+cargo deny check
 ```
 
 涉及接口契约时，重新生成并确认无漂移：
