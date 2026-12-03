@@ -1,6 +1,6 @@
 # lingo-admin-backend
 
-**A permission-aware, AI-native admin backend.** Roles are the single source of authorization: menus, tool calls, knowledge spaces, and row-level data scopes share one authorization chain. One tool definition serves the UI, REST APIs, and LLM function calling.
+**A permission-aware, AI-native admin backend.** A single role-based authorization chain unifies data permissions, tool calls, and agent permissions: row-level data scopes, tool whitelists, function calling, and role-based agents share the same grants, and unauthorized calls are rejected by the server.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](ROADMAP.md)

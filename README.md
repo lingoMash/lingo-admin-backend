@@ -1,6 +1,6 @@
 # lingo-admin-backend
 
-**权限感知的 AI 原生管理基座后端。** 角色是唯一授权源：菜单、工具调用、知识空间与行级数据范围共用同一条授权链；一个工具同时服务前端按钮、REST 接口与大模型 function calling。
+**权限感知的 AI 原生管理基座后端。** 以角色为唯一授权源，把数据权限、工具调用与 Agent 权限收敛到同一条授权链：行级数据范围、工具白名单、function calling 与岗位 Agent 共享一次配置；越权调用由服务端统一拦截。
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](ROADMAP.md)
