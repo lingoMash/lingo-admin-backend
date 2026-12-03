@@ -4,17 +4,24 @@ use async_trait::async_trait;
 use axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::Method,
+    http::{HeaderMap, Method, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde_json::Value;
 
 use crate::auth::CurrentUser;
 use crate::domain::audit::{LoginLogEntry, OperLogEntry};
 use crate::domain::user::User;
+use crate::error::AppError;
 use crate::infra::db::SystemChannel;
 use crate::state::AppState;
+use crate::utils::redact::{bounded_json, mask_sensitive};
+
+/// 审计入参上限（字节）：只捕获声明长度不超过该值的 JSON 请求体。
+const MAX_AUDIT_PARAM_BYTES: usize = 16 * 1024;
+/// 审计入参序列化上限（字符）：超出时只保留截断标记。
+const MAX_AUDIT_PARAM_CHARS: usize = 4096;
 
 /// 审计接收端：业务与工具实现只依赖写入能力，测试可替换为内存实现。
 #[async_trait]
@@ -87,9 +94,18 @@ pub async fn record_oper(State(state): State<AppState>, req: Request, next: Next
         return next.run(req).await;
     }
     let caller = req.extensions().get::<CurrentUser>().cloned();
+    // 写入前捕获入参：仅小体积 JSON 请求，密码类字段脱敏，超长内容只留截断标记
+    let (parts, body) = req.into_parts();
+    let (body, params) = match capture_params(&parts.headers, body).await {
+        Ok(captured) => captured,
+        Err(error) => {
+            tracing::warn!(error = %error, %path, "读取审计入参失败");
+            return AppError::bad_request("common.invalid_param", "请求体读取失败").into_response();
+        }
+    };
     let started = Instant::now();
 
-    let response = next.run(req).await;
+    let response = next.run(Request::from_parts(parts, body)).await;
     let (parts, body) = response.into_parts();
     // 响应体均为 JSON，缓冲后可同时把结果回给调用方并解析业务码
     let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
@@ -112,7 +128,7 @@ pub async fn record_oper(State(state): State<AppState>, req: Request, next: Next
                     action: method.as_str().to_string(),
                     method: Some(method.as_str().to_string()),
                     path: Some(path.clone()),
-                    params: None,
+                    params,
                     result: Some(result),
                     cost_ms: started.elapsed().as_millis() as i64,
                 };
@@ -130,6 +146,43 @@ pub async fn record_oper(State(state): State<AppState>, req: Request, next: Next
 
 /// 响应体上限：超出视为异常响应，避免审计缓冲拖垮内存。
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// 捕获写请求入参：仅 JSON 且声明长度在限额内的请求体，其余原样放行。
+async fn capture_params(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Body, Option<Value>), axum::Error> {
+    if !should_capture_params(headers) {
+        return Ok((body, None));
+    }
+    let bytes = to_bytes(body, MAX_AUDIT_PARAM_BYTES).await?;
+    let params = params_preview(&bytes);
+    Ok((Body::from(bytes), params))
+}
+
+/// 只缓冲长度已知且不超过上限的 JSON 请求体，避免拖慢上传等大请求。
+fn should_capture_params(headers: &HeaderMap) -> bool {
+    is_json(headers)
+        && headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|len| len <= MAX_AUDIT_PARAM_BYTES)
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("json"))
+}
+
+/// 入参预览：解析失败（空体 / 非 JSON）返回 None；成功则脱敏并限制长度。
+fn params_preview(bytes: &[u8]) -> Option<Value> {
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    mask_sensitive(&mut value);
+    Some(bounded_json(&value, MAX_AUDIT_PARAM_CHARS))
+}
 
 fn is_mutating(method: &Method) -> bool {
     matches!(
@@ -180,6 +233,43 @@ mod tests {
         assert!(is_mutating(&Method::DELETE));
         assert!(!is_mutating(&Method::GET));
         assert!(!is_mutating(&Method::HEAD));
+    }
+
+    #[test]
+    fn params_are_masked_and_limited_to_small_json_bodies() {
+        let preview = params_preview(br#"{"password":"x","name":"n"}"#).expect("应解析入参");
+        assert_eq!(preview["password"], "***");
+        assert_eq!(preview["name"], "n");
+        assert!(params_preview(b"").is_none());
+        assert!(params_preview(b"not-json").is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("32"),
+        );
+        assert!(should_capture_params(&headers));
+
+        headers.insert(
+            header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("1048576"),
+        );
+        assert!(!should_capture_params(&headers));
+
+        let mut form = HeaderMap::new();
+        form.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("multipart/form-data"),
+        );
+        form.insert(
+            header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("32"),
+        );
+        assert!(!should_capture_params(&form));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 use crate::config::LogConfig;
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::utils::redact::mask_sensitive;
 
 /// 请求标识头：客户端可传入，缺失或非法时由服务端生成。
 pub const HEADER_REQUEST_ID: &str = "x-request-id";
@@ -221,30 +222,6 @@ fn preview_body(bytes: &[u8]) -> String {
         }
         Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
-}
-
-/// 脱敏：键名包含 password / token / secret 的字段统一替换为 `***`。
-fn mask_sensitive(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map.iter_mut() {
-                if is_sensitive_key(key) {
-                    *child = Value::String("***".to_string());
-                } else {
-                    mask_sensitive(child);
-                }
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(mask_sensitive),
-        _ => {}
-    }
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    ["password", "token", "secret"]
-        .iter()
-        .any(|marker| key.contains(marker))
 }
 
 #[cfg(test)]

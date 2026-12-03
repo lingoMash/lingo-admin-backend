@@ -6,5 +6,6 @@
 pub mod id;
 pub mod id_json;
 pub mod mime;
+pub mod redact;
 pub mod response;
 pub mod time;
