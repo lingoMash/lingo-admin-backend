@@ -4,7 +4,7 @@
 # 数据库密码会拼进连接串，请使用不含 : / @ ? # 等字符的 URL 安全密码。
 #
 # 数据库初始化脚本只在数据卷首次创建时由官方镜像自动导入；
-# 后续重建请使用 `docker compose down -v` 清空卷，或手工 psql 导入。
+# 后续升级由 migrate 服务执行版本化迁移，不要重新导入初始化脚本。
 
 name: lingo-admin
 
@@ -28,12 +28,26 @@ services:
       # 仅本机调试需要；对外部署请删除该端口映射
       - "127.0.0.1:5432:5432"
 
+  # 一次性迁移：数据库健康后执行版本化迁移，成功后 app 才启动。
+  # 旧库若存在历史迁移记录（低于基线版本），迁移命令会自动接管。
+  migrate:
+    build: .
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://lingo:${POSTGRES_PASSWORD}@db:5432/lingo_admin?sslmode=disable
+    entrypoint: ["/usr/local/bin/lingo-admin-migrate"]
+
   app:
     build: .
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       # 容器内网访问数据库，无需 TLS；托管数据库请改为 ?sslmode=require
       DATABASE_URL: postgres://lingo:${POSTGRES_PASSWORD}@db:5432/lingo_admin?sslmode=disable

@@ -2,6 +2,9 @@
 //!
 //! 用法：`cargo run --bin sm2-keygen`
 
+// MSVC 链接器会向 stdout 输出创建 .lib/.exp 的正常信息，不属代码告警。
+#![allow(linker_messages)]
+
 use sm2::{SecretKey, elliptic_curve::Generate};
 
 fn main() {

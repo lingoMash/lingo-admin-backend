@@ -131,6 +131,12 @@ pub(crate) async fn init_test_database(pool: &PgPool) -> anyhow::Result<()> {
              WHERE table_schema = 'public'
                AND table_name = 'sys_prompt'
                AND column_name = 'release_version_no'
+         )
+         OR NOT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'sys_user'
+               AND column_name = 'must_change_password'
          )",
     )
     .fetch_one(pool)
@@ -161,7 +167,7 @@ async fn apply_script(pool: &PgPool, script: &str) -> anyhow::Result<()> {
         if trimmed.starts_with("COPY ") && trimmed.ends_with("FROM stdin;") {
             flush_sql(&mut tx, &mut sql).await?;
             let statement = trimmed.trim_end_matches(';').to_string();
-            let mut copy = (&mut *tx).copy_in_raw(&statement).await?;
+            let mut copy = tx.as_mut().copy_in_raw(&statement).await?;
             loop {
                 let data = lines.next().ok_or_else(|| {
                     anyhow::anyhow!("SQL 脚本的 COPY 数据缺少结束标记: {statement}")

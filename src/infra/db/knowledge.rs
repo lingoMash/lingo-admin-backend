@@ -17,11 +17,11 @@ const SPACE_RETURNING: &str = "id, name, description, space_type, owner_id, dept
 
 const FOLDER_RETURNING: &str = "id, space_id, parent_id, name, ancestors, summary, summary_status,
      summary_version, summary_source, summary_prompt_version, summary_compiled_at, doc_count,
-     sort, created_by, created_at, updated_by, updated_at";
+     sort, created_by, created_at, updated_at";
 
 const DOCUMENT_RETURNING: &str = "id, space_id, folder_id, title, doc_type, file_id, source_type,
-     external_id, source_url, content_hash, status, chunk_count, error_msg, created_by,
-     created_at, updated_by, updated_at";
+     external_id, source_url, content_hash, status, chunk_count, error_msg,
+     created_at, updated_at";
 
 #[derive(Debug, FromRow)]
 struct SpaceRow {
@@ -75,7 +75,6 @@ struct FolderRow {
     sort: i32,
     created_by: i64,
     created_at: DateTime<Utc>,
-    updated_by: Option<i64>,
     updated_at: DateTime<Utc>,
 }
 
@@ -97,7 +96,6 @@ impl From<FolderRow> for KbFolder {
             sort: row.sort,
             created_by: row.created_by,
             created_at: row.created_at,
-            updated_by: row.updated_by,
             updated_at: row.updated_at,
         }
     }
@@ -118,9 +116,7 @@ struct DocumentRow {
     status: i16,
     chunk_count: i32,
     error_msg: Option<String>,
-    created_by: i64,
     created_at: DateTime<Utc>,
-    updated_by: Option<i64>,
     updated_at: DateTime<Utc>,
 }
 
@@ -140,9 +136,7 @@ impl From<DocumentRow> for KbDocument {
             status: row.status,
             chunk_count: row.chunk_count,
             error_msg: row.error_msg,
-            created_by: row.created_by,
             created_at: row.created_at,
-            updated_by: row.updated_by,
             updated_at: row.updated_at,
         }
     }
@@ -176,12 +170,12 @@ impl From<GrantRow> for KbSpaceGrant {
 }
 
 const JOB_RETURNING: &str = "id, doc_id, folder_id, job_type, stage, status, attempt, max_attempts,
-     next_run_at, lease_until, last_error, created_at, updated_at";
+     last_error, created_at, updated_at";
 
 /// 带表别名的 RETURNING 列，供 `UPDATE ... FROM` 使用，避免 id 歧义。
 const JOB_RETURNING_ALIASED: &str =
     "j.id, j.doc_id, j.folder_id, j.job_type, j.stage, j.status, j.attempt, j.max_attempts,
-     j.next_run_at, j.lease_until, j.last_error, j.created_at, j.updated_at";
+     j.last_error, j.created_at, j.updated_at";
 
 #[derive(Debug, FromRow)]
 struct JobRow {
@@ -193,8 +187,6 @@ struct JobRow {
     status: i16,
     attempt: i32,
     max_attempts: i32,
-    next_run_at: DateTime<Utc>,
-    lease_until: Option<DateTime<Utc>>,
     last_error: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -211,8 +203,6 @@ impl From<JobRow> for KbIngestJob {
             status: row.status,
             attempt: row.attempt,
             max_attempts: row.max_attempts,
-            next_run_at: row.next_run_at,
-            lease_until: row.lease_until,
             last_error: row.last_error,
             created_at: row.created_at,
             updated_at: row.updated_at,

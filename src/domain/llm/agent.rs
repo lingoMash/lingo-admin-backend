@@ -11,8 +11,6 @@ use serde_json::Value;
 
 /// 全局默认 Agent 编码。
 pub const DEFAULT_AGENT_CODE: &str = "default";
-/// 知识库 Agent 编码。
-pub const LLM_WIKI_AGENT_CODE: &str = "llm-wiki";
 
 /// Agent 状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,12 +92,8 @@ pub struct Agent {
     pub status: AgentStatus,
     /// 当前发布版本
     pub current_version_id: Option<i64>,
-    /// 创建人
-    pub created_by: i64,
     /// 创建时间
     pub created_at: DateTime<Utc>,
-    /// 更新人
-    pub updated_by: Option<i64>,
     /// 更新时间
     pub updated_at: DateTime<Utc>,
 }
@@ -123,12 +117,8 @@ pub struct AgentVersion {
     pub model_config: Value,
     /// 版本状态
     pub status: AgentVersionStatus,
-    /// 发布人
-    pub published_by: Option<i64>,
     /// 发布时间
     pub published_at: Option<DateTime<Utc>>,
-    /// 创建人
-    pub created_by: i64,
     /// 创建时间
     pub created_at: DateTime<Utc>,
 }
@@ -154,7 +144,8 @@ pub struct AgentVersionSnapshot {
     pub agent_id: i64,
     /// 固定版本 id
     pub agent_version_id: i64,
-    /// 提示词历史 id
+    /// 提示词历史 id；run 起跑时固定，恢复与重试复用
+    #[allow(dead_code)] // 快照契约字段：当前仅测试断言读取，恢复流程按 run 记录取版本
     pub prompt_version_id: i64,
     /// 工具白名单
     pub tool_whitelist: Option<Vec<String>>,

@@ -56,15 +56,13 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-/// 上下文压缩结果：被折叠的消息数、摘要消息与压缩后的估算 token。
+/// 上下文压缩结果：被折叠的消息数、原始消息与压缩后的估算 token。
 #[derive(Debug, Clone, Default)]
 pub struct Compaction {
     /// 被折叠进摘要的消息数
     pub dropped: usize,
     /// 被折叠的原始消息；供语义摘要策略重写摘要
     pub dropped_messages: Vec<ChatMessage>,
-    /// 摘要消息；未压缩时为 None
-    pub summary: Option<ChatMessage>,
     /// 压缩后的估算 token
     pub estimated_tokens: i64,
 }
@@ -162,7 +160,6 @@ pub fn compact(
         return Compaction {
             dropped: 0,
             dropped_messages: Vec::new(),
-            summary: None,
             estimated_tokens: before,
         };
     }
@@ -189,7 +186,6 @@ pub fn compact(
         return Compaction {
             dropped: 0,
             dropped_messages: Vec::new(),
-            summary: None,
             estimated_tokens: before,
         };
     }
@@ -210,7 +206,6 @@ pub fn compact(
         return Compaction {
             dropped: 0,
             dropped_messages: Vec::new(),
-            summary: None,
             estimated_tokens: before,
         };
     }
@@ -219,7 +214,6 @@ pub fn compact(
     Compaction {
         dropped,
         dropped_messages,
-        summary: Some(summary),
         estimated_tokens,
     }
 }

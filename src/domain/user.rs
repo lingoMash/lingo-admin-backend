@@ -29,6 +29,8 @@ pub struct User {
     pub tel: Option<String>,
     /// 1 启用 / 0 禁用
     pub status: i16,
+    /// 是否必须先修改初始密码（首次登录 / 管理员重置后）
+    pub must_change_password: bool,
     /// 备注
     pub remark: Option<String>,
     /// 创建人 id（持久化审计字段，当前业务不读取）
@@ -103,6 +105,8 @@ pub struct UserCreateInput {
     pub role_ids: Vec<i64>,
     /// 1 启用 / 0 禁用
     pub status: i16,
+    /// 是否要求首次登录修改密码
+    pub must_change_password: bool,
     /// 创建人 id
     pub create_by: Option<i64>,
 }
@@ -146,6 +150,8 @@ pub struct UserAuthState {
     pub status: i16,
     /// 令牌版本：改密、启停、删除时递增
     pub token_version: i64,
+    /// 是否必须先修改初始密码
+    pub must_change_password: bool,
 }
 
 /// 用户仓储：提供账号查询、认证状态读取与用户增改等持久化操作。
@@ -226,10 +232,13 @@ pub trait UserRepository: Send + Sync {
     ) -> anyhow::Result<Option<User>>;
 
     /// 更新密码哈希（写入叠加范围条件）；返回是否命中目标行。
+    ///
+    /// `must_change_password` 用于区分本人改密（false）与管理员重置（true）。
     async fn update_password(
         &self,
         id: i64,
         password_hash: &str,
+        must_change_password: bool,
         update_by: i64,
         scope: &ScopeCondition,
     ) -> anyhow::Result<bool>;

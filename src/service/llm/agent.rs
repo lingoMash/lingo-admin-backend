@@ -565,7 +565,7 @@ mod pg_tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::domain::llm::{AgentRepository, AgentVersionDraft};
+    use crate::domain::llm::AgentVersionDraft;
     use crate::domain::{PromptDraft, PromptRepository, ScopeCondition};
     use crate::infra::db::{PgStore, test_db};
 

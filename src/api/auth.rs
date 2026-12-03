@@ -394,6 +394,7 @@ pub async fn change_password(
         .update_password(
             current.id,
             &password_hash,
+            false,
             current.id,
             &ScopeCondition::SelfOnly {
                 user_id: current.id,
@@ -474,6 +475,7 @@ async fn profile_payload(state: &AppState, user: &User) -> Result<Value, AppErro
         "email": user.email,
         "tel": user.tel,
         "status": user.status,
+        "mustChangePassword": user.must_change_password,
         "remark": user.remark,
         "role": role_codes,
         "tools": tool_names,

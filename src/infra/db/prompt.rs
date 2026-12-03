@@ -155,6 +155,8 @@ macro_rules! eval_columns {
 }
 
 /// 写入一条版本快照：主表写与历史写必须处于同一事务。
+// 版本快照字段与表列一一对应，拆结构体只会增加一次无意义搬运。
+#[allow(clippy::too_many_arguments)]
 async fn insert_version(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: i64,

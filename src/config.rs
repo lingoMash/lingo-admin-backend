@@ -256,22 +256,13 @@ pub struct AuthConfig {
 /// 前后端加密通信配置：SM2 非对称密钥仅保存私钥，公钥由前端构建时内置。
 ///
 /// 私钥只接受环境变量 `SM2_PRIVATE_KEY` 注入，配置文件仅留空占位。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct CryptoConfig {
     /// 是否启用加密通信；关闭时忽略加密请求头并按明文透传
     pub enabled: bool,
     /// SM2 私钥（64 位 hex）
     pub private_key: String,
-}
-
-impl Default for CryptoConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            private_key: String::new(),
-        }
-    }
 }
 
 impl CryptoConfig {

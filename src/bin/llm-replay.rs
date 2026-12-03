@@ -8,6 +8,9 @@
 //!
 //! 退出码：0 表示全部步骤校验通过；1 表示存在哈希不一致或数据不完整。
 
+// MSVC 链接器会向 stdout 输出创建 .lib/.exp 的正常信息，不属代码告警。
+#![allow(linker_messages)]
+
 use std::env;
 
 use anyhow::{Context, Result, bail};

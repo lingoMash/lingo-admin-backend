@@ -29,6 +29,7 @@ pub struct RunRecord {
     /// 发起用户 id
     pub user_id: i64,
     /// 发起用户所属部门 id；用于用量按部门聚合
+    #[allow(dead_code)] // 持久化投影字段：当前仅测试断言读取，部门用量展示接入后移除豁免
     pub dept_id: Option<i64>,
     /// 当前状态
     pub status: RunStatus,
@@ -41,6 +42,7 @@ pub struct RunRecord {
     /// 累计输出 token
     pub output_tokens: i64,
     /// 累计成本（微元）
+    #[allow(dead_code)] // 持久化投影字段：当前仅测试断言读取，成本展示接入后移除豁免
     pub cost_micros: i64,
     /// 追踪标识：串起 run、模型调用与工具执行
     pub trace_id: Option<String>,
@@ -55,10 +57,12 @@ pub struct RunRecord {
     /// 最近一次失败原因；用于工作记忆与重试说明
     pub last_error: Option<String>,
     /// 已领取次数
+    #[allow(dead_code)] // 持久化投影字段：当前仅测试断言读取，重试展示接入后移除豁免
     pub attempt: u32,
     /// 固定的提示词版本（sys_prompt_history.id）；为空表示使用配置兜底
     pub prompt_version_id: Option<i64>,
     /// 固定的 Agent id；旧 run 为空
+    #[allow(dead_code)] // 持久化投影字段：旧 run 回溯排查预留
     pub agent_id: Option<i64>,
     /// 固定的 Agent 版本 id；旧 run 为空
     pub agent_version_id: Option<i64>,
@@ -279,7 +283,8 @@ pub struct RecoveredRun {
 /// 运行仓储：入队、领取、续租、收尾与步骤落库。
 #[async_trait]
 pub trait RunRepository: Send + Sync {
-    /// 新建运行，初始为 `queued`。
+    /// 新建运行，初始为 `queued`；当前仅供测试构造排队场景，生产在线路径使用 `create_running`。
+    #[allow(dead_code)] // 队列入口 API：生产暂未使用，测试用于验证领取与起跑语义
     async fn create(&self, input: NewRun) -> anyhow::Result<RunRecord>;
 
     /// 新建并立即起跑：在线请求直驱时避免新 run 出现在队列里被 worker 抢走。

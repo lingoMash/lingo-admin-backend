@@ -33,7 +33,13 @@ cargo run --bin sm2-keygen
 ```
 
 将输出的 `SM2_PRIVATE_KEY` 写入 `backend/.env`，并将同次输出的 `VITE_CRYPTO_PUBLIC_KEY` 写入 `pc/.env`。两者必须配对，真实私钥不得提交。默认 `crypto.enabled=true`，缺少私钥会阻止启动。
-5. 启动后端：
+5. 执行版本化迁移（全新库与存量库都执行）：
+
+```powershell
+cargo run --bin lingo-admin-migrate
+```
+
+6. 启动后端：
 
 ```powershell
 cargo run --features nats-bus,llm-genai
@@ -41,7 +47,31 @@ cargo run --features nats-bus,llm-genai
 
 也可从主仓根目录执行 `.\script\backend.ps1 start`（Windows）或 `./script/backend.sh start`（Linux / macOS）。默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。
 
-启动时只校验必需表是否存在，不执行建表或种子写入；缺少表会直接失败并提示导入顺序。首次启动会创建管理员 `admin / admin123`，登录后请立即修改密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
+启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。首次启动会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
+
+## 版本化迁移
+
+`sql/lingomesh_init.sql` 只负责全新空库；存量库升级统一走 `migrations/`，禁止重新导入快照。
+
+| 场景 | 操作 |
+| --- | --- |
+| 全新安装 | 导入 `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` |
+| 存量升级 | 先备份 → 替换二进制 → `cargo run --bin lingo-admin-migrate` → 启动 |
+| 查看状态 | `cargo run --bin lingo-admin-migrate -- --status` |
+| CI / 启动前检查 | `cargo run --bin lingo-admin-migrate -- --check`（未追平以非零码退出） |
+| 旧库首次接入 | 直接执行迁移；低于基线版本的历史记录会自动接管 |
+
+- 启动阶段会校验迁移是否追平；存在待执行版本时直接失败，避免代码先于 schema 启动。
+- 迁移只向前，不支持自动降级；升级前必须备份，回滚以恢复备份为准。
+- 迁移文件一经发布不得修改（sqlx 校验 checksum）；新增模块必须新增迁移文件，并同步更新 `lingomesh_init.sql` 供全新安装使用。
+- `--baseline` 仅用于当前迁移目录缺失了数据库已记录版本时的人工接管，正常升级不需要。
+
+## OpenAPI 契约
+
+- 单一源：`src/openapi_spec.rs` 的路由表声明全部 API 方法与路径；`src/api/openapi.rs` 暴露 `GET /api-docs/openapi.json`。
+- 产物：`cargo run --bin openapi-export` 生成 `openapi.json`；前端 `pc/src/typings/openapi.d.ts` 由 `openapi-typescript` 从该文件生成。
+- 新增接口：先在 `openapi_spec.rs` 登记，再在 `router.rs` 注册；执行 `node script/gen-openapi.mjs` 同步契约与前端类型。后端测试会校验路由表与 `router.rs` 完全一致，CI 会校验 `openapi.json` 与生成类型无漂移。
+- 当前登录、刷新、改密、健康检查等核心接口已给出类型化 schema；其余写接口先以通用对象占位，后续按模块逐步细化。
 
 ## 生产构建与部署
 
@@ -61,9 +91,9 @@ sudo chown -R 10001:10001 data logs   # 容器以 uid 10001 运行
 docker compose up -d --build
 ```
 
-- 使用 `pgvector/pgvector:pg16`，数据卷首次创建时自动导入 `sql/lingomesh_init.sql`；需要重新初始化时执行 `docker compose down -v`，或手工 psql 导入。
+- 使用 `pgvector/pgvector:pg16`，数据卷首次创建时自动导入 `sql/lingomesh_init.sql`；`migrate` 一次性服务随后执行版本化迁移，成功后 `app` 才启动。
 - `./data`、`./logs` 与 `pgdata` 卷分别持久化文件、日志与数据库；数据库端口默认只映射到 `127.0.0.1`，对外部署请删除该映射。
-- 镜像内已内置 `ca-certificates`、健康检查与 `SIGTERM` 优雅退出。
+- 镜像内已内置 `ca-certificates`、健康检查与 `SIGTERM` 优雅退出；同时包含 `lingo-admin-migrate`，可单独执行 `docker compose run --rm migrate --status` 查看迁移状态。
 
 ### Linux 启停脚本与 systemd
 
@@ -72,7 +102,7 @@ chmod +x script/backend.sh
 ./script/backend.sh start|status|stop|restart
 ```
 
-生产常驻建议用 systemd：参考 `script/lingo-admin-backend.service`，修改安装路径、`User` 与 `EnvironmentFile` 后放入 `/etc/systemd/system/`。
+生产常驻建议用 systemd：参考 `script/lingo-admin-backend.service`，修改安装路径、`User` 与 `EnvironmentFile` 后放入 `/etc/systemd/system/`。升级二进制后先执行同目录的 `lingo-admin-migrate`，再重启服务；迁移失败时服务会因版本校验不通过而拒绝启动。
 
 ### 反向代理
 
@@ -100,7 +130,7 @@ sudo apt-get install -y cmake
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-- 多平台二进制：`.github/workflows/ci.yml` 的 `build` 任务在 ubuntu / macOS(arm64) / windows 上原生构建并上传 Artifact。
+- 多平台二进制：`.github/workflows/ci.yml` 的 `build` 任务在 ubuntu / macOS(arm64) / windows 上原生构建并上传 Artifact，产物同时包含 `lingo-admin-backend` 与 `lingo-admin-migrate`。
 - 多架构镜像：`docker buildx build --platform linux/amd64,linux/arm64 -t <tag> --push .`（QEMU 下原生编译依赖，较慢但可靠）。
 - 真交叉编译：使用 `cross`（依赖 Docker），仓库已提供 `Cross.toml`，在 pre-build 阶段安装 CMake：
 

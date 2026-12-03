@@ -277,6 +277,7 @@ impl<'a> UserService<'a> {
                 post_id: draft.post_id,
                 role_ids,
                 status: draft.status,
+                must_change_password: true,
                 create_by: Some(caller.user_id),
             })
             .await?)
@@ -424,7 +425,7 @@ impl<'a> UserService<'a> {
         let password_hash = hash_password(password)?;
         if !self
             .users
-            .update_password(id, &password_hash, caller.user_id, &caller.scope)
+            .update_password(id, &password_hash, true, caller.user_id, &caller.scope)
             .await?
         {
             return Err(AppError::forbidden(

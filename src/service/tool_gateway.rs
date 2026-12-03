@@ -12,6 +12,7 @@ use crate::domain::{
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
+#[cfg(test)]
 use crate::service::audit::AuditService;
 use crate::service::dept::DeptDraft;
 use crate::service::dict::{DictItemDraft, DictTypeDraft};

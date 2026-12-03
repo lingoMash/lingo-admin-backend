@@ -243,8 +243,6 @@ pub struct KbFolder {
     pub created_by: i64,
     /// 创建时间
     pub created_at: DateTime<Utc>,
-    /// 更新人
-    pub updated_by: Option<i64>,
     /// 更新时间
     pub updated_at: DateTime<Utc>,
 }
@@ -300,12 +298,8 @@ pub struct KbDocument {
     pub chunk_count: i32,
     /// 最近失败原因
     pub error_msg: Option<String>,
-    /// 创建人
-    pub created_by: i64,
     /// 创建时间
     pub created_at: DateTime<Utc>,
-    /// 更新人
-    pub updated_by: Option<i64>,
     /// 更新时间
     pub updated_at: DateTime<Utc>,
 }
@@ -432,10 +426,6 @@ pub struct KbIngestJob {
     pub attempt: i32,
     /// 最大尝试次数
     pub max_attempts: i32,
-    /// 下次可执行时间
-    pub next_run_at: DateTime<Utc>,
-    /// 租约到期时间
-    pub lease_until: Option<DateTime<Utc>>,
     /// 最近一次错误
     pub last_error: Option<String>,
     /// 创建时间
@@ -914,9 +904,7 @@ mod tests {
             status: 2,
             chunk_count: 0,
             error_msg: None,
-            created_by: 1,
             created_at: Utc::now(),
-            updated_by: None,
             updated_at: Utc::now(),
         };
         assert_eq!(doc.status_str(), "indexed");

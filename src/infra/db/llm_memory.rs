@@ -139,7 +139,7 @@ impl MemoryRepository for PgStore {
                     MemorySource::from_db(&existing.source).unwrap_or(MemorySource::Tool);
                 // 低优先级来源不能覆盖高优先级记忆：直接返回现有记录
                 if existing_source.rank() > input.source.rank() {
-                    return Ok(existing.try_into()?);
+                    return existing.try_into();
                 }
                 superseded_id = Some(existing.id);
                 sqlx::query(

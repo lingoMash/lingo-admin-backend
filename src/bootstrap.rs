@@ -38,6 +38,7 @@ pub async fn run(
             post_id,
             role_ids: Vec::new(),
             status: 1,
+            must_change_password: true,
             create_by: None,
         })
         .await?;

@@ -34,7 +34,7 @@ pub use finance::{
 };
 pub use health::HealthRepository;
 pub use knowledge::{
-    KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbChunkDraft, KbChunker, KbDocument,
+    KB_JOB_COMPILE, KB_JOB_INGEST, KB_JOB_REINDEX, KbAccess, KbChunkDraft, KbDocument,
     KbDocumentDraft, KbDocumentPage, KbDocumentQuery, KbDocumentSnippet, KbDocumentUpdate,
     KbEmbedder, KbFolder, KbFolderDraft, KbFolderUpdate, KbGrantLevel, KbIngestJob, KbMetrics,
     KbParser, KbQueryLogEntry, KbSearchHit, KbSearchQuery, KbSpace, KbSpaceDraft, KbSpaceGrant,

@@ -309,6 +309,7 @@ mod tests {
             email: None,
             tel: None,
             status: 1,
+            must_change_password: false,
             remark: None,
             create_by: None,
             create_time: chrono::Utc::now(),

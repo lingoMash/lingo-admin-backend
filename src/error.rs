@@ -124,31 +124,21 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, code, error_code, message) = match self {
-            AppError::BadRequest(detail) => (StatusCode::OK, 400u16, detail.code, detail.message),
-            AppError::Unauthorized(detail) => {
-                (StatusCode::UNAUTHORIZED, 401, detail.code, detail.message)
-            }
-            AppError::Forbidden(detail) => (StatusCode::OK, 403, detail.code, detail.message),
-            AppError::NotFound(detail) => (StatusCode::OK, 404, detail.code, detail.message),
-            AppError::Conflict(detail) => (StatusCode::OK, 409, detail.code, detail.message),
+        let error_code = self.code();
+        let message = self.message().to_string();
+        let (status, code) = match &self {
+            AppError::BadRequest(_) => (StatusCode::OK, 400u16),
+            AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, 401),
+            AppError::Forbidden(_) => (StatusCode::OK, 403),
+            AppError::NotFound(_) => (StatusCode::OK, 404),
+            AppError::Conflict(_) => (StatusCode::OK, 409),
             AppError::Cache(e) => {
                 tracing::error!(error = %e, "缓存错误");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    500,
-                    "cache.error",
-                    "基础设施异常".to_string(),
-                )
+                (StatusCode::INTERNAL_SERVER_ERROR, 500)
             }
             AppError::Internal(e) => {
                 tracing::error!(error = %e, "内部错误");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    500,
-                    "internal.error",
-                    "服务内部错误".to_string(),
-                )
+                (StatusCode::INTERNAL_SERVER_ERROR, 500)
             }
         };
         let body = ApiResponse {

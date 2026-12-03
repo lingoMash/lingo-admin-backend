@@ -1,5 +1,10 @@
 --
 -- LingoMesh 空库初始化脚本（由清理后的 lingomesh_admin 快照生成）
+--
+-- 用途：仅用于全新空库。脚本会先删除同名表，再重建结构与系统基线数据。
+-- 存量库升级：不要重新导入本脚本；请执行 lingo-admin-migrate（见 backend/migrations/）。
+-- 新增模块时：新增迁移文件供存量库升级，并同步更新本快照供全新安装使用。
+--
 -- 结构 / 注释 / 索引 / 约束全量保留；数据仅保留系统基线：
 -- 部门、岗位、角色及其菜单/工具授权、菜单、字典、工具、存储配置、
 -- admin 用户（仅 super 角色）、默认助手提示词及其版本、默认与知识库 Agent。
@@ -194,7 +199,6 @@ ALTER TABLE IF EXISTS ONLY public.fin_voucher DROP CONSTRAINT IF EXISTS fin_vouc
 ALTER TABLE IF EXISTS ONLY public.fin_budget DROP CONSTRAINT IF EXISTS fin_budget_pkey;
 ALTER TABLE IF EXISTS ONLY public.fin_account DROP CONSTRAINT IF EXISTS fin_account_pkey;
 ALTER TABLE IF EXISTS ONLY public.fin_account DROP CONSTRAINT IF EXISTS fin_account_code_key;
-ALTER TABLE IF EXISTS ONLY public._sqlx_migrations DROP CONSTRAINT IF EXISTS _sqlx_migrations_pkey;
 DROP TABLE IF EXISTS public.sys_user_role;
 DROP TABLE IF EXISTS public.sys_user;
 DROP TABLE IF EXISTS public.sys_tool;
@@ -236,8 +240,6 @@ DROP TABLE IF EXISTS public.kb_chunk;
 DROP TABLE IF EXISTS public.fin_voucher;
 DROP TABLE IF EXISTS public.fin_budget;
 DROP TABLE IF EXISTS public.fin_account;
-DROP TABLE IF EXISTS public._sqlx_migrations;
-DROP TABLE IF EXISTS public._bak_0025_llm_memory;
 DROP EXTENSION IF EXISTS vector;
 --
 -- Name: vector; Type: EXTENSION; Schema: -; Owner: -
@@ -256,39 +258,6 @@ COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access met
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
-
---
--- Name: _bak_0025_llm_memory; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public._bak_0025_llm_memory (
-    id bigint,
-    scope_kind character varying(16),
-    scope_id bigint,
-    kind character varying(16),
-    content text,
-    source_message_id bigint,
-    importance smallint,
-    status character varying(16),
-    expires_at timestamp with time zone,
-    created_at timestamp with time zone,
-    updated_at timestamp with time zone
-);
-
-
---
--- Name: _sqlx_migrations; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public._sqlx_migrations (
-    version bigint NOT NULL,
-    description text NOT NULL,
-    installed_on timestamp with time zone DEFAULT now() NOT NULL,
-    success boolean NOT NULL,
-    checksum bytea NOT NULL,
-    execution_time bigint NOT NULL
-);
-
 
 --
 -- Name: fin_account; Type: TABLE; Schema: public; Owner: -
@@ -3954,6 +3923,7 @@ CREATE TABLE public.sys_user (
     email text,
     tel text,
     status smallint DEFAULT 1 NOT NULL,
+    must_change_password boolean DEFAULT false NOT NULL,
     remark text,
     create_time timestamp with time zone DEFAULT now() NOT NULL,
     update_time timestamp with time zone DEFAULT now() NOT NULL,
@@ -4127,49 +4097,6 @@ COMMENT ON COLUMN public.sys_user_role.user_id IS '用户 id';
 --
 
 COMMENT ON COLUMN public.sys_user_role.role_id IS '角色 id';
-
-
---
--- Data for Name: _bak_0025_llm_memory; Type: TABLE DATA; Schema: public; Owner: -
---
-
-COPY public._bak_0025_llm_memory (id, scope_kind, scope_id, kind, content, source_message_id, importance, status, expires_at, created_at, updated_at) FROM stdin;
-\.
-
-
---
--- Data for Name: _sqlx_migrations; Type: TABLE DATA; Schema: public; Owner: -
---
-
-COPY public._sqlx_migrations (version, description, installed_on, success, checksum, execution_time) FROM stdin;
-1	init	2026-11-23 04:23:04.283752+00	t	\\xb59ac38dc3539cc08878cb197e4d0729817d31d42542881c5525b87ef8fe81193605d4fe393c6f3e676ea4dcb5d741fb	10025300
-2	seed	2026-11-23 04:23:04.295281+00	t	\\x3a1f415a3a7b1235ded53e015a7fc974db5b0d8d42cb103a6fb20be58f247e337b4611b8c90c8efa05d160091eb354eb	4144900
-3	dict menu	2026-11-23 04:53:42.030453+00	t	\\xd890b6ec37c737c82ad857577cf35c3ad575eb2141e68d293b6ca930ab9d098669222bc0ca76ab5109b2aa994a647da6	26614500
-4	dict enums	2026-11-23 05:00:52.841502+00	t	\\xb26aeed9288f33151c387954a8568dfd6c50e5657cac81bb0edaa6701121bd292c1fb09c86f8365d9f32dd2c6fd9cd90	8363000
-5	data permission	2026-11-23 06:07:57.716442+00	t	\\x3f0dd91276be441e7d79c411981363a45cf4eab8cc097584007577b831b817c3c13585f092694481fcd828ff25fd27b3	48534800
-6	snowflake ids	2026-11-23 06:13:32.027354+00	t	\\x9f1e2be44de86b4aae78d201a7a718bf67b844532f2b3debe70148fc5740930293b75f7c12831eaa3df8570889e88b87	48519000
-7	user profile reset	2026-11-23 08:18:56.019283+00	t	\\x27bbbf4121e2321ac09424add3885a998976e42ef1841c941a31afdf75217b957d0e0ad5d4bba2e30ebb46709720219c	7873300
-8	role dept user	2026-11-23 08:18:56.029546+00	t	\\xba51b02e91fdbca71b2011005df088cdda47c606961eef100920e074f3ff44c8360ed6fd2cc7e460776178c7797a21e2	25390100
-9	tool menu	2026-11-23 12:34:31.056017+00	t	\\xda2c69eb3713fdce52e7ea0175266ca2a70f4b2b3a42f1598416887aabd56896a92e1cbd0fb54301bbc9e58973ee83fe	29034600
-10	post	2026-11-23 13:00:53.393928+00	t	\\x91629536daa01a8740f2b14984e121203a7f2927c85bf2d215e4a9e75b67cc298f051cab8230d5d0b2e3cfe4e4b28aff	21278300
-11	token version	2026-11-23 14:01:20.654497+00	t	\\x17c81a3e2e994056fd730c1f295ec421362ad13dd7a8165d10d6757ba719c0cb22220c7034abfcb7dbbc3beb40b3c95f	4218900
-12	read tool grants	2026-11-23 14:01:20.660413+00	t	\\x41d10c8d15daefbaae4a78bd6c830425ecb60aa3895bdf1223a35b151faf3505bf297086545a98832a08bdf72a4e89c0	6474400
-13	file storage	2026-11-23 14:59:24.39463+00	t	\\xe643f9d7a541a08b42608c4e1b0aff400542d482b79a0f19cb38144c89538eee78e0985978d57f26fba7def07203d8b0	37462400
-14	file upload dedupe	2026-11-23 15:24:24.535491+00	t	\\x65b5dc87fa0be90e3e72f8fbe7b301ad56bfd913f546f62105f6330d73e185c567c5a77919194e3a41586f695e8b1b21	20614100
-15	tool menu binding	2026-11-24 03:05:14.978247+00	t	\\x32007cb2e5352dd48561eda385845ec579b6d496f4afb7fbc0937640804c27a8c7f2a4b91f76286140647af43e4b7f00	5589600
-16	config	2026-11-24 03:30:10.572048+00	t	\\xdee30d1d5e8a0f4932dd1a2bbc48d0ef1bf61d3e98e7767c115725c397eef183f003c7ad67b1b2aabd39a0b573a41294	28832000
-17	message push	2026-11-24 10:42:51.17267+00	t	\\x07261409dc22a588da84629becac59a5981ca44ab2558e475c9ff5f4911a35abd7d236517541fd0dcc0950fa758daae0	13756200
-18	llm conversation	2026-11-25 03:42:08.413374+00	t	\\x6f3e8eba7525f2a70f654a1beb853197ae5714485aba0625927d7651ae81b1aefafa7afe9ea41c9384b4c4e2e44b7e06	47556500
-19	llm message attachment	2026-11-25 04:48:27.094684+00	t	\\x4def258b9baa0b8ae0967bd22977cd928f659b041a519be2b6408108304dbb0a7e6fe7f436503519d054f4506c70c0a9	15850400
-20	table comments	2026-11-25 06:38:40.235608+00	t	\\xba7dac826a323e88340fd12c52be33d7ea75f12da0d95447b6ff626b043e59be05a65d8b24d89adb4c4883c5328351e4	11739400
-27	user me menu	2026-11-26 03:56:03.027869+00	t	\\x2a1691b356078f2de0c68df292413dd0505d06b46a6d23baa0ad04897be5653e83cc9113b85e591c7d0f73525dea6cb0	8530300
-21	llm run	2026-11-25 11:49:00.3934+00	t	\\x4761f9241acf3c9c92af2b911bf60ee1768357bcca712eb544245618778c392db46ed4187aebb9f33cae4194e49acf51	18346000
-22	llm run step	2026-11-25 11:49:00.414195+00	t	\\xdec17e58e484b220cd014517c8f70626a5629694cb1dcf3c4da8243d811a7d4412ec82afe668cb91f9ca545a27f0ca5a	14798800
-23	llm memory	2026-11-25 11:49:00.430753+00	t	\\xa4b3fe88ebe5065edc4f3d2615ffb4ecb045b3361b147bf81cdda3bfc222300f5738b29e75cc8d09b5ab3929ba16332b	14767700
-24	llm observability	2026-11-25 11:49:00.447418+00	t	\\x503e98745e8067049c6b62d847bd761c1fcbb80646e484689ae4d91a14f1cc3888b4d116b14d672950a34dcc6bf5b88b	19479100
-25	llm memory idempotency	2026-11-25 15:41:41.210569+00	t	\\x5a24b9339e65f88285577d49a6e7a28b9a58ffae8efe9a84d7c7db20d531879ebf5e5373257028f1f16be3534dd0102e	15505500
-26	llm chat menu	2026-11-25 15:41:41.228526+00	t	\\xb2757c61921c8fe6e03416974c91005d610f43d42d45b7c0bc9015752b3b217dda23c4957913f8d9eb597c135c2330b1	8643600
-\.
 
 
 --
@@ -4857,8 +4784,8 @@ COPY public.sys_tool (id, name, description, input_schema, output_schema, exposu
 -- Data for Name: sys_user; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.sys_user (id, dept_id, user_name, password_hash, nickname, avatar, gender, email, tel, status, remark, create_time, update_time, create_by, update_by, deleted_at, post_id, token_version) FROM stdin;
-234599166771462145	234599166771331073	admin	$argon2id$v=19$m=19456,t=2,p=1$Ghs30WMQ4ik86xKWX3oCQw$drgpQpW+bE0Pnml2ON4hRw8l8gVoeG90KKQ0Hkn7hII	超级管理员	383446625571442688	0	\N	\N	1	\N	2026-11-23 04:23:04.808066+00	2026-11-29 14:19:40.209958+00	234599166771462145	234599166771462145	\N	1	3
+COPY public.sys_user (id, dept_id, user_name, password_hash, nickname, avatar, gender, email, tel, status, must_change_password, remark, create_time, update_time, create_by, update_by, deleted_at, post_id, token_version) FROM stdin;
+234599166771462145	234599166771331073	admin	$argon2id$v=19$m=19456,t=2,p=1$Ghs30WMQ4ik86xKWX3oCQw$drgpQpW+bE0Pnml2ON4hRw8l8gVoeG90KKQ0Hkn7hII	超级管理员	383446625571442688	0	\N	\N	1	t	\N	2026-11-23 04:23:04.808066+00	2026-11-29 14:19:40.209958+00	234599166771462145	234599166771462145	\N	1	3
 \.
 
 
@@ -4869,14 +4796,6 @@ COPY public.sys_user (id, dept_id, user_name, password_hash, nickname, avatar, g
 COPY public.sys_user_role (user_id, role_id) FROM stdin;
 234599166771462145	234599166771593217
 \.
-
-
---
--- Name: _sqlx_migrations _sqlx_migrations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public._sqlx_migrations
-    ADD CONSTRAINT _sqlx_migrations_pkey PRIMARY KEY (version);
 
 
 --

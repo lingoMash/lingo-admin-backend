@@ -26,7 +26,7 @@ mod tool;
 
 pub use agent::{
     Agent, AgentDraft, AgentRepository, AgentStatus, AgentVersion, AgentVersionDraft,
-    AgentVersionSnapshot, AgentVersionStatus, DEFAULT_AGENT_CODE, LLM_WIKI_AGENT_CODE,
+    AgentVersionSnapshot, AgentVersionStatus, DEFAULT_AGENT_CODE,
 };
 pub use conversation::{
     Conversation, ConversationMessage, DEFAULT_CONVERSATION_TITLE, MAX_ATTACHMENT_NAME_CHARS,

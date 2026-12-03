@@ -10,14 +10,14 @@ use crate::domain::llm::{
 use super::PgStore;
 
 const AGENT_COLUMNS: &str = "id, code, name, description, status, current_version_id,
-     created_by, created_at, updated_by, updated_at";
+     created_at, updated_at";
 
 const VERSION_COLUMNS: &str = "id, agent_id, version_no, prompt_version_id, tool_whitelist,
-     kb_space_ids, model_config, status, published_by, published_at, created_by, created_at";
+     kb_space_ids, model_config, status, published_at, created_at";
 
 const VERSION_COLUMNS_ALIASED: &str = "v.id, v.agent_id, v.version_no, v.prompt_version_id,
-     v.tool_whitelist, v.kb_space_ids, v.model_config, v.status, v.published_by, v.published_at,
-     v.created_by, v.created_at";
+     v.tool_whitelist, v.kb_space_ids, v.model_config, v.status, v.published_at,
+     v.created_at";
 
 #[derive(Debug, FromRow)]
 struct AgentRow {
@@ -27,9 +27,7 @@ struct AgentRow {
     description: Option<String>,
     status: i16,
     current_version_id: Option<i64>,
-    created_by: i64,
     created_at: DateTime<Utc>,
-    updated_by: Option<i64>,
     updated_at: DateTime<Utc>,
 }
 
@@ -42,9 +40,7 @@ impl From<AgentRow> for Agent {
             description: row.description,
             status: AgentStatus::from_i16(row.status).unwrap_or(AgentStatus::Draft),
             current_version_id: row.current_version_id,
-            created_by: row.created_by,
             created_at: row.created_at,
-            updated_by: row.updated_by,
             updated_at: row.updated_at,
         }
     }
@@ -60,9 +56,7 @@ struct VersionRow {
     kb_space_ids: Option<Vec<i64>>,
     model_config: Json<serde_json::Value>,
     status: i16,
-    published_by: Option<i64>,
     published_at: Option<DateTime<Utc>>,
-    created_by: i64,
     created_at: DateTime<Utc>,
 }
 
@@ -77,9 +71,7 @@ impl From<VersionRow> for AgentVersion {
             kb_space_ids: row.kb_space_ids,
             model_config: row.model_config.0,
             status: AgentVersionStatus::from_i16(row.status).unwrap_or(AgentVersionStatus::Draft),
-            published_by: row.published_by,
             published_at: row.published_at,
-            created_by: row.created_by,
             created_at: row.created_at,
         }
     }

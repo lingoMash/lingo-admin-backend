@@ -192,20 +192,19 @@ impl<'a> ContextBuilder<'a> {
             compacted = compaction.is_compacted();
             if compacted {
                 // 语义摘要替换抽取式结果；失败或为空时保留抽取式，不阻断本轮对话
-                if let Some(summarizer) = input.summarizer {
-                    if let Some(content) = summarizer
+                if let Some(summarizer) = input.summarizer
+                    && let Some(content) = summarizer
                         .summarize(
                             input.conversation_id,
                             &compaction.dropped_messages,
                             MAX_SUMMARY_TOKENS,
                         )
                         .await
-                    {
-                        if let Some(message) = messages.first_mut() {
-                            message.content = content;
-                        }
-                        compaction.estimated_tokens = estimate_tokens(&messages);
+                {
+                    if let Some(message) = messages.first_mut() {
+                        message.content = content;
                     }
+                    compaction.estimated_tokens = estimate_tokens(&messages);
                 }
                 tracing::debug!(
                     conversation_id = input.conversation_id,
@@ -443,6 +442,8 @@ fn fit_data_segments<'a>(
 }
 
 /// 记录本次上下文装配的结构化元数据：只记 token 估算与标记，不记正文。
+// 上下文快照字段固定且仅供内部组装，拆结构体不会增加可读性。
+#[allow(clippy::too_many_arguments)]
 fn context_meta(
     system: &str,
     messages: &[ChatMessage],

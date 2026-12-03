@@ -453,7 +453,7 @@ fn make_snippet(content: &str, terms: &[String], max: usize) -> String {
     let mut snippet: String = chars.iter().skip(start).take(max).collect();
     snippet = snippet.trim().to_string();
     if start > 0 {
-        snippet.insert_str(0, "…");
+        snippet.insert(0, '…');
     }
     if start.saturating_add(max) < chars.len() {
         snippet.push('…');
@@ -666,7 +666,6 @@ mod tests {
             sort: 0,
             created_by: 1,
             created_at: Utc::now(),
-            updated_by: None,
             updated_at: Utc::now(),
         };
         let paths = folder_paths(&[
@@ -780,16 +779,6 @@ mod pg_tests {
         }
     }
 
-    async fn role_of(pool: &sqlx::PgPool, user_id: i64) -> i64 {
-        let (role_id,): (i64,) =
-            sqlx::query_as("SELECT role_id FROM sys_user_role WHERE user_id = $1 LIMIT 1")
-                .bind(user_id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        role_id
-    }
-
     async fn dept_of(pool: &sqlx::PgPool, user_id: i64) -> i64 {
         let (dept_id,): (i64,) = sqlx::query_as("SELECT dept_id FROM sys_user WHERE id = $1")
             .bind(user_id)
@@ -866,8 +855,8 @@ mod pg_tests {
                     seq: i32::try_from(index + 1).unwrap_or(i32::MAX),
                     content: content.to_string(),
                     token_count: i32::try_from(estimate_text_tokens(content)).unwrap_or(i32::MAX),
-                    embedding_model: embedding.as_ref().and_then(|_| embedding_model.clone()),
-                    embedding_dimension: embedding.as_ref().and_then(|_| embedding_dimension),
+                    embedding_model: embedding.as_ref().and(embedding_model.clone()),
+                    embedding_dimension: embedding.as_ref().and(embedding_dimension),
                     embedding,
                 }
             })
@@ -894,7 +883,6 @@ mod pg_tests {
         let user_id = test_db::user_with_tools(&pool, &ids, TOOLS).await;
         let other_id = test_db::user_with_tools(&pool, &ids, TOOLS).await;
         let dept_id = dept_of(&pool, user_id).await;
-        let role_id = role_of(&pool, user_id).await;
         let suffix = ids.next_id().unwrap();
 
         let super_caller = CallerContext {

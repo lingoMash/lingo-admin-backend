@@ -13,13 +13,16 @@ WORKDIR /src
 
 # 先单独拷贝依赖清单触发依赖层缓存：源码改动时不必重新下载 crate
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
+RUN mkdir -p src/bin \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf 'fn main() {}\n' > src/bin/migrate.rs \
     && cargo build --release --locked --features nats-bus,llm-genai || true \
     && rm -rf src
 
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --release --locked --features nats-bus,llm-genai
+    cargo build --release --locked --features nats-bus,llm-genai \
+        --bin lingo-admin-backend --bin lingo-admin-migrate
 
 FROM debian:bookworm-slim
 
@@ -32,6 +35,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=builder /src/target/release/lingo-admin-backend /usr/local/bin/lingo-admin-backend
+COPY --from=builder /src/target/release/lingo-admin-migrate /usr/local/bin/lingo-admin-migrate
 COPY config ./config
 COPY assets ./assets
 COPY sql ./sql

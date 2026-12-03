@@ -1,3 +1,6 @@
+// MSVC 链接器会向 stdout 输出创建 .lib/.exp 的正常信息，不属代码告警。
+#![allow(linker_messages)]
+
 mod api;
 mod auth;
 mod bootstrap;
@@ -9,6 +12,9 @@ mod domain;
 mod error;
 mod infra;
 mod logging;
+#[cfg(test)]
+mod migration_tests;
+mod migrations;
 mod router;
 mod service;
 #[cfg(test)]
@@ -62,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
     // 数据访问层：连接池、初始化校验、启动引导（仅创建初始管理员）
     let pool = infra::db::connect(&config.database, config.log.mode.is_debug()).await?;
     infra::db::ensure_initialized(&pool).await?;
+    migrations::ensure_current(&pool).await?;
     let ids = Arc::new(id::Snowflake::new(
         config.snowflake.worker_id,
         config.snowflake.datacenter_id,

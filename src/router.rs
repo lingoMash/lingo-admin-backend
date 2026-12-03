@@ -360,6 +360,7 @@ pub fn build(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(api::health::health))
+        .route("/api-docs/openapi.json", get(api::openapi::spec))
         .nest("/api/v1", public.merge(protected))
         .fallback(|| async { AppError::not_found("common.not_found", "接口不存在") })
         .with_state(state.clone())

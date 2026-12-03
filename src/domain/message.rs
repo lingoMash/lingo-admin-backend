@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 pub struct UserMessage {
     /// 主键
     pub id: i64,
-    /// 接收人 id
+    /// 接收人 id；仓库层按接收人过滤，测试用于校验归属隔离
+    #[allow(dead_code)] // 归属外键：当前仅测试断言读取，管理端展示接收人时移除豁免
     pub user_id: i64,
     /// 发送人 id；系统触发时为空
     pub sender_id: Option<i64>,

@@ -5,6 +5,10 @@ edition = "2024"
 # 存在 src/bin/sm2-keygen.rs 时需要显式指定默认二进制，保证 cargo run 与启动脚本可用
 default-run = "lingo-admin-backend"
 
+[[bin]]
+name = "lingo-admin-migrate"
+path = "src/bin/migrate.rs"
+
 [dependencies]
 anyhow = "1"
 argon2 = "0.5"

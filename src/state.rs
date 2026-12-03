@@ -104,6 +104,8 @@ pub struct AppState {
 
 impl AppState {
     /// 由装配根构造全局共享状态。
+    // 装配根集中注入全部依赖，拆结构体不增加可读性。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: AppConfig,
         cache: Arc<Cache>,

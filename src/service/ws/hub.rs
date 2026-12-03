@@ -95,24 +95,6 @@ impl Hub {
         delivered
     }
 
-    /// 向所有在线连接广播；供全部在线推送使用。
-    pub fn broadcast(&self, envelope: Envelope) -> usize {
-        let mut guard = self.connections();
-        let mut delivered = 0;
-        let mut empty_users = Vec::new();
-        for (user_id, connections) in guard.iter_mut() {
-            delivered += deliver(connections, &envelope);
-            prune(connections);
-            if connections.is_empty() {
-                empty_users.push(*user_id);
-            }
-        }
-        for user_id in empty_users {
-            guard.remove(&user_id);
-        }
-        delivered
-    }
-
     /// 全部连接的元数据快照；读取时顺手清理已关闭的连接。
     pub fn snapshot(&self) -> Vec<ConnectionMeta> {
         let mut guard = self.connections();
@@ -290,7 +272,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         assert!(hub.register(meta(3, "a"), tx));
         drop(rx);
-        assert_eq!(hub.broadcast(notice()), 0);
+        assert_eq!(hub.deliver_to_user(3, notice()), 0);
         assert_eq!(hub.connection_count(3), 0);
     }
 

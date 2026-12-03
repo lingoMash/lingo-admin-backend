@@ -23,6 +23,7 @@ struct UserRow {
     email: Option<String>,
     tel: Option<String>,
     status: i16,
+    must_change_password: bool,
     remark: Option<String>,
     create_by: Option<i64>,
     create_time: DateTime<Utc>,
@@ -44,6 +45,7 @@ impl From<UserRow> for User {
             email: row.email,
             tel: row.tel,
             status: row.status,
+            must_change_password: row.must_change_password,
             remark: row.remark,
             create_by: row.create_by,
             create_time: row.create_time,
@@ -58,6 +60,7 @@ struct AuthStateRow {
     user_name: String,
     status: i16,
     token_version: i64,
+    must_change_password: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -69,7 +72,7 @@ struct UserLabelRow {
 
 macro_rules! user_columns {
     () => {
-        "u.id, u.dept_id, u.post_id, u.user_name, u.password_hash, u.nickname, u.avatar, u.gender, u.email, u.tel, u.status, u.remark, u.create_by, u.create_time, u.update_by, u.update_time"
+        "u.id, u.dept_id, u.post_id, u.user_name, u.password_hash, u.nickname, u.avatar, u.gender, u.email, u.tel, u.status, u.must_change_password, u.remark, u.create_by, u.create_time, u.update_by, u.update_time"
     };
 }
 
@@ -96,7 +99,7 @@ impl UserRepository for PgStore {
 
     async fn auth_state(&self, id: i64) -> anyhow::Result<Option<UserAuthState>> {
         let row = sqlx::query_as::<_, AuthStateRow>(
-            "SELECT user_name, status, token_version
+            "SELECT user_name, status, token_version, must_change_password
              FROM sys_user WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(id)
@@ -106,6 +109,7 @@ impl UserRepository for PgStore {
             user_name: row.user_name,
             status: row.status,
             token_version: row.token_version,
+            must_change_password: row.must_change_password,
         }))
     }
 
@@ -275,8 +279,8 @@ impl UserRepository for PgStore {
 
         sqlx::query(
             "INSERT INTO sys_user
-                (id, dept_id, post_id, user_name, password_hash, nickname, gender, email, tel, remark, status, create_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                (id, dept_id, post_id, user_name, password_hash, nickname, gender, email, tel, remark, status, must_change_password, create_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(id)
         .bind(input.dept_id)
@@ -289,6 +293,7 @@ impl UserRepository for PgStore {
         .bind(&input.tel)
         .bind(&input.remark)
         .bind(input.status)
+        .bind(input.must_change_password)
         .bind(input.create_by)
         .execute(&mut *tx)
         .await?;
@@ -361,7 +366,7 @@ impl UserRepository for PgStore {
         push_user_scope(&mut qb, &resolved);
         qb.push(
             ") RETURNING id, dept_id, post_id, user_name, password_hash, nickname, avatar, gender, email, tel,
-                       status, remark, create_by, create_time, update_by, update_time",
+                       status, must_change_password, remark, create_by, create_time, update_by, update_time",
         );
         let row = qb
             .build_query_as::<UserRow>()
@@ -398,6 +403,7 @@ impl UserRepository for PgStore {
         &self,
         id: i64,
         password_hash: &str,
+        must_change_password: bool,
         update_by: i64,
         scope: &ScopeCondition,
     ) -> anyhow::Result<bool> {
@@ -405,6 +411,8 @@ impl UserRepository for PgStore {
         let mut qb: QueryBuilder<'_, Postgres> =
             QueryBuilder::new("UPDATE sys_user u SET password_hash = ");
         qb.push_bind(password_hash)
+            .push(", must_change_password = ")
+            .push_bind(must_change_password)
             .push(", token_version = token_version + 1, update_by = ")
             .push_bind(update_by)
             .push(", update_time = now() WHERE u.id = ")
@@ -535,7 +543,7 @@ mod pg_tests {
         );
         assert!(
             !store
-                .update_password(target, "x", actor, &self_scope)
+                .update_password(target, "x", false, actor, &self_scope)
                 .await
                 .unwrap()
         );
@@ -619,7 +627,7 @@ mod pg_tests {
         let before = store.auth_state(user).await.unwrap().unwrap();
         assert!(
             store
-                .update_password(user, "x", user, &ScopeCondition::All)
+                .update_password(user, "x", false, user, &ScopeCondition::All)
                 .await
                 .unwrap()
         );

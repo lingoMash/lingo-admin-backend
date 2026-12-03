@@ -13,6 +13,7 @@ pub mod llm;
 pub mod menu;
 pub mod message;
 pub mod online;
+pub mod openapi;
 pub mod post;
 pub mod prompt;
 pub mod role;

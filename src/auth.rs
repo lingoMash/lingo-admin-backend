@@ -6,7 +6,7 @@ use argon2::{
 };
 use axum::{
     extract::{Request, State},
-    http::header::AUTHORIZATION,
+    http::{Method, header::AUTHORIZATION},
     middleware::Next,
     response::Response,
 };
@@ -208,6 +208,13 @@ pub async fn guard(
             "令牌已失效，请重新登录",
         ));
     }
+    // 初始密码未修改时只放行查看本人信息、改密与登出，其余接口一律拒绝
+    if auth.must_change_password && !password_change_exempt(req.method(), req.uri().path()) {
+        return Err(AppError::forbidden(
+            "auth.password_change_required",
+            "首次登录须先修改初始密码",
+        ));
+    }
 
     let current = CurrentUser {
         id: claims.uid,
@@ -220,4 +227,40 @@ pub async fn guard(
     // 出口翻译位于更外层，需要从响应扩展读取调用者来限定文件签名范围
     response.extensions_mut().insert(current);
     Ok(response)
+}
+
+/// 首次登录强制改密期间仅放行的自助接口。
+///
+/// 中间件挂在嵌套路由上，路径可能是完整路径或去掉 `/api/v1` 前缀后的路径。
+fn password_change_exempt(method: &Method, path: &str) -> bool {
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    method == Method::OPTIONS
+        || matches!(
+            (method.as_str(), path),
+            ("GET", "/auth/profile") | ("PUT", "/auth/password") | ("POST", "/auth/logout")
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_change_exemption_is_narrow() {
+        assert!(password_change_exempt(&Method::GET, "/api/v1/auth/profile"));
+        assert!(password_change_exempt(
+            &Method::PUT,
+            "/api/v1/auth/password"
+        ));
+        assert!(password_change_exempt(&Method::POST, "/api/v1/auth/logout"));
+        assert!(password_change_exempt(
+            &Method::OPTIONS,
+            "/api/v1/system/users"
+        ));
+        assert!(!password_change_exempt(&Method::GET, "/api/v1/auth/routes"));
+        assert!(!password_change_exempt(
+            &Method::GET,
+            "/api/v1/system/users"
+        ));
+    }
 }

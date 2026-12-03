@@ -1059,7 +1059,6 @@ mod tests {
             sort: 0,
             created_by: 1,
             created_at: Utc::now(),
-            updated_by: None,
             updated_at: Utc::now(),
         }
     }

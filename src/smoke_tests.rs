@@ -216,6 +216,7 @@ async fn ensure_smoke_user(
                     post_id,
                     role_ids: Vec::new(),
                     status: 1,
+                    must_change_password: false,
                     create_by: None,
                 })
                 .await
@@ -295,6 +296,132 @@ async fn login(app: &TestApp) -> String {
         .as_str()
         .expect("登录响应应包含 accessToken")
         .to_string()
+}
+
+#[tokio::test]
+async fn force_password_change_flow() {
+    let Some(app) = spawn().await else {
+        return;
+    };
+
+    let user_name = format!("force_pwd_{}", chrono::Utc::now().timestamp_millis());
+    let old_password = "force123456";
+    let new_password = "force654321";
+    let (dept_id, post_id): (i64, Option<i64>) =
+        sqlx::query_as("SELECT dept_id, post_id FROM sys_user WHERE user_name = $1")
+            .bind(SMOKE_USER)
+            .fetch_one(&app.pool)
+            .await
+            .expect("查询冒烟账号部门与岗位失败");
+    let store = PgStore::new(app.pool.clone(), crate::infra::db::test_db::snowflake());
+    let user = UserRepository::create(
+        &store,
+        &UserCreateInput {
+            user_name: user_name.clone(),
+            password_hash: crate::auth::hash_password(old_password).expect("生成初始密码哈希失败"),
+            nickname: Some("强制改密测试账号".to_string()),
+            gender: None,
+            email: None,
+            tel: None,
+            remark: None,
+            dept_id,
+            post_id: post_id.expect("冒烟账号应已绑定岗位"),
+            role_ids: Vec::new(),
+            status: 1,
+            must_change_password: true,
+            create_by: None,
+        },
+    )
+    .await
+    .expect("创建强制改密测试账号失败");
+
+    // 首次登录返回必须改密标记
+    let body = ok_json(
+        app.client
+            .post(app.url("/auth/login"))
+            .json(&serde_json::json!({
+                "userName": user_name,
+                "password": old_password,
+            }))
+            .send()
+            .await
+            .expect("请求登录失败"),
+    )
+    .await;
+    assert_eq!(body["data"]["mustChangePassword"], true);
+    let token = body["data"]["accessToken"]
+        .as_str()
+        .expect("登录响应应包含 accessToken")
+        .to_string();
+
+    // 业务接口被拦截
+    let res = app
+        .client
+        .get(app.url("/system/users"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("请求用户列表失败");
+    let blocked: Value = res.json().await.expect("解析拦截响应失败");
+    assert_eq!(blocked["code"], 403);
+    assert_eq!(blocked["error_code"], "auth.password_change_required");
+
+    // 查看本人信息与改密仍放行
+    let profile = ok_json(
+        app.client
+            .get(app.url("/auth/profile"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("请求本人信息失败"),
+    )
+    .await;
+    assert_eq!(profile["data"]["mustChangePassword"], true);
+
+    ok_json(
+        app.client
+            .put(app.url("/auth/password"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "oldPassword": old_password,
+                "newPassword": new_password,
+            }))
+            .send()
+            .await
+            .expect("请求修改密码失败"),
+    )
+    .await;
+
+    // 改密后旧令牌立即失效
+    let res = app
+        .client
+        .get(app.url("/auth/profile"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("请求本人信息失败");
+    assert_eq!(res.status(), 401);
+
+    // 新密码登录后不再要求改密
+    let body = ok_json(
+        app.client
+            .post(app.url("/auth/login"))
+            .json(&serde_json::json!({
+                "userName": user_name,
+                "password": new_password,
+            }))
+            .send()
+            .await
+            .expect("请求新密码登录失败"),
+    )
+    .await;
+    assert_eq!(body["data"]["mustChangePassword"], false);
+
+    sqlx::query("DELETE FROM sys_user WHERE id = $1")
+        .bind(user.id)
+        .execute(&app.pool)
+        .await
+        .expect("清理强制改密测试账号失败");
 }
 
 #[tokio::test]

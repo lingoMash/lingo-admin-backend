@@ -242,9 +242,7 @@ impl MemoryService {
             );
             return None;
         }
-        let Some(embedding) = vectors.pop() else {
-            return None;
-        };
+        let embedding = vectors.pop()?;
         let Ok(dimension) = i32::try_from(embedder.dimension()) else {
             tracing::warn!("嵌入维度超出 i32 范围，记忆检索降级为关键词");
             return None;
@@ -400,7 +398,7 @@ impl MemoryService {
         let Some(embedder) = self.embedder.as_deref() else {
             return;
         };
-        let mut vectors = match embedder.embed(&[record.content.clone()]).await {
+        let mut vectors = match embedder.embed(std::slice::from_ref(&record.content)).await {
             Ok(vectors) => vectors,
             Err(error) => {
                 tracing::warn!(%error, memory_id = record.id, "记忆向量生成失败，稍后由回填补齐");
