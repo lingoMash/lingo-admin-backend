@@ -160,35 +160,38 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
 
     let (req, key) = match decrypt_request(crypto, req).await {
         Ok(decrypted) => decrypted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let response = next.run(req).await;
     encrypt_response(crypto, response, &key).await
 }
 
 /// 解密请求头密钥与请求体，返回还原后的请求与本次 SM4 密钥。
-async fn decrypt_request(crypto: &Crypto, req: Request) -> Result<(Request, Vec<u8>), Response> {
+async fn decrypt_request(
+    crypto: &Crypto,
+    req: Request,
+) -> Result<(Request, Vec<u8>), Box<Response>> {
     let Some(key_hex) = req
         .headers()
         .get(HEADER_KEY)
         .and_then(|value| value.to_str().ok())
     else {
-        return Err(
+        return Err(Box::new(
             AppError::bad_request("common.crypto_failed", "缺少加密密钥头").into_response(),
-        );
+        ));
     };
     let (key, iv) = crypto
         .key_material(key_hex)
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|error| Box::new(error.into_response()))?;
 
     let (mut parts, body) = req.into_parts();
     let bytes = match to_bytes(body, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(error = %error, "读取加密请求体失败");
-            return Err(
+            return Err(Box::new(
                 AppError::bad_request("common.invalid_param", "请求体读取失败").into_response(),
-            );
+            ));
         }
     };
     let plain = if bytes.is_empty() {
@@ -196,7 +199,7 @@ async fn decrypt_request(crypto: &Crypto, req: Request) -> Result<(Request, Vec<
     } else {
         crypto
             .decrypt_body(&key, &iv, &bytes)
-            .map_err(IntoResponse::into_response)?
+            .map_err(|error| Box::new(error.into_response()))?
     };
     if !plain.is_empty() {
         // 解密后长度变化，重新声明 Content-Length，避免下游按密文长度截断

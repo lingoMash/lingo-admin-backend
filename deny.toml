@@ -5,7 +5,13 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys is only pulled in by the optional sqlx sqlite feature, which is not enabled; the crate is not compiled" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa is not in the build graph; HS256 JWT signing does not compile RSA support" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no fixed upgrade; replacing it is tracked separately" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is a transitive dependency of pdf-extract and unmaintained; no fixed upgrade available" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek is pinned by async-nats 0.53 -> nkeys 0.4 -> ed25519-dalek 2; the AVX-512 backend is not enabled, revisit when async-nats updates nkeys" },
+]
 
 [licenses]
 allow = [

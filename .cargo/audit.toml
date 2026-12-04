@@ -1,0 +1,10 @@
+# cargo-audit 配置：仅忽略未编译或无法升级的可选依赖。
+# - libsqlite3-sys 来自未启用的 sqlx sqlite feature；
+# - rsa 不在当前 JWT（HS256）构建图中；
+# - curve25519-dalek 由 async-nats 0.53 的 nkeys 依赖固定，AVX-512 后端未启用，待上游升级。
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0620",
+]

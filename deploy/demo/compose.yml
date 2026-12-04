@@ -81,8 +81,8 @@ services:
     build:
       context: .
       args:
-        PC_REPO: ${PC_REPO:-https://github.com/LingoMash/lingo-admin-pc.git}
-        PC_REF: ${PC_REF:-dev}
+        PC_REPO: ${PC_REPO:-}
+        PC_REF: ${PC_REF:-}
       dockerfile_inline: |
         FROM node:20-slim AS builder
         RUN apt-get update \
@@ -91,7 +91,7 @@ services:
         ARG PC_REPO
         ARG PC_REF
         WORKDIR /app
-        RUN git clone --depth 1 --branch "$PC_REF" "$PC_REPO" .
+        RUN git clone --depth 1 --branch "${PC_REF:-dev}" "${PC_REPO:-https://github.com/LingoMash/lingo-admin-pc.git}" .
         ENV PNPM_HOME="/pnpm"
         # $$ 由 Compose 转义为 $，避免宿主机插值破坏 Dockerfile
         ENV PATH="$$PNPM_HOME:$$PATH"

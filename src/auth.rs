@@ -123,23 +123,18 @@ fn issue(
         iat: now,
         exp: now + ttl_seconds,
     };
-    let token = jsonwebtoken::encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(cfg.jwt_secret.as_bytes()),
-    )?;
+    let key = EncodingKey::from_secret(cfg.jwt_secret.as_bytes())?;
+    let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &key)?;
     Ok(token)
 }
 
 /// 解析并校验访问令牌，失败时转为未授权错误。
 pub fn decode_token(cfg: &AuthConfig, token: &str) -> Result<Claims, AppError> {
-    jsonwebtoken::decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(cfg.jwt_secret.as_bytes()),
-        &Validation::new(Algorithm::HS256),
-    )
-    .map(|data| data.claims)
-    .map_err(|e| AppError::unauthorized("common.unauthorized", format!("令牌无效: {e}")))
+    let key = DecodingKey::from_secret(cfg.jwt_secret.as_bytes())
+        .map_err(|e| AppError::unauthorized("common.unauthorized", format!("令牌密钥无效: {e}")))?;
+    jsonwebtoken::decode::<Claims>(token, &key, &Validation::new(Algorithm::HS256))
+        .map(|data| data.claims)
+        .map_err(|e| AppError::unauthorized("common.unauthorized", format!("令牌无效: {e}")))
 }
 
 /// 将令牌 jti 写入撤销表，直到其自然过期

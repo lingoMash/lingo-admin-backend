@@ -8,7 +8,7 @@
 use std::io::{Cursor, Read};
 
 use calamine::Reader;
-use quick_xml::events::Event;
+use quick_xml::{XmlVersion, events::Event};
 
 use crate::domain::KbParser;
 use crate::service::knowledge_ingest::{MarkdownTextParser, is_supported_doc_type};
@@ -58,19 +58,17 @@ fn extract_docx(bytes: &[u8]) -> Result<String, String> {
     let mut in_text = false;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(element)) if element.local_name().as_ref() == b"t" => {
+            Ok(Event::Start(element)) if element.local_name().into_inner() == "t" => {
                 in_text = true;
             }
-            Ok(Event::End(element)) => match element.local_name().as_ref() {
-                b"t" => in_text = false,
-                b"p" => text.push('\n'),
-                b"tc" => text.push('\t'),
+            Ok(Event::End(element)) => match element.local_name().into_inner() {
+                "t" => in_text = false,
+                "p" => text.push('\n'),
+                "tc" => text.push('\t'),
                 _ => {}
             },
             Ok(Event::Text(value)) if in_text => {
-                if let Ok(content) = value.xml_content() {
-                    text.push_str(&content);
-                }
+                text.push_str(&value.xml_content(XmlVersion::Explicit1_0));
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
