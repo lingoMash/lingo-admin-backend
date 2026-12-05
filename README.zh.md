@@ -60,7 +60,7 @@ cargo run --features nats-bus,llm-genai
 
 默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。使用容器时可直接 `docker compose up -d --build`，见下文「Docker Compose」。
 
-启动时只校验必需表与迁移版本是否存在，不执行建表或种子写入；缺表或迁移未追平会直接失败并提示修复命令。初始化快照会创建管理员 `admin / admin123`，首次登录会被强制跳转到改密页；新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
+启动时只校验必需表与快照关键列是否存在，不执行建表或种子写入；缺表或结构不一致会直接失败并提示修复命令。初始化快照不再内置任何固定口令：初始管理员 `admin` 的口令在首次启动时由 `INITIAL_ADMIN_PASSWORD` 环境变量设置，未设置则随机生成并在启动日志中打印一次；首次登录会被强制跳转到改密页。存量库若仍在使用历史默认口令，可将 `admin` 的 `password_hash` 置为占位值 `!initial-password` 后重启，由启动流程重新初始化。新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
 
 ## 全栈演示（后端 + PC）
 
@@ -93,10 +93,9 @@ docker compose up -d --build
 | CI / 启动前检查 | `cargo run --bin lingo-admin-migrate -- --check`（结构不符以非零码退出） |
 
 - 启动阶段只校验快照必需列是否存在且类型一致（清单见 `sql/schema_check.sql`），不执行任何 DDL。
-- 存量库对齐 SQL 按 `YYYYMMDD_描述.sql` 留存于 `sql/upgrade/`，仅人工执行，不接入启动流程。
+- 存量库的人工对齐 SQL 由运维在仓外留存并执行，不接入启动流程。
 - 旧库残留的 `_sqlx_migrations` 表已不再被读取，可用 `cargo run --bin lingo-admin-migrate -- --drop-legacy-records` 清理。
-- 结构变更须同步更新 `sql/lingomesh_init.sql`、`sql/schema_check.sql` 与 `sql/upgrade/` 对齐脚本；已部署实例升级前必须备份。
-- `--baseline` 仅用于当前迁移目录缺失了数据库已记录版本时的人工接管，正常升级不需要。
+- 结构变更须同步更新 `sql/lingomesh_init.sql` 与 `sql/schema_check.sql`；已部署实例升级前必须备份。
 
 ## OpenAPI 契约
 

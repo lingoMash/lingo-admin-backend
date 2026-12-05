@@ -1,14 +1,15 @@
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use reqwest::{Client, Url};
+use reqwest::Client;
 use sha2::{Digest, Sha256};
 
 use crate::domain::Storage;
 
+use super::super::outbound;
 use super::StorageDriver;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -30,7 +31,10 @@ pub struct S3Driver {
 
 impl S3Driver {
     /// 按连接配置构造驱动；缺少端点、桶名或密钥时返回错误。
-    pub fn new(conn: &Storage) -> anyhow::Result<Self> {
+    ///
+    /// 端点必须是无 userinfo 的 http(s) URL，且不得指向回环、链路本地或
+    /// 云元数据地址；私网地址仅在显式开启内网端点时放行。
+    pub fn new(conn: &Storage, allow_private: bool) -> anyhow::Result<Self> {
         let endpoint = conn
             .endpoint
             .as_deref()
@@ -55,13 +59,8 @@ impl S3Driver {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("S3 连接未配置 SecretKey"))?;
 
-        let url = Url::parse(endpoint).context("S3 端点必须是合法的 http(s) URL")?;
-        if url.scheme() != "http" && url.scheme() != "https" {
-            bail!("S3 端点仅支持 http / https");
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            bail!("S3 端点不得携带账号信息");
-        }
+        let url = outbound::validate_endpoint(endpoint, allow_private)
+            .map_err(|message| anyhow::anyhow!("{message}"))?;
         let raw_host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("S3 端点缺少主机名"))?;
@@ -79,7 +78,7 @@ impl S3Driver {
             .to_string();
 
         Ok(Self {
-            client: Client::builder().timeout(Duration::from_secs(60)).build()?,
+            client: outbound::guarded_client(allow_private, Duration::from_secs(60))?,
             scheme: url.scheme().to_string(),
             host,
             base_path,
@@ -417,6 +416,73 @@ mod tests {
         assert_eq!(
             to_hex(&signing_key("secret", "20240101", "us-east-1")),
             to_hex(&signing_key("secret", "20240101", "us-east-1"))
+        );
+    }
+
+    fn connection(endpoint: &str) -> Storage {
+        Storage {
+            id: 1,
+            name: "qa".into(),
+            driver: "s3".into(),
+            root_path: None,
+            endpoint: Some(endpoint.into()),
+            region: Some("us-east-1".into()),
+            bucket: Some("lingo".into()),
+            access_key: Some("ak".into()),
+            secret_key: Some("sk".into()),
+            is_default: false,
+            status: 1,
+            remark: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn driver_construction_blocks_internal_endpoints() {
+        for endpoint in [
+            "http://127.0.0.1:9000",
+            "http://169.254.169.254",
+            "http://[::1]:9000",
+            "https://user:pass@s3.example.com",
+        ] {
+            assert!(
+                S3Driver::new(&connection(endpoint), false).is_err(),
+                "{endpoint} 必须拒绝"
+            );
+        }
+        assert!(
+            S3Driver::new(&connection("https://s3.example.com"), false).is_ok(),
+            "公网端点应放行"
+        );
+        assert!(
+            S3Driver::new(&connection("http://10.0.0.8:9000"), true).is_ok(),
+            "显式开启后私网端点应放行"
+        );
+        assert!(
+            S3Driver::new(&connection("http://127.0.0.1:9000"), true).is_err(),
+            "回环地址不受内网开关影响"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_blocks_loopback_hostname_before_connecting() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let driver =
+            S3Driver::new(&connection(&format!("http://localhost:{port}")), false).unwrap();
+
+        let error = driver.health().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("内网或保留网段"),
+            "错误应说明地址被拒绝：{error:#}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "解析到回环地址的端点不得建立任何连接"
         );
     }
 }

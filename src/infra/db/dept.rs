@@ -162,11 +162,13 @@ impl DeptRepository for PgStore {
     }
 
     async fn count_users(&self, id: i64) -> anyhow::Result<i64> {
-        // 含已逻辑删除账号：历史用户仍保有 dept_id 外键，删除部门前需先处理归属
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sys_user WHERE dept_id = $1")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await?;
+        // 只统计未删除账号，与部门列表的成员数口径一致；已删除账号由 delete 内部迁移归属
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sys_user WHERE dept_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(count)
     }
 
@@ -288,15 +290,143 @@ impl DeptRepository for PgStore {
     }
 
     async fn delete(&self, id: i64) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+
+        // 锁定目标节点，避免删除与新增用户、挂载子部门并发交错
+        let existing: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT pid FROM sys_dept WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((pid,)) = existing else {
+            return Ok(false);
+        };
+
+        // 已逻辑删除账号仍持有 dept_id 外键但不参与归属校验：先并入父部门；
+        // 根节点没有父级，并入现存的主根部门（即 root_id），供后续删除解除外键引用。
+        let reassign_to =
+            match pid {
+                Some(pid) => Some(pid),
+                None => sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM sys_dept WHERE pid IS NULL AND id <> $1 ORDER BY id LIMIT 1",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?,
+            };
+        match reassign_to {
+            Some(target) => {
+                sqlx::query(
+                    "UPDATE sys_user SET dept_id = $1
+                     WHERE dept_id = $2 AND deleted_at IS NOT NULL",
+                )
+                .bind(target)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                // 最后一个根节点且仍有账号（含已删除）时无处迁移，交由上层拒绝删除
+                let has_users: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sys_user WHERE dept_id = $1)")
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if has_users {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+            }
+        }
+
         let result = sqlx::query(
             "DELETE FROM sys_dept d
              WHERE d.id = $1
                AND NOT EXISTS (SELECT 1 FROM sys_dept c WHERE c.pid = d.id)
-               AND NOT EXISTS (SELECT 1 FROM sys_user u WHERE u.dept_id = d.id)",
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys_user u WHERE u.dept_id = d.id AND u.deleted_at IS NULL
+               )",
         )
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() == 1)
+
+        if result.rows_affected() != 1 {
+            // 并发出现子部门或未删除用户：回滚已执行的归属迁移
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::infra::db::test_db;
+
+    /// 已逻辑删除账号不应阻断部门删除，其归属需在删除时迁移到剩余部门。
+    #[tokio::test]
+    async fn delete_ignores_soft_deleted_users_and_moves_their_dept() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let name = format!("部门删除测试-{}", ids.next_id().unwrap());
+
+        let dept = store
+            .create(&DeptInput {
+                pid: None,
+                name,
+                dept_type: "department".into(),
+                sort: 0,
+                leader: None,
+                status: 1,
+            })
+            .await
+            .unwrap();
+
+        let user_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_user (id, dept_id, user_name, password_hash)
+             VALUES ($1, $2, $3, 'x')",
+        )
+        .bind(user_id)
+        .bind(dept.id)
+        .bind(format!("dept-del-{user_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 未删除用户仍阻断删除
+        assert_eq!(store.count_users(dept.id).await.unwrap(), 1);
+        assert!(!store.delete(dept.id).await.unwrap());
+        assert!(store.find(dept.id).await.unwrap().is_some());
+
+        // 逻辑删除后不再计数，删除成功且账号归属迁移到现存部门
+        sqlx::query("UPDATE sys_user SET deleted_at = now() WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(store.count_users(dept.id).await.unwrap(), 0);
+        assert!(store.delete(dept.id).await.unwrap());
+        assert!(store.find(dept.id).await.unwrap().is_none());
+
+        let migrated: i64 = sqlx::query_scalar("SELECT dept_id FROM sys_user WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_ne!(migrated, dept.id);
+        assert!(store.find(migrated).await.unwrap().is_some());
+
+        sqlx::query("DELETE FROM sys_user WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

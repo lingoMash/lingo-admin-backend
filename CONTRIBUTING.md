@@ -68,7 +68,7 @@ cargo run --bin openapi-export
 - 修复缺陷附复现步骤；涉及权限、数据范围、工具网关、加密或数据库迁移时说明安全影响。
 - 不提交密钥、真实客户数据、内部地址或未公开的模型端点。
 - 新增依赖说明用途与许可证，禁止引入 GPL / AGPL 依赖。
-- 不维护版本化迁移：结构变更同时更新 `sql/lingomesh_init.sql`、`sql/schema_check.sql`（列与类型清单），并在 `sql/upgrade/` 留存人工对齐脚本（`YYYYMMDD_描述.sql`）；已部署实例升级前必须备份。
+- 不维护版本化迁移：结构变更同时更新 `sql/lingomesh_init.sql` 与 `sql/schema_check.sql`（列与类型清单）；存量库对齐 SQL 由运维在仓外留存并人工执行，已部署实例升级前必须备份。
 
 ## 许可
 

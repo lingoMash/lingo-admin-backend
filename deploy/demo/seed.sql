@@ -24,6 +24,13 @@ VALUES
   (930000000000000302, 900101, 'caiwu', '$argon2id$v=19$m=19456,t=2,p=1$Ghs30WMQ4ik86xKWX3oCQw$drgpQpW+bE0Pnml2ON4hRw8l8gVoeG90KKQ0Hkn7hII', '财务专员', 1, false, 234599166771462145, 234599166771462145)
 ON CONFLICT (id) DO NOTHING;
 
+-- 3.1 演示模式把初始管理员口令固定为 admin123（仅限本机演示，真实部署勿执行）
+UPDATE sys_user
+SET password_hash = '$argon2id$v=19$m=19456,t=2,p=1$Ghs30WMQ4ik86xKWX3oCQw$drgpQpW+bE0Pnml2ON4hRw8l8gVoeG90KKQ0Hkn7hII',
+    must_change_password = TRUE,
+    token_version = token_version + 1
+WHERE user_name = 'admin';
+
 -- 4. 用户与角色：财务用户复用初始化快照中的 finance_director（903001）
 INSERT INTO sys_user_role (user_id, role_id)
 SELECT v.user_id, v.role_id

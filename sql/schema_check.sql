@@ -1,6 +1,6 @@
 -- 初始化快照结构校验：schema 由 sql/lingomesh_init.sql 单一承载，不再维护版本化迁移。
 -- 校验必需列是否存在、类型是否与快照一致；缺失或类型漂移直接抛错。
--- 本脚本只读，不执行任何 DDL。结构变更时须同步更新本清单、快照与 sql/upgrade/ 下的对齐脚本。
+-- 本脚本只读，不执行任何 DDL。结构变更时须同步更新本清单与初始化快照。
 
 DO $$
 DECLARE
@@ -30,7 +30,7 @@ BEGIN
         OR col.udt_name <> req.udt;
 
     IF problems IS NOT NULL THEN
-        RAISE EXCEPTION '数据库结构与当前快照不一致：%；请备份后按 sql/lingomesh_init.sql 人工对齐（对齐脚本留存于 sql/upgrade/）', problems;
+        RAISE EXCEPTION '数据库结构与当前快照不一致：%；请备份后按 sql/lingomesh_init.sql 人工对齐', problems;
     END IF;
 END
 $$;

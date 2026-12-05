@@ -30,7 +30,10 @@ pub enum ToolRisk {
     HighRisk,
 }
 
-/// 风险策略：高危工具只在显式开启后进入候选；super 不受限。
+/// 风险策略：高危工具只在显式开启后进入候选。
+///
+/// 该开关对所有调用者一致生效，超级管理员也不例外；`super_only` 只决定
+/// 工具是否仅限超级管理员使用，不能作为绕过风险策略的依据。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RiskPolicy {
     /// 是否向模型暴露高危工具（需配合审批流）
@@ -107,15 +110,16 @@ pub fn build_tool_hint(tools: &[ToolDef]) -> Option<String> {
 ///
 /// 入参 `tools` 应为调用者已授权且已注册的工具；本函数再收敛到 LLM 暴露面、
 /// `super_only` 与风险策略。授权判定本身仍由调用方（`list_for_user`）完成。
+///
+/// `super_only` 仅决定工具是否向超级管理员以外的人隐藏；高危风险开关对所有
+/// 调用者一致生效，避免超管会话绕过 `llm.expose_high_risk=false`。
 pub fn exposed_tools(tools: &[Tool], is_super: bool, policy: &RiskPolicy) -> Vec<ToolDef> {
     let mut exposed: Vec<ToolDef> = tools
         .iter()
         .filter(|tool| tool.status == "registered")
         .filter(|tool| matches!(tool.exposure.as_str(), "llm" | "both"))
         .filter(|tool| is_super || !tool.super_only)
-        .filter(|tool| {
-            is_super || policy.expose_high_risk || classify_risk(&tool.name) != ToolRisk::HighRisk
-        })
+        .filter(|tool| policy.expose_high_risk || classify_risk(&tool.name) != ToolRisk::HighRisk)
         .map(|tool| ToolDef {
             name: tool.name.clone(),
             description: tool.description.clone(),
@@ -248,17 +252,31 @@ mod tests {
     }
 
     #[test]
-    fn super_sees_every_registered_llm_tool() {
+    fn super_does_not_bypass_high_risk_policy() {
         let tools = [
             tool("user.delete", "both", "registered", false),
             tool("system.reset", "both", "registered", true),
         ];
         let exposed = exposed_tools(&tools, true, &RiskPolicy::default());
-        assert_eq!(exposed.len(), 2);
+        // 高危开关关闭时，超管同样只能看到非高危工具
+        let names: Vec<&str> = exposed.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["system.reset"]);
+        assert_eq!(exposed[0].input_schema, json!({ "type": "object" }));
+        assert_eq!(exposed[0].description, "system.reset 描述");
+    }
+
+    #[test]
+    fn super_sees_high_risk_when_policy_enabled() {
+        let tools = [
+            tool("user.delete", "both", "registered", false),
+            tool("system.reset", "both", "registered", true),
+        ];
+        let policy = RiskPolicy {
+            expose_high_risk: true,
+        };
+        let exposed = exposed_tools(&tools, true, &policy);
         // 工具按名称排序，保证 system 前缀稳定
         let names: Vec<&str> = exposed.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, vec!["system.reset", "user.delete"]);
-        assert_eq!(exposed[0].input_schema, json!({ "type": "object" }));
-        assert_eq!(exposed[0].description, "system.reset 描述");
     }
 }

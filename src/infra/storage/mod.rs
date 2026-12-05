@@ -39,7 +39,13 @@ pub trait StorageDriver: Send + Sync {
 }
 
 /// 按连接配置构造驱动：形态差异只出现在数据访问层（规范 01 / 04）。
-pub fn build(conn: &Storage) -> anyhow::Result<Box<dyn StorageDriver>> {
+///
+/// `allow_private_endpoint` 仅影响 S3 端点的私网地址放行；回环、链路本地与
+/// 云元数据地址始终拒绝。
+pub fn build(
+    conn: &Storage,
+    allow_private_endpoint: bool,
+) -> anyhow::Result<Box<dyn StorageDriver>> {
     match conn.driver.as_str() {
         "local" => {
             let root = conn
@@ -49,7 +55,7 @@ pub fn build(conn: &Storage) -> anyhow::Result<Box<dyn StorageDriver>> {
                 .ok_or_else(|| anyhow::anyhow!("本地存储连接未配置根目录"))?;
             Ok(Box::new(local::LocalDriver::new(root)?))
         }
-        "s3" => Ok(Box::new(s3::S3Driver::new(conn)?)),
+        "s3" => Ok(Box::new(s3::S3Driver::new(conn, allow_private_endpoint)?)),
         other => anyhow::bail!("未知存储驱动: {other}"),
     }
 }

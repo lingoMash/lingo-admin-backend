@@ -77,7 +77,7 @@ impl<'a> PostService<'a> {
             .ok_or_else(|| AppError::not_found("post.not_found", "岗位不存在"))
     }
 
-    /// 删除岗位，存在关联用户时拒绝。
+    /// 删除岗位，存在未删除用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "post.delete").await?;
         if self.posts.find(id).await?.is_none() {
@@ -86,10 +86,16 @@ impl<'a> PostService<'a> {
         if self.posts.count_users(id).await? > 0 {
             return Err(AppError::bad_request(
                 "post.has_users",
-                "该岗位下仍有用户（含已删除账号），请先调整用户岗位",
+                "该岗位下仍有用户，请先调整用户岗位",
             ));
         }
         if !self.posts.delete(id).await? {
+            if self.posts.count_users(id).await? > 0 {
+                return Err(AppError::bad_request(
+                    "post.has_users",
+                    "该岗位下仍有用户，请先调整用户岗位",
+                ));
+            }
             return Err(AppError::not_found("post.not_found", "岗位不存在"));
         }
         Ok(())

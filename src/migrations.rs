@@ -2,7 +2,7 @@
 //!
 //! 不再维护版本化迁移；启动只做只读校验，不执行任何 DDL。
 //! 校验必需列的存在性与类型，清单见 `sql/schema_check.sql`；
-//! 结构变更时同步更新快照、清单，并在 `sql/upgrade/` 留存人工对齐脚本。
+//! 结构变更时同步更新快照与清单；存量库对齐 SQL 由运维在仓外留存。
 
 use anyhow::Context;
 use sqlx::PgPool;

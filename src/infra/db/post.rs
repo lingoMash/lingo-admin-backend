@@ -92,10 +92,13 @@ impl PostRepository for PgStore {
     }
 
     async fn count_users(&self, id: i64) -> anyhow::Result<i64> {
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sys_user WHERE post_id = $1")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await?;
+        // 只统计未删除账号，与用户管理列表口径一致；已删除账号由 delete 内部解除关联
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sys_user WHERE post_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(count)
     }
 
@@ -136,11 +139,44 @@ impl PostRepository for PgStore {
     }
 
     async fn delete(&self, id: i64) -> anyhow::Result<bool> {
-        let result = sqlx::query("DELETE FROM sys_post WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() == 1)
+        let mut tx = self.pool.begin().await?;
+
+        // 锁定目标岗位，避免删除与新增用户、调整岗位并发交错
+        let locked: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM sys_post WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            return Ok(false);
+        }
+
+        // 已逻辑删除账号不再参与归属校验：解除其岗位关联，供后续删除通过外键检查
+        sqlx::query(
+            "UPDATE sys_user SET post_id = NULL WHERE post_id = $1 AND deleted_at IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+        let result = sqlx::query(
+            "DELETE FROM sys_post p
+             WHERE p.id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM sys_user u WHERE u.post_id = p.id AND u.deleted_at IS NULL
+               )",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+        if result.rows_affected() != 1 {
+            // 并发出现未删除用户：回滚已执行的关联解除
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 }
 
@@ -194,5 +230,71 @@ mod pg_tests {
 
         assert!(store.delete(created.id).await.unwrap());
         assert!(store.find(created.id).await.unwrap().is_none());
+    }
+
+    /// 已逻辑删除账号不应阻断岗位删除，其岗位关联需在删除时解除。
+    #[tokio::test]
+    async fn delete_ignores_soft_deleted_users_and_detaches_their_post() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let name = format!("岗位删除测试-{}", ids.next_id().unwrap());
+
+        let post = store
+            .create(&PostInput {
+                name,
+                description: "岗位说明".into(),
+                sort: 0,
+                status: 1,
+            })
+            .await
+            .unwrap();
+
+        let dept_id: i64 = sqlx::query_scalar("SELECT id FROM sys_dept ORDER BY id LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let user_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_user (id, dept_id, post_id, user_name, password_hash)
+             VALUES ($1, $2, $3, $4, 'x')",
+        )
+        .bind(user_id)
+        .bind(dept_id)
+        .bind(post.id)
+        .bind(format!("post-del-{user_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 未删除用户仍阻断删除
+        assert_eq!(store.count_users(post.id).await.unwrap(), 1);
+        assert!(!store.delete(post.id).await.unwrap());
+        assert!(store.find(post.id).await.unwrap().is_some());
+
+        // 逻辑删除后不再计数，删除成功且岗位关联被解除
+        sqlx::query("UPDATE sys_user SET deleted_at = now() WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(store.count_users(post.id).await.unwrap(), 0);
+        assert!(store.delete(post.id).await.unwrap());
+        assert!(store.find(post.id).await.unwrap().is_none());
+
+        let post_id: Option<i64> = sqlx::query_scalar("SELECT post_id FROM sys_user WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(post_id.is_none());
+
+        sqlx::query("DELETE FROM sys_user WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

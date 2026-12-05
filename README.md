@@ -62,7 +62,7 @@ cargo run --features nats-bus,llm-genai
 
 The server listens on `0.0.0.0:8080` by default. The health check is `GET /api/health`, which probes the cache and database and returns 503 when the database is unavailable. For containers, run `docker compose up -d --build`; see “Docker Compose” below.
 
-At startup the application only verifies that the required tables and migration version exist; it does not create tables or write seeds. Missing tables or pending migrations fail fast with a repair hint. The initialization snapshot creates `admin / admin123`, and the first login is forced to the password change page; new users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
+At startup the application only verifies that the required tables and key snapshot columns exist; it does not create tables or write seeds. Missing tables or schema drift fail fast with a repair hint. The initialization snapshot no longer embeds any fixed password. On first startup the initial `admin` password comes from the `INITIAL_ADMIN_PASSWORD` environment variable; when unset, a random password is generated and printed once to the startup log. The first login is still forced to the password change page. Existing databases that still use the legacy default password can set `admin.password_hash` to the placeholder `!initial-password` and restart to trigger re-initialization. New users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
 
 ## Full-stack demo (backend + PC)
 
@@ -95,10 +95,9 @@ Open <http://localhost:9980>. The demo creates two roles and two knowledge space
 | CI / pre-start check | `cargo run --bin lingo-admin-migrate -- --check` (non-zero exit when the schema differs) |
 
 - Startup only verifies that the required columns exist with matching types (list in `sql/schema_check.sql`); it never runs DDL.
-- Alignment SQL for existing databases is kept in `sql/upgrade/` as `YYYYMMDD_description.sql`; it is run manually and never wired into startup.
+- Alignment SQL for existing databases is kept outside the repository and run manually; it is never wired into startup.
 - The legacy `_sqlx_migrations` table is no longer read; remove it with `cargo run --bin lingo-admin-migrate -- --drop-legacy-records`.
-- Schema changes must update `sql/lingomesh_init.sql`, `sql/schema_check.sql`, and the alignment script under `sql/upgrade/`; back up before upgrading a deployed instance.
-- `--baseline` is only for manually adopting an existing database whose recorded versions are missing from the current migration directory; normal upgrades do not need it.
+- Schema changes must update `sql/lingomesh_init.sql` and `sql/schema_check.sql`; back up before upgrading a deployed instance.
 
 ## OpenAPI contract
 

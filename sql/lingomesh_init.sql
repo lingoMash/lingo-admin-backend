@@ -1,21 +1,24 @@
 --
--- LingoMesh 空库初始化脚本（由清理后的 lingomesh_admin 快照生成）
+-- LingoMesh 空库初始化脚本（由 lingomesh_admin 快照库导出并清理）
 --
--- 用途：本脚本是唯一 schema 来源，仅用于全新空库；脚本会先删除同名表，再重建结构与系统基线数据。
+-- 用途：本脚本是唯一 schema 来源，仅用于全新空库；脚本会先删除同名对象，再重建结构与系统基线数据。
 -- 存量库：不要重新导入本脚本；结构变更需按本脚本人工对齐，启动时由 lingo-admin-migrate 做只读校验。
 -- 结构变更时：同步更新本快照与必需列清单 sql/schema_check.sql，不维护版本化迁移文件。
 --
 -- 结构 / 注释 / 索引 / 约束全量保留；数据仅保留系统基线：
--- 部门、岗位、角色及其菜单/工具授权、菜单、字典、工具、存储配置、
+-- 部门、岗位、角色及其菜单/工具授权、菜单、字典、工具、存储配置、模型注册、
 -- admin 用户（仅 super 角色）、默认助手提示词及其版本、默认与知识库 Agent。
--- 知识库、会话消息、记忆、运行记录、上传文件、财务示例数据、
--- 登录日志 / 操作日志等业务数据一律清空。
+-- 知识库、会话消息、记忆、运行记录、站内信、上传文件、财务示例数据、
+-- 登录日志 / 操作日志等业务数据一律清空；QA 测试账号与测试角色已剔除。
 --
+-- 导出时间：2026-12-05（Asia/Shanghai）
+--
+
 --
 -- PostgreSQL database dump
 --
 
-\restrict SzapjijeHw6LArji2NUNZgjCNwCdEihhw2xaVZt02edWbDya0Mcn9HfwlyjpPxQ
+\restrict 1ZJBgnMMnCrvXSYcxr9Q3NZUZqUbQxICOHL8fm4KtC6NnTD7IXn7YdSEpFh4CAS
 
 -- Dumped from database version 16.14 (Debian 16.14-1.pgdg13+1)
 -- Dumped by pg_dump version 16.14 (Debian 16.14-1.pgdg13+1)
@@ -31,10 +34,6 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- 尾部追加表先于快照约束清理删除：避免重导入时外键阻塞 sys_user 主键约束
-DROP TABLE IF EXISTS public.sys_message CASCADE;
-DROP TABLE IF EXISTS public.llm_model CASCADE;
-
 ALTER TABLE IF EXISTS ONLY public.sys_user_role DROP CONSTRAINT IF EXISTS sys_user_role_user_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_user_role DROP CONSTRAINT IF EXISTS sys_user_role_role_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_user DROP CONSTRAINT IF EXISTS sys_user_post_id_fkey;
@@ -45,6 +44,7 @@ ALTER TABLE IF EXISTS ONLY public.sys_role_menu DROP CONSTRAINT IF EXISTS sys_ro
 ALTER TABLE IF EXISTS ONLY public.sys_role_menu DROP CONSTRAINT IF EXISTS sys_role_menu_menu_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_role_dept DROP CONSTRAINT IF EXISTS sys_role_dept_role_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_role_dept DROP CONSTRAINT IF EXISTS sys_role_dept_dept_id_fkey;
+ALTER TABLE IF EXISTS ONLY public.sys_message DROP CONSTRAINT IF EXISTS sys_message_user_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_menu DROP CONSTRAINT IF EXISTS sys_menu_tool_id_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_menu DROP CONSTRAINT IF EXISTS sys_menu_pid_fkey;
 ALTER TABLE IF EXISTS ONLY public.sys_file DROP CONSTRAINT IF EXISTS sys_file_storage_id_fkey;
@@ -93,6 +93,8 @@ DROP INDEX IF EXISTS public.idx_user_post;
 DROP INDEX IF EXISTS public.idx_user_dept;
 DROP INDEX IF EXISTS public.idx_user_deleted;
 DROP INDEX IF EXISTS public.idx_user_create_by;
+DROP INDEX IF EXISTS public.idx_sys_message_user_unread;
+DROP INDEX IF EXISTS public.idx_sys_message_user_time;
 DROP INDEX IF EXISTS public.idx_role_tool_role;
 DROP INDEX IF EXISTS public.idx_role_menu_role;
 DROP INDEX IF EXISTS public.idx_prompt_history_prompt_version;
@@ -110,8 +112,8 @@ DROP INDEX IF EXISTS public.idx_llm_run_trace;
 DROP INDEX IF EXISTS public.idx_llm_run_step_kind_created;
 DROP INDEX IF EXISTS public.idx_llm_run_claim;
 DROP INDEX IF EXISTS public.idx_llm_message_conversation;
-DROP INDEX IF EXISTS public.idx_llm_memory_scope;
 DROP INDEX IF EXISTS public.idx_llm_memory_source_ids;
+DROP INDEX IF EXISTS public.idx_llm_memory_scope;
 DROP INDEX IF EXISTS public.idx_llm_memory_expiry;
 DROP INDEX IF EXISTS public.idx_llm_memory_embedding_hnsw;
 DROP INDEX IF EXISTS public.idx_llm_conversation_user;
@@ -144,6 +146,7 @@ ALTER TABLE IF EXISTS ONLY public.llm_agent_version DROP CONSTRAINT IF EXISTS uq
 ALTER TABLE IF EXISTS ONLY public.llm_agent DROP CONSTRAINT IF EXISTS uq_llm_agent_code;
 ALTER TABLE IF EXISTS ONLY public.kb_space_grant DROP CONSTRAINT IF EXISTS uq_kb_space_grant_space_role;
 ALTER TABLE IF EXISTS ONLY public.kb_chunk DROP CONSTRAINT IF EXISTS uq_kb_chunk_doc_seq;
+ALTER TABLE IF EXISTS ONLY public.llm_model DROP CONSTRAINT IF EXISTS uk_llm_model_name;
 ALTER TABLE IF EXISTS ONLY public.sys_user DROP CONSTRAINT IF EXISTS sys_user_user_name_key;
 ALTER TABLE IF EXISTS ONLY public.sys_user_role DROP CONSTRAINT IF EXISTS sys_user_role_pkey;
 ALTER TABLE IF EXISTS ONLY public.sys_user DROP CONSTRAINT IF EXISTS sys_user_pkey;
@@ -174,6 +177,8 @@ ALTER TABLE IF EXISTS ONLY public.sys_dict_item DROP CONSTRAINT IF EXISTS sys_di
 ALTER TABLE IF EXISTS ONLY public.sys_dept DROP CONSTRAINT IF EXISTS sys_dept_pkey;
 ALTER TABLE IF EXISTS ONLY public.sys_config DROP CONSTRAINT IF EXISTS sys_config_pkey;
 ALTER TABLE IF EXISTS ONLY public.sys_config DROP CONSTRAINT IF EXISTS sys_config_config_key_key;
+ALTER TABLE IF EXISTS ONLY public.sys_message DROP CONSTRAINT IF EXISTS pk_sys_message;
+ALTER TABLE IF EXISTS ONLY public.llm_model DROP CONSTRAINT IF EXISTS pk_llm_model;
 ALTER TABLE IF EXISTS ONLY public.llm_agent_version DROP CONSTRAINT IF EXISTS pk_llm_agent_version;
 ALTER TABLE IF EXISTS ONLY public.llm_agent DROP CONSTRAINT IF EXISTS pk_llm_agent;
 ALTER TABLE IF EXISTS ONLY public.kb_space_grant DROP CONSTRAINT IF EXISTS pk_kb_space_grant;
@@ -213,6 +218,7 @@ DROP TABLE IF EXISTS public.sys_prompt_eval;
 DROP TABLE IF EXISTS public.sys_prompt;
 DROP TABLE IF EXISTS public.sys_post;
 DROP TABLE IF EXISTS public.sys_oper_log;
+DROP TABLE IF EXISTS public.sys_message;
 DROP TABLE IF EXISTS public.sys_menu;
 DROP TABLE IF EXISTS public.sys_login_log;
 DROP TABLE IF EXISTS public.sys_file;
@@ -223,6 +229,7 @@ DROP TABLE IF EXISTS public.sys_config;
 DROP TABLE IF EXISTS public.llm_usage_daily;
 DROP TABLE IF EXISTS public.llm_run_step;
 DROP TABLE IF EXISTS public.llm_run;
+DROP TABLE IF EXISTS public.llm_model;
 DROP TABLE IF EXISTS public.llm_message_attachment;
 DROP TABLE IF EXISTS public.llm_message;
 DROP TABLE IF EXISTS public.llm_memory_embedding;
@@ -1889,6 +1896,98 @@ COMMENT ON COLUMN public.llm_message_attachment.created_at IS '创建时间';
 
 
 --
+-- Name: llm_model; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.llm_model (
+    id bigint NOT NULL,
+    name character varying(128) NOT NULL,
+    provider character varying(32) DEFAULT ''::character varying NOT NULL,
+    base_url text DEFAULT ''::text NOT NULL,
+    api_key_env character varying(64) DEFAULT ''::character varying NOT NULL,
+    price_input_micros bigint DEFAULT 0 NOT NULL,
+    price_output_micros bigint DEFAULT 0 NOT NULL,
+    fallback_order integer DEFAULT 0 NOT NULL,
+    status smallint DEFAULT 1 NOT NULL,
+    remark text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_llm_model_price CHECK (((price_input_micros >= 0) AND (price_output_micros >= 0))),
+    CONSTRAINT ck_llm_model_status CHECK ((status = ANY (ARRAY[0, 1])))
+);
+
+
+--
+-- Name: TABLE llm_model; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.llm_model IS '模型元数据：启动期加载为内存清单，按模型单价计费并供多模型路由降级';
+
+
+--
+-- Name: COLUMN llm_model.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.id IS '主键（雪花 id）';
+
+
+--
+-- Name: COLUMN llm_model.name; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.name IS '模型名，作为路由键；须与请求或默认模型一致';
+
+
+--
+-- Name: COLUMN llm_model.provider; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.provider IS '提供方标识；空表示沿用 [llm].provider';
+
+
+--
+-- Name: COLUMN llm_model.base_url; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.base_url IS '自定义端点；空表示沿用 [llm].base_url';
+
+
+--
+-- Name: COLUMN llm_model.api_key_env; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.api_key_env IS 'API Key 环境变量名；空表示沿用 [llm].api_key_env';
+
+
+--
+-- Name: COLUMN llm_model.price_input_micros; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.price_input_micros IS '输入单价：每百万 token 的微元数';
+
+
+--
+-- Name: COLUMN llm_model.price_output_micros; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.price_output_micros IS '输出单价：每百万 token 的微元数';
+
+
+--
+-- Name: COLUMN llm_model.fallback_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.fallback_order IS '降级顺序：数值小的优先，相同时按名称排序';
+
+
+--
+-- Name: COLUMN llm_model.status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_model.status IS '启用状态：1=启用，0=停用；停用模型不参与路由';
+
+
+--
 -- Name: llm_run; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2128,6 +2227,11 @@ COMMENT ON COLUMN public.llm_run.finished_at IS '进入终态的时间';
 --
 
 COMMENT ON COLUMN public.llm_run.prompt_version_id IS '本轮固定的提示词版本 id（sys_prompt_history.id）；为空表示使用 llm.system_prompt';
+
+
+--
+-- Name: COLUMN llm_run.locale; Type: COMMENT; Schema: public; Owner: -
+--
 
 COMMENT ON COLUMN public.llm_run.locale IS '创建时的调用者界面语言（BCP 47，如 zh-CN / en-US）；重试与恢复 run 据此保持回答语言一致，为空表示不追加语言约束';
 
@@ -3031,6 +3135,95 @@ COMMENT ON COLUMN public.sys_menu.updated_at IS '更新时间';
 
 
 --
+-- Name: sys_message; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sys_message (
+    id bigint NOT NULL,
+    user_id bigint NOT NULL,
+    sender_id bigint,
+    category smallint DEFAULT 0 NOT NULL,
+    level character varying(16) DEFAULT 'info'::character varying NOT NULL,
+    title character varying(128) NOT NULL,
+    content text NOT NULL,
+    read_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_sys_message_category CHECK ((category = ANY (ARRAY[0, 1, 2]))),
+    CONSTRAINT ck_sys_message_level CHECK (((level)::text = ANY (ARRAY[('info'::character varying)::text, ('success'::character varying)::text, ('warning'::character varying)::text, ('error'::character varying)::text])))
+);
+
+
+--
+-- Name: TABLE sys_message; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sys_message IS '站内信：推送按接收人落库，通知中心读取并维护已读状态';
+
+
+--
+-- Name: COLUMN sys_message.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.id IS '消息主键（雪花 id）';
+
+
+--
+-- Name: COLUMN sys_message.user_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.user_id IS '接收人 id；读取与已读操作强制按本人过滤';
+
+
+--
+-- Name: COLUMN sys_message.sender_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.sender_id IS '发送人 id；系统触发时为空';
+
+
+--
+-- Name: COLUMN sys_message.category; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.category IS '分组：0=通知，1=消息，2=待办';
+
+
+--
+-- Name: COLUMN sys_message.level; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.level IS '级别：info / success / warning / error';
+
+
+--
+-- Name: COLUMN sys_message.title; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.title IS '标题';
+
+
+--
+-- Name: COLUMN sys_message.content; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.content IS '正文';
+
+
+--
+-- Name: COLUMN sys_message.read_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.read_at IS '已读时间；空表示未读';
+
+
+--
+-- Name: COLUMN sys_message.created_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_message.created_at IS '创建时间';
+
+
+--
 -- Name: sys_oper_log; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3467,12 +3660,12 @@ CREATE TABLE public.sys_role (
     code text NOT NULL,
     name text NOT NULL,
     data_scope text DEFAULT 'self'::text NOT NULL,
-    owner_dept_id bigint,
-    visibility_scope text DEFAULT 'all'::text NOT NULL,
     status smallint DEFAULT 1 NOT NULL,
     remark text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    owner_dept_id bigint,
+    visibility_scope text DEFAULT 'all'::text NOT NULL,
     CONSTRAINT sys_role_data_scope_check CHECK ((data_scope = ANY (ARRAY['all'::text, 'dept'::text, 'dept_and_children'::text, 'self'::text, 'custom'::text]))),
     CONSTRAINT sys_role_visibility_scope_check CHECK ((visibility_scope = ANY (ARRAY['all'::text, 'dept'::text, 'dept_and_children'::text])))
 );
@@ -3514,20 +3707,6 @@ COMMENT ON COLUMN public.sys_role.data_scope IS '数据范围：all 全部 / dep
 
 
 --
--- Name: COLUMN sys_role.owner_dept_id; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.sys_role.owner_dept_id IS '角色归属部门 id（创建者部门），可见范围判定锚点；存量全局角色回填为根部门';
-
-
---
--- Name: COLUMN sys_role.visibility_scope; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON COLUMN public.sys_role.visibility_scope IS '角色可见范围：all 全部部门 / dept 本部门 / dept_and_children 本部门及以下';
-
-
---
 -- Name: COLUMN sys_role.status; Type: COMMENT; Schema: public; Owner: -
 --
 
@@ -3553,6 +3732,20 @@ COMMENT ON COLUMN public.sys_role.created_at IS '创建时间';
 --
 
 COMMENT ON COLUMN public.sys_role.updated_at IS '更新时间';
+
+
+--
+-- Name: COLUMN sys_role.owner_dept_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_role.owner_dept_id IS '角色归属部门 id（创建者部门），可见范围判定锚点；存量全局角色回填为根部门';
+
+
+--
+-- Name: COLUMN sys_role.visibility_scope; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_role.visibility_scope IS '角色可见范围：all 全部部门 / dept 本部门 / dept_and_children 本部门及以下';
 
 
 --
@@ -3961,7 +4154,6 @@ CREATE TABLE public.sys_user (
     email text,
     tel text,
     status smallint DEFAULT 1 NOT NULL,
-    must_change_password boolean DEFAULT false NOT NULL,
     remark text,
     create_time timestamp with time zone DEFAULT now() NOT NULL,
     update_time timestamp with time zone DEFAULT now() NOT NULL,
@@ -3969,7 +4161,8 @@ CREATE TABLE public.sys_user (
     update_by bigint,
     deleted_at timestamp with time zone,
     post_id bigint,
-    token_version bigint DEFAULT 1 NOT NULL
+    token_version bigint DEFAULT 1 NOT NULL,
+    must_change_password boolean DEFAULT false NOT NULL
 );
 
 
@@ -4104,6 +4297,13 @@ COMMENT ON COLUMN public.sys_user.post_id IS '所属岗位 id，关联 sys_post'
 --
 
 COMMENT ON COLUMN public.sys_user.token_version IS '令牌版本；改密、启停、删除时递增，使该用户已签发的 access / refresh 令牌立即失效';
+
+
+--
+-- Name: COLUMN sys_user.must_change_password; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_user.must_change_password IS '是否必须先修改初始密码：首次登录、管理员重置后为 true，本人改密后清除';
 
 
 --
@@ -4249,7 +4449,7 @@ COPY public.llm_conversation (id, user_id, title, next_seq, last_message_at, cre
 -- Data for Name: llm_memory; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.llm_memory (id, scope_kind, scope_id, kind, content, source_message_id, importance, status, expires_at, created_at, updated_at, source, confidence, dedupe_key, superseded_by) FROM stdin;
+COPY public.llm_memory (id, scope_kind, scope_id, kind, content, source_message_id, importance, status, expires_at, created_at, updated_at, source, confidence, dedupe_key, superseded_by, source_ids) FROM stdin;
 \.
 
 
@@ -4278,10 +4478,19 @@ COPY public.llm_message_attachment (id, conversation_id, message_id, file_id, na
 
 
 --
+-- Data for Name: llm_model; Type: TABLE DATA; Schema: public; Owner: -
+--
+
+COPY public.llm_model (id, name, provider, base_url, api_key_env, price_input_micros, price_output_micros, fallback_order, status, remark, created_at, updated_at) FROM stdin;
+910000000000000080	Qwen/Qwen3.8-27B				500000	2000000	0	1	默认模型：提供方与端点沿用 [llm] 配置	2026-12-03 11:59:22.041365+00	2026-12-03 11:59:22.041365+00
+\.
+
+
+--
 -- Data for Name: llm_run; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.llm_run (id, conversation_id, user_id, status, stop_reason, step_count, tool_call_count, input_tokens, output_tokens, max_steps, max_tool_calls, deadline_at, cancel_requested, lease_owner, lease_until, attempt, max_attempts, run_after, last_error, version, created_at, updated_at, dept_id, cost_micros, trace_id, started_at, finished_at, prompt_version_id, agent_id, agent_version_id) FROM stdin;
+COPY public.llm_run (id, conversation_id, user_id, status, stop_reason, step_count, tool_call_count, input_tokens, output_tokens, max_steps, max_tool_calls, deadline_at, cancel_requested, lease_owner, lease_until, attempt, max_attempts, run_after, last_error, version, created_at, updated_at, dept_id, cost_micros, trace_id, started_at, finished_at, prompt_version_id, agent_id, agent_version_id, locale) FROM stdin;
 \.
 
 
@@ -4510,6 +4719,15 @@ COPY public.sys_menu (id, pid, type, name, title, path, component_path, icon, so
 386012601533992960	386012601450106880	button	kbIngest	上传入库	\N	\N	\N	8	386012601169088512	{}	1	2026-12-01 04:36:15.949676+00	2026-12-01 04:36:15.949676+00
 386012601542381568	386012601450106880	button	kbSpaceManage	空间管理	\N	\N	\N	9	386012601173282816	{}	1	2026-12-01 04:36:15.949676+00	2026-12-01 04:36:15.949676+00
 386012601550770176	386012601450106880	button	kbGrantManage	授权管理	\N	\N	\N	10	386012601173282817	{}	1	2026-12-01 04:36:15.949676+00	2026-12-01 04:36:15.949676+00
+910000000000000021	385302159895433216	button	promptRelease	灰度发布	\N	\N	\N	11	910000000000000022	{}	1	2026-12-03 11:59:22.041365+00	2026-12-03 11:59:22.041365+00
+\.
+
+
+--
+-- Data for Name: sys_message; Type: TABLE DATA; Schema: public; Owner: -
+--
+
+COPY public.sys_message (id, user_id, sender_id, category, level, title, content, read_at, created_at) FROM stdin;
 \.
 
 
@@ -4526,31 +4744,8 @@ COPY public.sys_oper_log (id, user_id, module, action, method, path, params, res
 --
 
 COPY public.sys_post (id, name, description, sort, status, created_at, updated_at) FROM stdin;
-384719452014514176	销售部CEO	销售部总体业务负责	1	1	2026-11-27 14:57:45.103474+00	2026-11-27 14:57:45.103474+00
-385375347404836864	QA验收岗位-1129-182322	负责账号治理与系统配置巡检（端到端验收自动化创建）	9	1	2026-11-29 10:24:02.751807+00	2026-11-29 10:24:02.751807+00
 1	系统管理员	负责账号、角色、部门与岗位的日常维护，处理权限申请与操作审计，按 ITIL 流程管理事件、变更与服务目录，保证后台账号安全与变更可追溯。	1	1	2026-11-23 13:00:53.393928+00	2026-11-29 13:02:11.239424+00
-385415145297416192	后端架构师	负责服务端架构设计、接口契约与数据模型评审，评估事务边界、缓存与失败重试策略，为高并发场景给出可回滚的技术方案。	101	1	2026-11-29 13:02:11.30741+00	2026-11-29 13:02:11.30741+00
-385415145628766208	前端开发者	负责后台管理页面的组件实现与交互状态设计，覆盖加载、空数据与错误态，遵循现有设计规范并控制首屏性能。	102	1	2026-11-29 13:02:11.386656+00	2026-11-29 13:02:11.386656+00
-385415145985282048	API 测试工程师	负责接口功能、契约与安全测试，设计正向、异常、边界与越权用例，覆盖限流与幂等场景，并把测试接入持续集成。	103	1	2026-11-29 13:02:11.471188+00	2026-11-29 13:02:11.471188+00
-385415146211774464	应用安全工程师	负责威胁建模与安全代码审查，识别认证、授权、输入校验与数据暴露风险，输出可验证的安全需求与修复建议。	104	1	2026-11-29 13:02:11.525259+00	2026-11-29 13:02:11.525259+00
-385415146455044096	DevOps 工程师	负责发布流水线、环境配置与生产变更管理，保证每次发布可灰度和回滚，并为关键链路补齐监控告警与故障预案。	105	1	2026-11-29 13:02:11.583166+00	2026-11-29 13:02:11.583166+00
 385415146769616896	产品经理	负责需求收敛、目标与指标定义、范围取舍与发布计划，把模糊诉求转成可验收的问题陈述，并按价值与成本排优先级。	106	1	2026-11-29 13:02:11.657733+00	2026-11-29 13:02:11.657733+00
-385415146979332096	技术文档工程师	负责把系统配置与运维流程写成可执行文档，维护术语一致、步骤可复现，并对示例中的敏感信息做脱敏。	107	1	2026-11-29 13:02:11.707972+00	2026-11-29 13:02:11.707972+00
-385415147214213120	数据工程师	负责数据管线的采集、清洗与入仓，保证任务幂等、可观测与 schema 契约稳定，为报表和分析提供可信数据。	108	1	2026-11-29 13:02:11.763958+00	2026-11-29 13:02:11.763958+00
-385415147461677056	数据库优化师	负责慢查询分析、索引设计与表结构演进，评估锁与写入成本，为大表变更提供可回滚的迁移步骤。	109	1	2026-11-29 13:02:11.822901+00	2026-11-29 13:02:11.822901+00
-385415147797221376	代码审查员	负责审查改动的正确性、安全性与可维护性，优先指出会导致错误、越权或数据不一致的问题，并给出可执行的修改建议。	110	1	2026-11-29 13:02:11.902708+00	2026-11-29 13:02:11.902708+00
-385415148115988480	提示词工程师	负责提示词结构、变量约束与评测基线，控制上下文预算，用版本与回归评测验证模型行为变化。	111	1	2026-11-29 13:02:11.978939+00	2026-11-29 13:02:11.978939+00
-901001	簿记与财务总监	负责总账与明细账维护、月度结账、科目对账和内部控制，确保凭证真实完整、账实相符并满足审计要求。	201	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901002	财务分析师	负责财务分析、三表联动建模、差异归因与敏感性分析，为经营决策提供可追溯的财务模型和结论。	202	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901003	财务预测师	负责财务预测与滚动预测，维护收入、成本与现金流预测模型，跟踪预测准确率并输出情景预测结论。	203	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901004	FP&A 分析师	负责经营分析、预算编制与管理报表，作为业务伙伴跟踪计划执行，输出经营分析结论与改进建议。	204	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901005	财务反欺诈检测师	负责财务反欺诈与舞弊风险监测，识别异常交易与可疑报销，组织调查并完善防控规则。	205	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901006	港股合规审查员	负责港股上市公司合规审查，对照联交所上市规则检查信息披露、关联交易与持牌合规要求。	206	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901007	投资研究员	负责投资研究与尽职调查，覆盖投资标的的商业模式、估值判断与风险清单，输出研究结论。	207	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901008	发票管理员	负责发票与票据全流程管理，处理开票、收票、报销与应收应付核对，保证票据合规与账务一致。	208	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901009	税务策略师	负责税务策略与纳税合规，评估税收优惠、转让定价与税务风险，输出可执行的税筹方案。	209	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901010	销售经理	负责销售部门经营管理，跟踪销售收入、费用与预算执行，组织部门财务分析与差异改进。	210	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-901011	人力资源经理	负责人力资源部门管理，跟踪人工成本与费用预算执行，组织部门财务分析并控制成本偏差。	211	1	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
 \.
 
 
@@ -4558,8 +4753,8 @@ COPY public.sys_post (id, name, description, sort, status, created_at, updated_a
 -- Data for Name: sys_prompt; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.sys_prompt (id, code, name, description, system_content, user_content, custom_variables, status, is_default, version_no, created_by, updated_by, created_at, updated_at, post_id, tool_whitelist) FROM stdin;
-386025640878542848	default	默认助手	系统初始化提示词	你是企业智能助手，请基于可用工具与知识库回答问题；不确定时明确说明，不要编造来源。		{}	1	f	1	\N	\N	2026-12-01 05:28:04.795342+00	2026-12-01 05:28:04.795342+00	\N	\N
+COPY public.sys_prompt (id, code, name, description, system_content, user_content, custom_variables, status, is_default, version_no, created_by, updated_by, created_at, updated_at, post_id, tool_whitelist, output_schema, tool_mode, release_version_no, release_baseline_version_no, release_percent) FROM stdin;
+386025640878542848	default	默认助手	系统初始化提示词	你是企业智能助手，请基于可用工具与知识库回答问题；不确定时明确说明，不要编造来源。		{}	1	f	1	\N	\N	2026-12-01 05:28:04.795342+00	2026-12-01 05:28:04.795342+00	\N	\N	\N	auto	\N	\N	0
 \.
 
 
@@ -4584,14 +4779,14 @@ COPY public.sys_prompt_history (id, prompt_id, version_no, action, snapshot, ope
 -- Data for Name: sys_role; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.sys_role (id, code, name, data_scope, owner_dept_id, visibility_scope, status, remark, created_at, updated_at) FROM stdin;
-234599166771593217	super	超级管理员	all	234599166771331073	all	1	内置角色，拥有全部授权	2026-11-23 04:20:44.736309+00	2026-11-23 04:20:44.736309+00
-234599166771593219	user	普通用户	self	234599166771331073	all	1	内置角色	2026-11-23 04:20:44.736309+00	2026-11-23 13:44:08.326173+00
-234599166771593218	admin	管理员	dept_and_children	234599166771331073	all	1	\N	2026-11-23 04:20:44.736309+00	2026-11-29 07:44:41.701092+00
-903001	finance_director	财务总监	all	234599166771331073	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-903002	finance_analyst	财务分析师	all	234599166771331073	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-903003	sales_manager	销售经理	dept_and_children	234599166771331073	all	1	财务模块：本部门及下属部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-903004	hr_manager	人力资源经理	dept	234599166771331073	all	1	财务模块：本部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
+COPY public.sys_role (id, code, name, data_scope, status, remark, created_at, updated_at, owner_dept_id, visibility_scope) FROM stdin;
+234599166771593217	super	超级管理员	all	1	内置角色，拥有全部授权	2026-11-23 04:20:44.736309+00	2026-12-05 05:14:52.4242+00	234599166771331073	all
+234599166771593219	user	普通用户	self	1	内置角色	2026-11-23 04:20:44.736309+00	2026-12-05 05:14:52.4242+00	234599166771331073	all
+234599166771593218	admin	管理员	dept_and_children	1	\N	2026-11-23 04:20:44.736309+00	2026-12-05 05:32:36.004342+00	234599166771331073	all
+903001	finance_director	财务总监	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00	234599166771331073	all
+903002	finance_analyst	财务分析师	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00	234599166771331073	all
+903003	sales_manager	销售经理	dept_and_children	1	财务模块：本部门及下属部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00	234599166771331073	all
+903004	hr_manager	人力资源经理	dept	1	财务模块：本部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00	234599166771331073	all
 \.
 
 
@@ -4610,16 +4805,16 @@ COPY public.sys_role_dept (role_id, dept_id) FROM stdin;
 COPY public.sys_role_menu (role_id, menu_id) FROM stdin;
 234599166771593218	80001
 234599166771593218	80002
-234599166771593218	81001
+234599166771593218	82001
 234599166771593218	234599166771855363
 234599166771593218	234599166771855369
-234599166771593218	234599166771855370
 234599166771593218	234599166771855386
 234599166771593218	383270155817455617
 234599166771593218	383454450771169280
 234599166771593218	383454450771169300
 234599166771593218	383454450771169304
-234599166771593218	385302159895433216
+234599166771593218	386012601437523968
+234599166771593218	386012601450106880
 \.
 
 
@@ -4628,6 +4823,52 @@ COPY public.sys_role_menu (role_id, menu_id) FROM stdin;
 --
 
 COPY public.sys_role_tool (role_id, tool_id) FROM stdin;
+234599166771593218	234599166771724289
+234599166771593218	234599166771724290
+234599166771593218	234599166771724291
+234599166771593218	234599166771724301
+234599166771593218	234599166771724302
+234599166771593218	234599166771724303
+234599166771593218	234599166771724304
+234599166771593218	234599166771724310
+234599166771593218	383250061028626432
+234599166771593218	383250061037015040
+234599166771593218	383250061041209344
+234599166771593218	383250061041209345
+234599166771593218	383250061045403648
+234599166771593218	383250061045403649
+234599166771593218	383250061049597952
+234599166771593218	383250061049597953
+234599166771593218	383250061057986560
+234599166771593218	383250061057986561
+234599166771593218	383250061062180864
+234599166771593218	383250061062180865
+234599166771593218	383250061066375168
+234599166771593218	383250061066375169
+234599166771593218	383250061066375170
+234599166771593218	383250061066375171
+234599166771593218	383250061066375172
+234599166771593218	383250061066375173
+234599166771593218	383250061066375174
+234599166771593218	383250061066375175
+234599166771593218	383250061066375176
+234599166771593218	383250061066375177
+234599166771593218	383250061066375178
+234599166771593218	383250061066375179
+234599166771593218	383250061066375180
+234599166771593218	383250061066375181
+234599166771593218	383250061066375182
+234599166771593218	383250061066375183
+234599166771593218	383512613696442369
+234599166771593218	383816697469079552
+234599166771593218	383816697469079553
+234599166771593218	384743800825843713
+234599166771593218	385056636760363008
+234599166771593218	385056636764557312
+234599166771593218	385302159681523712
+234599166771593218	385302159689912320
+234599166771593218	386012601143922688
+234599166771593218	386012601152311296
 903001	385440582450941952
 903001	385440582459330560
 903001	385440582463524864
@@ -4650,44 +4891,6 @@ COPY public.sys_role_tool (role_id, tool_id) FROM stdin;
 903003	383816697469079552
 903004	383816697469079553
 903004	383816697469079552
-234599166771593218	234599166771724289
-234599166771593218	234599166771724290
-234599166771593218	234599166771724291
-234599166771593218	234599166771724301
-234599166771593218	234599166771724302
-234599166771593218	234599166771724303
-234599166771593218	234599166771724304
-234599166771593218	383250061028626432
-234599166771593218	383250061037015040
-234599166771593218	383250061045403648
-234599166771593218	383250061045403649
-234599166771593218	383250061049597952
-234599166771593218	383250061049597953
-234599166771593218	383250061057986560
-234599166771593218	383250061057986561
-234599166771593218	383250061062180864
-234599166771593218	383250061066375168
-234599166771593218	383250061066375169
-234599166771593218	383250061066375170
-234599166771593218	383250061066375171
-234599166771593218	383250061066375172
-234599166771593218	383250061066375173
-234599166771593218	383250061066375174
-234599166771593218	383250061066375175
-234599166771593218	383250061066375176
-234599166771593218	383250061066375177
-234599166771593218	383250061066375178
-234599166771593218	383250061066375179
-234599166771593218	383250061066375180
-234599166771593218	383250061066375181
-234599166771593218	383250061066375182
-234599166771593218	383816697469079552
-234599166771593218	383816697469079553
-234599166771593218	384743800825843713
-234599166771593218	385056636760363008
-234599166771593218	385056636764557312
-234599166771593218	385302159681523712
-234599166771593218	385302159689912320
 \.
 
 
@@ -4793,7 +4996,6 @@ COPY public.sys_tool (id, name, description, input_schema, output_schema, exposu
 385302159681523712	prompt.list	查询提示词清单（按名称 / 编码与状态筛选）	{"type": "object", "properties": {"status": {"enum": [0, 1], "type": "integer"}, "keyword": {"type": "string"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
 385302159689912320	prompt.get	按 id 查询提示词详情与版本历史	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
 385302159689912321	prompt.create	新增提示词（生成 v1 与 create 历史）	{"type": "object", "required": ["code", "name"], "properties": {"code": {"type": "string"}, "name": {"type": "string"}, "postId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [0, 1], "type": "integer"}, "description": {"type": "string"}, "userContent": {"type": "string"}, "systemContent": {"type": "string"}, "toolWhitelist": {"type": "array", "items": {"type": "string"}}, "customVariables": {"type": "object"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-383512613696442368	ws.push	向在线用户推送实时消息（手动联调：system.notice / system.error / chat.delta / chat.done / chat.error）	{"type": "object", "required": ["scope", "type", "subtype", "data"], "properties": {"data": {"type": "object"}, "type": {"enum": ["system", "chat"], "type": "string"}, "scope": {"enum": ["all", "user"], "type": "string"}, "userId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "subtype": {"enum": ["system.notice", "system.error", "chat.delta", "chat.done", "chat.error"], "type": "string"}}}	\N	both	\N	macro	0.1.0	disabled	2026-11-24 07:02:12.422165+00	2026-12-01 09:46:53.194989+00	t
 385302159694106624	prompt.update	编辑提示词（body 带 versionNo 乐观锁，生成新版本）	{"type": "object", "required": ["id", "name", "versionNo"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "postId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [0, 1], "type": "integer"}, "versionNo": {"type": "integer"}, "description": {"type": "string"}, "userContent": {"type": "string"}, "systemContent": {"type": "string"}, "toolWhitelist": {"type": "array", "items": {"type": "string"}}, "customVariables": {"type": "object"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
 385302159706689536	prompt.eval	对提示词当前版本运行显式评测并归档报告	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
 386012601156505600	kb.doc.create	在知识库目录下新建文档记录（正文解析与索引由摄取任务完成）	{"type": "object", "required": ["spaceId", "folderId", "title", "docType"], "properties": {"title": {"type": "string"}, "fileId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "docType": {"type": "string"}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
@@ -4805,7 +5007,6 @@ COPY public.sys_tool (id, name, description, input_schema, output_schema, exposu
 386012601173282817	kb.grant.manage	查询 / 整体替换知识空间授权（四档累计，角色为唯一授权来源）	{"type": "object", "required": ["spaceId"], "properties": {"grants": {"type": "array", "items": {"type": "object", "required": ["roleId", "grantLevel"], "properties": {"roleId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "grantLevel": {"enum": [1, 2, 3, 4], "type": "integer"}}}}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
 385440582450941952	finance.account.list	查询财务科目清单（收入 / 费用两类）	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
 386024697336303617	agent.publish	发布 Agent 草稿版本或回滚到历史版本（复制为新版本号后发布）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "versionId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-01 09:46:53.194989+00	f
-386024697340497920	agent.disable	停用 Agent：阻止新 run，在途 run 继续	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-01 09:46:53.194989+00	f
 385440582463524864	finance.voucher.get	按 id 查询财务凭证详情（范围外按不存在返回）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
 385440582467719168	finance.budget.list	查询部门预算（按调用者数据范围收窄；金额单位为元）	{"type": "object", "properties": {"deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
 386012601164894209	kb.summary.edit	编辑目录概要（llm_wiki 只生成草稿，人工可编辑）	{"type": "object", "required": ["spaceId", "folderId", "summary"], "properties": {"spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "summary": {"type": "string"}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
@@ -4814,7 +5015,10 @@ COPY public.sys_tool (id, name, description, input_schema, output_schema, exposu
 385056636760363008	online.list	查询当前节点的实时连接用户（按用户聚合，含连接数、IP、User-Agent 与连接时间）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "keyword": {"type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	api	\N	macro	0.1.0	registered	2026-11-28 13:17:36.204862+00	2026-12-01 09:46:53.194989+00	f
 384743800825843713	util.compute	确定性计算与转换工具，op 选择具体操作：time.now / time.to_millis / time.format / calc.eval / json.pointer / regex.extract / regex.replace / codec.base64_encode / codec.base64_decode / codec.url_encode / codec.url_decode / codec.hex_encode / codec.hex_decode / hash.sha256 / uuid.v4	{"type": "object", "required": ["op"], "properties": {"op": {"enum": ["time.now", "time.to_millis", "time.format", "calc.eval", "json.pointer", "regex.extract", "regex.replace", "codec.base64_encode", "codec.base64_decode", "codec.url_encode", "codec.url_decode", "codec.hex_encode", "codec.hex_decode", "hash.sha256", "uuid.v4"], "type": "string"}, "count": {"type": "integer", "maximum": 100, "minimum": 1, "description": "uuid.v4 生成数量，缺省 1"}, "input": {"type": "string", "description": "主输入：表达式、文本、JSON 或毫秒时间戳"}, "format": {"type": "string", "description": "chrono 时间格式串，缺省 %Y-%m-%d %H:%M:%S"}, "pattern": {"type": "string", "description": "正则表达式（regex.* 必填）"}, "pointer": {"type": "string", "description": "RFC 6901 JSON Pointer（json.pointer 必填）"}, "replacement": {"type": "string", "description": "正则替换内容，支持 $1 分组引用"}, "offsetMinutes": {"type": "integer", "maximum": 840, "minimum": -720, "description": "时区偏移分钟，缺省 0（UTC）"}}}	{"type": "object", "description": "结果字段随 op 变化"}	both	\N	macro	0.1.0	registered	2026-11-27 16:34:30.303921+00	2026-12-01 09:46:53.194989+00	f
 385440582459330560	finance.voucher.list	分页查询财务凭证（按调用者数据范围收窄；金额单位为元）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省不过滤"}, "category": {"enum": ["revenue", "expense"], "type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
+386024697340497920	agent.disable	停用 Agent：阻止新 run，在途 run 继续	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-05 08:53:02.074925+00	f
 385440582471913472	finance.report.dept_summary	部门财务汇总（生成财务报告的首选工具）：按部门汇总指定期间的收入、费用、利润与预算执行，金额单位为元，自动按调用者数据范围收窄。每个部门行只统计该部门自身，不含下级；需要本部门及下级时不要传 deptId。	{"type": "object", "properties": {"deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"}}}	{"type": "object", "properties": {"unit": {"type": "string"}, "total": {"type": "object"}, "period": {"type": "string"}, "departments": {"type": "array", "items": {"type": "object"}}}}	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
+910000000000000022	prompt.release	提示词灰度：按版本与比例放量，支持停止、转正与一键回滚	{"type": "object", "required": ["id", "action"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "action": {"enum": ["start", "stop", "promote", "rollback"], "type": "string"}, "percent": {"type": "integer", "maximum": 99, "minimum": 1}, "versionNo": {"type": "integer"}, "baselineVersionNo": {"type": "integer"}}}	\N	api	\N	macro	0.1.0	registered	2026-12-03 00:00:00+00	2026-12-03 00:00:00+00	f
+383512613696442368	ws.push	向在线用户推送实时消息（手动联调：system.notice / system.error / chat.delta / chat.done / chat.error）	{"type": "object", "required": ["scope", "type", "subtype", "data"], "properties": {"data": {"type": "object"}, "type": {"enum": ["system", "chat"], "type": "string"}, "scope": {"enum": ["all", "user"], "type": "string"}, "userId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "subtype": {"enum": ["system.notice", "system.error", "chat.delta", "chat.done", "chat.error"], "type": "string"}}}	\N	both	\N	macro	0.1.0	disabled	2026-11-24 07:02:12.422165+00	2026-12-03 11:59:22.041365+00	t
 \.
 
 
@@ -4822,8 +5026,8 @@ COPY public.sys_tool (id, name, description, input_schema, output_schema, exposu
 -- Data for Name: sys_user; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.sys_user (id, dept_id, user_name, password_hash, nickname, avatar, gender, email, tel, status, must_change_password, remark, create_time, update_time, create_by, update_by, deleted_at, post_id, token_version) FROM stdin;
-234599166771462145	234599166771331073	admin	$argon2id$v=19$m=19456,t=2,p=1$Ghs30WMQ4ik86xKWX3oCQw$drgpQpW+bE0Pnml2ON4hRw8l8gVoeG90KKQ0Hkn7hII	超级管理员	383446625571442688	0	\N	\N	1	t	\N	2026-11-23 04:23:04.808066+00	2026-11-29 14:19:40.209958+00	234599166771462145	234599166771462145	\N	1	3
+COPY public.sys_user (id, dept_id, user_name, password_hash, nickname, avatar, gender, email, tel, status, remark, create_time, update_time, create_by, update_by, deleted_at, post_id, token_version, must_change_password) FROM stdin;
+234599166771462145	234599166771331073	admin	!initial-password	超级管理员	387459461603790848	0	\N	\N	1	\N	2026-11-23 04:23:04.808066+00	2026-12-05 10:55:32.100334+00	234599166771462145	234599166771462145	\N	1	5	t
 \.
 
 
@@ -5034,6 +5238,22 @@ ALTER TABLE ONLY public.llm_agent
 
 ALTER TABLE ONLY public.llm_agent_version
     ADD CONSTRAINT pk_llm_agent_version PRIMARY KEY (id);
+
+
+--
+-- Name: llm_model pk_llm_model; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.llm_model
+    ADD CONSTRAINT pk_llm_model PRIMARY KEY (id);
+
+
+--
+-- Name: sys_message pk_sys_message; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sys_message
+    ADD CONSTRAINT pk_sys_message PRIMARY KEY (id);
 
 
 --
@@ -5274,6 +5494,14 @@ ALTER TABLE ONLY public.sys_user_role
 
 ALTER TABLE ONLY public.sys_user
     ADD CONSTRAINT sys_user_user_name_key UNIQUE (user_name);
+
+
+--
+-- Name: llm_model uk_llm_model_name; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.llm_model
+    ADD CONSTRAINT uk_llm_model_name UNIQUE (name);
 
 
 --
@@ -5636,6 +5864,20 @@ CREATE INDEX idx_role_menu_role ON public.sys_role_menu USING btree (role_id);
 --
 
 CREATE INDEX idx_role_tool_role ON public.sys_role_tool USING btree (role_id);
+
+
+--
+-- Name: idx_sys_message_user_time; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_sys_message_user_time ON public.sys_message USING btree (user_id, created_at DESC);
+
+
+--
+-- Name: idx_sys_message_user_unread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_sys_message_user_unread ON public.sys_message USING btree (user_id, read_at);
 
 
 --
@@ -6012,6 +6254,14 @@ ALTER TABLE ONLY public.sys_menu
 
 
 --
+-- Name: sys_message sys_message_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sys_message
+    ADD CONSTRAINT sys_message_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.sys_user(id) ON DELETE CASCADE;
+
+
+--
 -- Name: sys_role_dept sys_role_dept_dept_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6095,906 +6345,5 @@ ALTER TABLE ONLY public.sys_user_role
 -- PostgreSQL database dump complete
 --
 
-\unrestrict SzapjijeHw6LArji2NUNZgjCNwCdEihhw2xaVZt02edWbDya0Mcn9HfwlyjpPxQ
+\unrestrict 1ZJBgnMMnCrvXSYcxr9Q3NZUZqUbQxICOHL8fm4KtC6NnTD7IXn7YdSEpFh4CAS
 
--- ============================================================
--- 模块增量建表与可配置项种子（幂等），随初始化脚本一并人工导入
--- 说明：空库由上方快照建表并写入基础数据，本段兜底补齐模块表与配置项；
---       重复导入不会覆盖人工修改，也不会写入任何角色授权。
--- ============================================================
-
-SET search_path TO public;
-
--- 知识库模块（L0）
--- 适用：存量库 / 测试库增量执行；空库由 lingomesh_init.sql 初始化建表。
--- 约定：bigint 主键由应用层雪花 id 生成；时间使用 timestamptz；软删使用 deleted_at。
-
-CREATE TABLE IF NOT EXISTS public.kb_space (
-    id bigint NOT NULL,
-    name character varying(128) NOT NULL,
-    description text,
-    space_type smallint NOT NULL,
-    owner_id bigint NOT NULL REFERENCES public.sys_user(id),
-    dept_id bigint REFERENCES public.sys_dept(id),
-    status smallint DEFAULT 1 NOT NULL,
-    created_by bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_by bigint,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    deleted_at timestamp with time zone,
-    CONSTRAINT pk_kb_space PRIMARY KEY (id),
-    CONSTRAINT ck_kb_space_type CHECK (space_type IN (1, 2, 3)),
-    CONSTRAINT ck_kb_space_status CHECK (status IN (1, 2))
-);
-
-COMMENT ON TABLE public.kb_space IS '知识库空间：个人 / 部门 / 公司三级资源容器';
-COMMENT ON COLUMN public.kb_space.id IS '空间主键（雪花 id）';
-COMMENT ON COLUMN public.kb_space.name IS '空间名称';
-COMMENT ON COLUMN public.kb_space.description IS '空间描述';
-COMMENT ON COLUMN public.kb_space.space_type IS '空间类型：1=个人，2=部门，3=公司';
-COMMENT ON COLUMN public.kb_space.owner_id IS '空间 owner，拥有全部等级';
-COMMENT ON COLUMN public.kb_space.dept_id IS '部门空间归属部门；个人/公司为空';
-COMMENT ON COLUMN public.kb_space.status IS '状态：1=启用，2=归档';
-COMMENT ON COLUMN public.kb_space.created_by IS '创建人';
-COMMENT ON COLUMN public.kb_space.created_at IS '创建时间';
-COMMENT ON COLUMN public.kb_space.updated_by IS '更新人';
-COMMENT ON COLUMN public.kb_space.updated_at IS '更新时间';
-COMMENT ON COLUMN public.kb_space.deleted_at IS '软删时间；空表示未删除';
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_space_name
-    ON public.kb_space (space_type, COALESCE(owner_id, 0), COALESCE(dept_id, 0), name)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_kb_space_owner ON public.kb_space (owner_id);
-CREATE INDEX IF NOT EXISTS idx_kb_space_dept ON public.kb_space (dept_id);
-
-CREATE TABLE IF NOT EXISTS public.kb_space_grant (
-    id bigint NOT NULL,
-    space_id bigint NOT NULL REFERENCES public.kb_space(id),
-    role_id bigint NOT NULL REFERENCES public.sys_role(id),
-    grant_level smallint NOT NULL,
-    created_by bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_by bigint,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_kb_space_grant PRIMARY KEY (id),
-    CONSTRAINT uq_kb_space_grant_space_role UNIQUE (space_id, role_id),
-    CONSTRAINT ck_kb_space_grant_level CHECK (grant_level IN (1, 2, 3, 4))
-);
-
-COMMENT ON TABLE public.kb_space_grant IS '空间额外授权：角色 × 空间 × 等级；基线可见性不落此表';
-COMMENT ON COLUMN public.kb_space_grant.id IS '授权主键（雪花 id）';
-COMMENT ON COLUMN public.kb_space_grant.space_id IS '知识库空间 id';
-COMMENT ON COLUMN public.kb_space_grant.role_id IS '角色 id，授权以角色为唯一来源';
-COMMENT ON COLUMN public.kb_space_grant.grant_level IS '等级：1=读，2=问，3=写，4=管理';
-COMMENT ON COLUMN public.kb_space_grant.created_by IS '创建人';
-COMMENT ON COLUMN public.kb_space_grant.created_at IS '创建时间';
-COMMENT ON COLUMN public.kb_space_grant.updated_by IS '更新人';
-COMMENT ON COLUMN public.kb_space_grant.updated_at IS '更新时间';
-
-CREATE INDEX IF NOT EXISTS idx_kb_space_grant_role
-    ON public.kb_space_grant (role_id, space_id);
-
-CREATE TABLE IF NOT EXISTS public.kb_folder (
-    id bigint NOT NULL,
-    space_id bigint NOT NULL REFERENCES public.kb_space(id),
-    parent_id bigint REFERENCES public.kb_folder(id),
-    name character varying(128) NOT NULL,
-    ancestors text DEFAULT '' NOT NULL,
-    summary text,
-    summary_status smallint DEFAULT 0 NOT NULL,
-    summary_version integer DEFAULT 0 NOT NULL,
-    summary_source smallint DEFAULT 0 NOT NULL,
-    summary_prompt_version character varying(64),
-    summary_compiled_at timestamp with time zone,
-    doc_count integer DEFAULT 0 NOT NULL,
-    sort integer DEFAULT 0 NOT NULL,
-    created_by bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_by bigint,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    deleted_at timestamp with time zone,
-    CONSTRAINT pk_kb_folder PRIMARY KEY (id),
-    CONSTRAINT ck_kb_folder_summary_status CHECK (summary_status IN (0, 1, 2, 3)),
-    CONSTRAINT ck_kb_folder_summary_source CHECK (summary_source IN (0, 1, 2))
-);
-
--- 存量库增量补齐：概要来源与编译信息
-ALTER TABLE public.kb_folder ADD COLUMN IF NOT EXISTS summary_source smallint DEFAULT 0 NOT NULL;
-ALTER TABLE public.kb_folder ADD COLUMN IF NOT EXISTS summary_prompt_version character varying(64);
-ALTER TABLE public.kb_folder ADD COLUMN IF NOT EXISTS summary_compiled_at timestamp with time zone;
-
-COMMENT ON TABLE public.kb_folder IS '知识库目录：空间内树形组织，承载 llm_wiki 概要';
-COMMENT ON COLUMN public.kb_folder.id IS '目录主键（雪花 id）';
-COMMENT ON COLUMN public.kb_folder.space_id IS '所属空间 id';
-COMMENT ON COLUMN public.kb_folder.parent_id IS '父目录 id；根目录为空';
-COMMENT ON COLUMN public.kb_folder.name IS '目录名称';
-COMMENT ON COLUMN public.kb_folder.ancestors IS '祖先路径，形如 /1/2/';
-COMMENT ON COLUMN public.kb_folder.summary IS '目录概要正文';
-COMMENT ON COLUMN public.kb_folder.summary_status IS '概要状态：0=无，1=编译中，2=已编译，3=失败';
-COMMENT ON COLUMN public.kb_folder.summary_version IS '概要版本号，编译成功后递增';
-COMMENT ON COLUMN public.kb_folder.summary_source IS '概要来源：0=无，1=AI 编译，2=人工编辑';
-COMMENT ON COLUMN public.kb_folder.summary_prompt_version IS '编译所用提示词版本；人工编辑为空';
-COMMENT ON COLUMN public.kb_folder.summary_compiled_at IS '最近一次编译 / 人工编辑时间';
-COMMENT ON COLUMN public.kb_folder.doc_count IS '目录内文档数缓存';
-COMMENT ON COLUMN public.kb_folder.sort IS '同级排序值';
-COMMENT ON COLUMN public.kb_folder.created_by IS '创建人';
-COMMENT ON COLUMN public.kb_folder.created_at IS '创建时间';
-COMMENT ON COLUMN public.kb_folder.updated_by IS '更新人';
-COMMENT ON COLUMN public.kb_folder.updated_at IS '更新时间';
-COMMENT ON COLUMN public.kb_folder.deleted_at IS '软删时间；空表示未删除';
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_folder_name
-    ON public.kb_folder (space_id, COALESCE(parent_id, 0), name)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_kb_folder_space_parent
-    ON public.kb_folder (space_id, parent_id);
-
-CREATE TABLE IF NOT EXISTS public.kb_document (
-    id bigint NOT NULL,
-    space_id bigint NOT NULL REFERENCES public.kb_space(id),
-    folder_id bigint NOT NULL REFERENCES public.kb_folder(id),
-    title character varying(256) NOT NULL,
-    doc_type character varying(32) NOT NULL,
-    file_id bigint REFERENCES public.sys_file(id),
-    source_type character varying(32) DEFAULT 'upload' NOT NULL,
-    external_id character varying(256),
-    source_url text,
-    sync_cursor text,
-    source_meta jsonb,
-    content_hash character varying(64),
-    status smallint DEFAULT 0 NOT NULL,
-    chunk_count integer DEFAULT 0 NOT NULL,
-    error_msg text,
-    created_by bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_by bigint,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    deleted_at timestamp with time zone,
-    CONSTRAINT pk_kb_document PRIMARY KEY (id),
-    CONSTRAINT ck_kb_document_status CHECK (status IN (0, 1, 2, 3, 4))
-);
-
-COMMENT ON TABLE public.kb_document IS '知识库文档：引用 sys_file 或外部来源，不复制文件正文';
-COMMENT ON COLUMN public.kb_document.id IS '文档主键（雪花 id）';
-COMMENT ON COLUMN public.kb_document.space_id IS '所属空间 id';
-COMMENT ON COLUMN public.kb_document.folder_id IS '所属目录 id';
-COMMENT ON COLUMN public.kb_document.title IS '文档标题';
-COMMENT ON COLUMN public.kb_document.doc_type IS '文档类型：markdown/text/pdf/docx/xlsx/html/image 等';
-COMMENT ON COLUMN public.kb_document.file_id IS 'sys_file id；外部来源可为空';
-COMMENT ON COLUMN public.kb_document.source_type IS '来源类型：upload/connector/url 等';
-COMMENT ON COLUMN public.kb_document.external_id IS '外部来源唯一 id，做增量同步幂等';
-COMMENT ON COLUMN public.kb_document.source_url IS '外部来源地址';
-COMMENT ON COLUMN public.kb_document.sync_cursor IS '连接器同步游标';
-COMMENT ON COLUMN public.kb_document.source_meta IS '来源扩展元数据';
-COMMENT ON COLUMN public.kb_document.content_hash IS '内容哈希，用于同空间去重';
-COMMENT ON COLUMN public.kb_document.status IS '状态：0=草稿，1=解析中，2=已索引，3=失败，4=归档';
-COMMENT ON COLUMN public.kb_document.chunk_count IS '切片数缓存';
-COMMENT ON COLUMN public.kb_document.error_msg IS '最近一次失败原因';
-COMMENT ON COLUMN public.kb_document.created_by IS '创建人';
-COMMENT ON COLUMN public.kb_document.created_at IS '创建时间';
-COMMENT ON COLUMN public.kb_document.updated_by IS '更新人';
-COMMENT ON COLUMN public.kb_document.updated_at IS '更新时间';
-COMMENT ON COLUMN public.kb_document.deleted_at IS '软删时间；空表示未删除';
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_document_hash
-    ON public.kb_document (space_id, content_hash)
-    WHERE content_hash IS NOT NULL AND deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_kb_document_space_folder
-    ON public.kb_document (space_id, folder_id);
-
-CREATE INDEX IF NOT EXISTS idx_kb_document_status
-    ON public.kb_document (status);
-
-CREATE TABLE IF NOT EXISTS public.kb_chunk (
-    id bigint NOT NULL,
-    space_id bigint NOT NULL REFERENCES public.kb_space(id),
-    doc_id bigint NOT NULL REFERENCES public.kb_document(id),
-    seq integer NOT NULL,
-    content text NOT NULL,
-    token_count integer DEFAULT 0 NOT NULL,
-    modality character varying(16) DEFAULT 'text' NOT NULL,
-    asset_id bigint,
-    page_no integer,
-    bbox jsonb,
-    ocr_confidence real,
-    meta jsonb,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_kb_chunk PRIMARY KEY (id),
-    CONSTRAINT uq_kb_chunk_doc_seq UNIQUE (doc_id, seq)
-);
-
--- L6：向量检索列；写入与查询必须同一模型同一维度
-ALTER TABLE public.kb_chunk ADD COLUMN IF NOT EXISTS embedding vector(1024);
-ALTER TABLE public.kb_chunk ADD COLUMN IF NOT EXISTS embedding_model character varying(128);
-ALTER TABLE public.kb_chunk ADD COLUMN IF NOT EXISTS embedding_dimension integer;
-ALTER TABLE public.kb_chunk ADD COLUMN IF NOT EXISTS embedded_at timestamp with time zone;
-
-COMMENT ON TABLE public.kb_chunk IS '知识库切片：检索单位；L6 起按同一模型写入向量，关键词检索保持可用';
-COMMENT ON COLUMN public.kb_chunk.id IS '切片主键（雪花 id）';
-COMMENT ON COLUMN public.kb_chunk.space_id IS '所属空间 id，冗余用于权限过滤';
-COMMENT ON COLUMN public.kb_chunk.doc_id IS '所属文档 id';
-COMMENT ON COLUMN public.kb_chunk.seq IS '文档内切片序号';
-COMMENT ON COLUMN public.kb_chunk.content IS '切片正文';
-COMMENT ON COLUMN public.kb_chunk.token_count IS '估算 token 数';
-COMMENT ON COLUMN public.kb_chunk.modality IS '模态：text/ocr/caption/image，默认 text';
-COMMENT ON COLUMN public.kb_chunk.asset_id IS '视觉资产 id，预留字段';
-COMMENT ON COLUMN public.kb_chunk.page_no IS '页码，预留视觉/PDF 引用';
-COMMENT ON COLUMN public.kb_chunk.bbox IS '区域坐标，预留视觉引用';
-COMMENT ON COLUMN public.kb_chunk.ocr_confidence IS 'OCR 置信度，预留';
-COMMENT ON COLUMN public.kb_chunk.meta IS '切片扩展元数据';
-COMMENT ON COLUMN public.kb_chunk.embedding IS '文本嵌入，pgvector 余弦距离；未启用嵌入时为空';
-COMMENT ON COLUMN public.kb_chunk.embedding_model IS '嵌入模型标识；不同模型不互相召回';
-COMMENT ON COLUMN public.kb_chunk.embedding_dimension IS '向量维度，必须与列定义一致';
-COMMENT ON COLUMN public.kb_chunk.embedded_at IS '最近一次写入向量的时间';
-COMMENT ON COLUMN public.kb_chunk.created_at IS '创建时间';
-
-CREATE INDEX IF NOT EXISTS idx_kb_chunk_space ON public.kb_chunk (space_id);
-CREATE INDEX IF NOT EXISTS idx_kb_chunk_doc ON public.kb_chunk (doc_id);
-
-CREATE INDEX IF NOT EXISTS idx_kb_chunk_embedding_hnsw
-    ON public.kb_chunk USING hnsw (embedding vector_cosine_ops)
-    WHERE embedding IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS public.kb_ingest_job (
-    id bigint NOT NULL,
-    doc_id bigint REFERENCES public.kb_document(id),
-    folder_id bigint REFERENCES public.kb_folder(id),
-    job_type character varying(16) DEFAULT 'ingest' NOT NULL,
-    stage character varying(32),
-    status smallint DEFAULT 0 NOT NULL,
-    attempt integer DEFAULT 0 NOT NULL,
-    max_attempts integer DEFAULT 3 NOT NULL,
-    next_run_at timestamp with time zone DEFAULT now() NOT NULL,
-    lease_until timestamp with time zone,
-    last_error text,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_kb_ingest_job PRIMARY KEY (id),
-    CONSTRAINT ck_kb_ingest_job_status CHECK (status IN (0, 1, 2, 3, 4))
-);
-
--- 存量库增量补齐：编译任务以目录为单位，doc_id 允许为空
-ALTER TABLE public.kb_ingest_job ALTER COLUMN doc_id DROP NOT NULL;
-ALTER TABLE public.kb_ingest_job ADD COLUMN IF NOT EXISTS folder_id bigint REFERENCES public.kb_folder(id);
-
-COMMENT ON TABLE public.kb_ingest_job IS '知识库异步任务：摄取 / 编译 / 重建，支持租约与重试';
-COMMENT ON COLUMN public.kb_ingest_job.id IS '任务主键（雪花 id）';
-COMMENT ON COLUMN public.kb_ingest_job.doc_id IS '关联文档 id；编译任务为空';
-COMMENT ON COLUMN public.kb_ingest_job.folder_id IS '关联目录 id；编译任务使用';
-COMMENT ON COLUMN public.kb_ingest_job.job_type IS '任务类型：ingest/compile/reindex';
-COMMENT ON COLUMN public.kb_ingest_job.stage IS '当前阶段：queued/parse/chunk/index/compile 等';
-COMMENT ON COLUMN public.kb_ingest_job.status IS '状态：0=排队，1=运行，2=成功，3=失败，4=死信';
-COMMENT ON COLUMN public.kb_ingest_job.attempt IS '已尝试次数';
-COMMENT ON COLUMN public.kb_ingest_job.max_attempts IS '最大尝试次数';
-COMMENT ON COLUMN public.kb_ingest_job.next_run_at IS '下次可执行时间';
-COMMENT ON COLUMN public.kb_ingest_job.lease_until IS '租约到期时间，防并发领取';
-COMMENT ON COLUMN public.kb_ingest_job.last_error IS '最近一次错误';
-COMMENT ON COLUMN public.kb_ingest_job.created_at IS '创建时间';
-COMMENT ON COLUMN public.kb_ingest_job.updated_at IS '更新时间';
-
-CREATE INDEX IF NOT EXISTS idx_kb_ingest_job_claim
-    ON public.kb_ingest_job (status, next_run_at);
-
-CREATE INDEX IF NOT EXISTS idx_kb_ingest_job_doc
-    ON public.kb_ingest_job (doc_id);
-
-CREATE INDEX IF NOT EXISTS idx_kb_ingest_job_folder
-    ON public.kb_ingest_job (folder_id);
-
--- 同一文档 / 目录同一类型最多一个在途任务，重复入队由唯一索引兜底
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_ingest_job_active_doc
-    ON public.kb_ingest_job (doc_id, job_type)
-    WHERE status IN (0, 1) AND doc_id IS NOT NULL;
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_ingest_job_active_folder
-    ON public.kb_ingest_job (folder_id, job_type)
-    WHERE status IN (0, 1) AND folder_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS public.kb_query_log (
-    id bigint NOT NULL,
-    user_id bigint NOT NULL REFERENCES public.sys_user(id),
-    space_ids bigint[] DEFAULT '{}' NOT NULL,
-    query text NOT NULL,
-    hits integer DEFAULT 0 NOT NULL,
-    latency_ms integer DEFAULT 0 NOT NULL,
-    run_id bigint,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_kb_query_log PRIMARY KEY (id)
-);
-
-COMMENT ON TABLE public.kb_query_log IS '知识库检索日志：用于审计、调优与评测';
-COMMENT ON COLUMN public.kb_query_log.id IS '日志主键（雪花 id）';
-COMMENT ON COLUMN public.kb_query_log.user_id IS '检索用户 id';
-COMMENT ON COLUMN public.kb_query_log.space_ids IS '本次检索覆盖的空间 id 集合';
-COMMENT ON COLUMN public.kb_query_log.query IS '查询文本';
-COMMENT ON COLUMN public.kb_query_log.hits IS '命中数';
-COMMENT ON COLUMN public.kb_query_log.latency_ms IS '耗时毫秒';
-COMMENT ON COLUMN public.kb_query_log.run_id IS '关联 LLM run id，可为空';
-COMMENT ON COLUMN public.kb_query_log.created_at IS '创建时间';
-
-CREATE INDEX IF NOT EXISTS idx_kb_query_log_user_time
-    ON public.kb_query_log (user_id, created_at);
-
-CREATE INDEX IF NOT EXISTS idx_kb_query_log_spaces
-    ON public.kb_query_log USING GIN (space_ids);
-
--- LLM Agent 版本化（L4）
--- 适用：存量库 / 测试库增量执行；空库由 lingomesh_init.sql 初始化建表。
--- 约定：bigint 主键由应用层雪花 id 生成；提示词只引用 sys_prompt_history.id，不复制正文。
-
-CREATE TABLE IF NOT EXISTS public.llm_agent (
-    id bigint NOT NULL,
-    code character varying(64) NOT NULL,
-    name character varying(128) NOT NULL,
-    description character varying(512),
-    status smallint DEFAULT 0 NOT NULL,
-    current_version_id bigint,
-    created_by bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_by bigint,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_llm_agent PRIMARY KEY (id),
-    CONSTRAINT uq_llm_agent_code UNIQUE (code),
-    CONSTRAINT ck_llm_agent_status CHECK (status IN (0, 1, 2))
-);
-
-COMMENT ON TABLE public.llm_agent IS 'LLM Agent：稳定身份与当前发布版本指针';
-COMMENT ON COLUMN public.llm_agent.id IS 'Agent 主键（雪花 id）';
-COMMENT ON COLUMN public.llm_agent.code IS '稳定编码，创建后不可修改';
-COMMENT ON COLUMN public.llm_agent.name IS '展示名称';
-COMMENT ON COLUMN public.llm_agent.description IS '描述';
-COMMENT ON COLUMN public.llm_agent.status IS '状态：0=草稿，1=已发布，2=已停用';
-COMMENT ON COLUMN public.llm_agent.current_version_id IS '当前发布版本 id；只指向已发布版本';
-COMMENT ON COLUMN public.llm_agent.created_by IS '创建人';
-COMMENT ON COLUMN public.llm_agent.created_at IS '创建时间';
-COMMENT ON COLUMN public.llm_agent.updated_by IS '更新人';
-COMMENT ON COLUMN public.llm_agent.updated_at IS '更新时间';
-
-CREATE TABLE IF NOT EXISTS public.llm_agent_version (
-    id bigint NOT NULL,
-    agent_id bigint NOT NULL REFERENCES public.llm_agent(id),
-    version_no integer NOT NULL,
-    prompt_version_id bigint NOT NULL REFERENCES public.sys_prompt_history(id),
-    tool_whitelist jsonb,
-    kb_space_ids bigint[],
-    model_config jsonb DEFAULT '{}'::jsonb NOT NULL,
-    status smallint DEFAULT 0 NOT NULL,
-    published_by bigint,
-    published_at timestamp with time zone,
-    created_by bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_llm_agent_version PRIMARY KEY (id),
-    CONSTRAINT uq_llm_agent_version_no UNIQUE (agent_id, version_no),
-    CONSTRAINT ck_llm_agent_version_status CHECK (status IN (0, 1, 2))
-);
-
-COMMENT ON TABLE public.llm_agent_version IS 'Agent 版本：提示词引用、工具白名单、知识空间与模型参数';
-COMMENT ON COLUMN public.llm_agent_version.id IS '版本主键（雪花 id）';
-COMMENT ON COLUMN public.llm_agent_version.agent_id IS '所属 Agent';
-COMMENT ON COLUMN public.llm_agent_version.version_no IS 'Agent 内版本号，从 1 递增';
-COMMENT ON COLUMN public.llm_agent_version.prompt_version_id IS 'sys_prompt_history.id；不复制提示词正文';
-COMMENT ON COLUMN public.llm_agent_version.tool_whitelist IS '工具白名单：null=不限制，[]=无工具';
-COMMENT ON COLUMN public.llm_agent_version.kb_space_ids IS '知识空间范围：null/空=不额外收窄';
-COMMENT ON COLUMN public.llm_agent_version.model_config IS '模型参数：model/temperature/maxTokens';
-COMMENT ON COLUMN public.llm_agent_version.status IS '状态：0=草稿，1=已发布，2=归档';
-COMMENT ON COLUMN public.llm_agent_version.published_by IS '发布人';
-COMMENT ON COLUMN public.llm_agent_version.published_at IS '发布时间';
-COMMENT ON COLUMN public.llm_agent_version.created_by IS '创建人';
-COMMENT ON COLUMN public.llm_agent_version.created_at IS '创建时间';
-
-CREATE INDEX IF NOT EXISTS idx_llm_agent_version_agent
-    ON public.llm_agent_version (agent_id, version_no DESC);
-
--- run 固定 Agent 与版本；旧 run 两列为空，仍按原 prompt_version_id 回放
-ALTER TABLE public.llm_run ADD COLUMN IF NOT EXISTS agent_id bigint;
-ALTER TABLE public.llm_run ADD COLUMN IF NOT EXISTS agent_version_id bigint;
-ALTER TABLE public.llm_conversation ADD COLUMN IF NOT EXISTS agent_id bigint;
-
--- 财务模块表结构（幂等增量脚本，人工导入）
--- 适用：存量库 / 测试库增量执行；空库由 lingomesh_init.sql 初始化建表。
-
-CREATE TABLE IF NOT EXISTS public.fin_account (
-id bigint PRIMARY KEY,
-code text NOT NULL UNIQUE,
-name text NOT NULL,
-category text NOT NULL CHECK (category = ANY (ARRAY['revenue'::text, 'expense'::text])),
-status smallint NOT NULL DEFAULT 1,
-created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS public.fin_voucher (
-id bigint PRIMARY KEY,
-voucher_no text NOT NULL UNIQUE,
-dept_id bigint NOT NULL REFERENCES public.sys_dept (id),
-period text NOT NULL,
-voucher_date date NOT NULL,
-account_id bigint NOT NULL REFERENCES public.fin_account (id),
-summary text NOT NULL,
-debit_cents bigint NOT NULL DEFAULT 0,
-credit_cents bigint NOT NULL DEFAULT 0,
-created_by bigint NOT NULL,
-created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS idx_fin_voucher_period_dept
-ON public.fin_voucher (period, dept_id);
-CREATE INDEX IF NOT EXISTS idx_fin_voucher_created_by
-ON public.fin_voucher (created_by);
-CREATE TABLE IF NOT EXISTS public.fin_budget (
-id bigint PRIMARY KEY,
-dept_id bigint NOT NULL REFERENCES public.sys_dept (id),
-period text NOT NULL,
-category text NOT NULL CHECK (category = ANY (ARRAY['revenue'::text, 'expense'::text])),
-amount_cents bigint NOT NULL DEFAULT 0,
-created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_fin_budget_dept_period_category
-ON public.fin_budget (dept_id, period, category);
-
-\set ON_ERROR_STOP on
-SET search_path TO public;
-
--- 1. 工具注册表：以代码 tool_catalog 为准，按 name 去重；代码目录外的 macro 工具会被停用
-DROP TABLE IF EXISTS seed_sys_tool;
-CREATE TEMP TABLE seed_sys_tool (LIKE public.sys_tool);
-COPY seed_sys_tool (id, name, description, input_schema, output_schema, exposure, route, source, version, status, created_at, updated_at, super_only) FROM stdin;
-234599166771724310	tool.list	按功能模块分组分页查询工具清单（按名称 / 暴露面 / 状态筛选）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "status": {"enum": ["registered", "disabled"], "type": "string"}, "keyword": {"type": "string"}, "exposure": {"enum": ["llm", "api", "both"], "type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 12:34:31.056017+00	2026-12-01 09:46:53.194989+00	f
-234599166771724312	tool.delete	删除已停用且无按钮引用的工具	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 12:34:31.056017+00	2026-12-01 09:46:53.194989+00	f
-234599166771724313	tool.test	在线调用测试指定工具	{"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "params": {"type": "object"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 12:34:31.056017+00	2026-12-01 09:46:53.194989+00	f
-384743800813260800	file.read	读取文本文件内容（offset 与 limit 为字符数，默认 4000、上限 12000；返回 nextOffset 供续读；非文本或超过 8MB 拒绝）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "limit": {"type": "integer", "maximum": 12000, "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}}	{"type": "object", "properties": {"id": {"type": "string"}, "mime": {"type": ["string", "null"]}, "name": {"type": "string"}, "size": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "content": {"type": "string"}, "encoding": {"type": "string"}, "truncated": {"type": "boolean"}, "nextOffset": {"type": ["integer", "null"]}, "totalChars": {"type": "integer"}}}	both	\N	macro	0.1.0	registered	2026-11-27 16:34:30.303921+00	2026-12-01 09:46:53.194989+00	f
-383250061066375177	storage.update	编辑存储连接（secretKey 留空表示保持原值）	{"type": "object", "required": ["id", "name", "driver"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "bucket": {"type": "string"}, "driver": {"enum": ["local", "s3"], "type": "string"}, "region": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "endpoint": {"type": "string"}, "rootPath": {"type": "string"}, "accessKey": {"type": "string"}, "secretKey": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-385302159694106625	prompt.delete	删除提示词主表（历史与运行锚点保留）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385056636764557312	online.kick	强制指定用户下线（提升令牌版本使该用户全部令牌失效，并断开其全部实时连接）	{"type": "object", "required": ["userId"], "properties": {"userId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-28 13:17:36.204862+00	2026-12-01 09:46:53.194989+00	f
-234599166771724289	user.create	新增用户账号	{"type": "object", "required": ["userName", "password", "deptId", "postId"], "properties": {"tel": {"type": "string"}, "email": {"type": "string"}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "gender": {"type": "integer"}, "postId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "remark": {"type": "string"}, "status": {"type": "integer"}, "roleIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}, "nickname": {"type": "string"}, "password": {"type": "string"}, "userName": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-12-01 09:46:53.194989+00	f
-234599166771724290	user.update	编辑用户信息	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "tel": {"type": "string"}, "email": {"type": "string"}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "gender": {"type": "integer"}, "postId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "remark": {"type": "string"}, "status": {"type": "integer"}, "roleIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}, "nickname": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-12-01 09:46:53.194989+00	f
-234599166771724291	user.delete	删除用户账号	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-12-01 09:46:53.194989+00	f
-385302159698300929	prompt.status	启用 / 停用提示词（停用默认项时同步取消默认）	{"type": "object", "required": ["id", "status"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [0, 1], "type": "integer"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385302159702495232	prompt.rollback	回滚到指定版本（复制旧快照为新版本）	{"type": "object", "required": ["id", "versionNo"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "versionNo": {"type": "integer"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385302159702495233	prompt.preview	渲染预览提示词（复用后端渲染器，返回 token 估算）	{"type": "object", "properties": {"userContent": {"type": "string"}, "systemContent": {"type": "string"}, "customVariables": {"type": "object"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-386012601143922688	kb.read	查看知识库空间、目录与文档（按调用者可见空间过滤）	{"type": "object", "properties": {"docId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-234599166771724293	menu.update	编辑菜单节点	{"type": "object", "required": ["id", "type", "name", "title"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "pid": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "icon": {"type": "string"}, "meta": {"type": "object"}, "name": {"type": "string"}, "path": {"type": "string"}, "order": {"type": "integer"}, "title": {"type": "string"}, "status": {"type": "integer"}, "toolId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "componentPath": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-12-01 09:46:53.194989+00	f
-234599166771724301	user.reset_password	重置用户登录密码	{"type": "object", "required": ["id", "password"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "password": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 07:51:23.933253+00	2026-12-01 09:46:53.194989+00	f
-234599166771724302	dept.create	新增部门节点	{"type": "object", "required": ["name", "deptType"], "properties": {"pid": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "sort": {"type": "integer"}, "leader": {"type": "string"}, "status": {"type": "integer"}, "deptType": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724303	dept.update	编辑部门节点	{"type": "object", "required": ["id", "name", "deptType"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "pid": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "sort": {"type": "integer"}, "leader": {"type": "string"}, "status": {"type": "integer"}, "deptType": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724304	dept.delete	删除部门节点	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724295	dict.type.create	新增字典类型	{"type": "object", "required": ["code", "name"], "properties": {"code": {"type": "string"}, "name": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:53:42.030453+00	2026-12-01 09:46:53.194989+00	f
-234599166771724296	dict.type.update	编辑字典类型	{"type": "object", "required": ["id", "name"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:53:42.030453+00	2026-12-01 09:46:53.194989+00	f
-234599166771724297	dict.type.delete	删除字典类型	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:53:42.030453+00	2026-12-01 09:46:53.194989+00	f
-385302159698300928	prompt.default	设为默认提示词（事务内清空其它默认，并校验评测门禁）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-234599166771724294	menu.delete	删除菜单节点	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-12-01 09:46:53.194989+00	f
-234599166771724314	post.create	新增岗位	{"type": "object", "required": ["name", "description"], "properties": {"name": {"type": "string"}, "sort": {"type": "integer"}, "status": {"type": "integer"}, "description": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:00:53.393928+00	2026-12-01 09:46:53.194989+00	f
-234599166771724315	post.update	编辑岗位	{"type": "object", "required": ["id", "name", "description"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "sort": {"type": "integer"}, "status": {"type": "integer"}, "description": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:00:53.393928+00	2026-12-01 09:46:53.194989+00	f
-234599166771724316	post.delete	删除岗位	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:00:53.393928+00	2026-12-01 09:46:53.194989+00	f
-234599166771724300	dict.item.delete	删除字典项	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:53:42.030453+00	2026-12-01 09:46:53.194989+00	f
-234599166771724309	role.data_scope	配置角色数据范围	{"type": "object", "required": ["id", "dataScope"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "deptIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}, "dataScope": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724311	tool.status	启停工具	{"type": "object", "required": ["id", "status"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": ["registered", "disabled"], "type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 12:34:31.056017+00	2026-12-01 09:46:53.194989+00	f
-234599166771724292	menu.create	新增菜单节点	{"type": "object", "required": ["type", "name", "title"], "properties": {"pid": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "icon": {"type": "string"}, "meta": {"type": "object"}, "name": {"type": "string"}, "path": {"type": "string"}, "type": {"enum": ["dir", "menu", "button"], "type": "string"}, "order": {"type": "integer"}, "title": {"type": "string"}, "status": {"type": "integer"}, "toolId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "componentPath": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:20:44.742344+00	2026-12-01 09:46:53.194989+00	f
-234599166771724305	role.create	新增角色	{"type": "object", "required": ["code", "name"], "properties": {"code": {"type": "string"}, "name": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "dataScope": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724306	role.update	编辑角色	{"type": "object", "required": ["id", "code", "name"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "code": {"type": "string"}, "name": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724307	role.delete	删除角色	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-234599166771724308	role.grant	配置角色菜单与工具授权（整组覆盖，提交空数组表示清空）	{"type": "object", "required": ["id", "menuIds", "toolIds"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "menuIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}, "toolIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 08:18:56.029546+00	2026-12-01 09:46:53.194989+00	f
-383250061028626432	user.list	分页查询用户（按调用者数据范围收窄）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [0, 1], "type": "integer"}, "keyword": {"type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383816697469079553	user.me	查询调用者本人的账号信息（部门、岗位、角色）	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-26 03:56:03.027869+00	2026-12-01 09:46:53.194989+00	f
-383250061053792257	menu.get	按 id 查询菜单节点	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061057986561	dict.type.get	按 id 查询字典类型	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-386012601152311296	kb.ask	在对话中检索知识库并返回引用（按调用者可见空间过滤）	{"type": "object", "required": ["query"], "properties": {"limit": {"type": "integer", "maximum": 20, "minimum": 1}, "query": {"type": "string"}, "spaceIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-234599166771724298	dict.item.create	新增字典项	{"type": "object", "required": ["typeId", "label", "value"], "properties": {"sort": {"type": "integer"}, "label": {"type": "string"}, "value": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "typeId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:53:42.030453+00	2026-12-01 09:46:53.194989+00	f
-234599166771724299	dict.item.update	编辑字典项	{"type": "object", "required": ["id", "typeId", "label", "value"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "sort": {"type": "integer"}, "label": {"type": "string"}, "value": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "typeId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 04:53:42.030453+00	2026-12-01 09:46:53.194989+00	f
-383250061037015040	user.get	按 id 查询用户详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061041209344	role.list	查询调用者可见的角色清单（含授权数量）	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061041209345	role.get	按 id 查询角色详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061045403648	dept.list	查询调用者可见的部门树	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061045403649	dept.get	按 id 查询部门详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061049597952	post.list	查询岗位清单	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061049597953	post.get	按 id 查询岗位详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061053792256	menu.list	查询菜单节点清单（目录 / 菜单 / 按钮）	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061057986560	dict.type.list	查询字典类型清单	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061062180864	dict.item.list	按字典类型 id 或字典编码查询字典项	{"type": "object", "properties": {"code": {"type": "string"}, "typeId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061066375175	storage.get	按 id 查询存储连接详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375168	log.login.list	分页查询登录日志（按调用者数据范围收窄）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "status": {"enum": [0, 1], "type": "integer"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}, "userName": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061066375169	log.oper.list	分页查询操作日志（按调用者数据范围收窄）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "action": {"type": "string"}, "module": {"type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}, "operatorId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-383250061066375170	file.upload	上传文件（使用 multipart 上传接口，网关仅登记能力）	{"type": "object", "properties": {"storageId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375171	file.list	分页查询文件（按调用者数据范围收窄）	{"type": "object", "properties": {"mime": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "keyword": {"type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}, "storageId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375172	file.get	按 id 查询文件详情	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375173	file.delete	删除文件（无其它引用时同时删除存储对象）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375174	storage.list	查询存储连接清单	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375176	storage.create	新增存储连接	{"type": "object", "required": ["name", "driver"], "properties": {"name": {"type": "string"}, "bucket": {"type": "string"}, "driver": {"enum": ["local", "s3"], "type": "string"}, "region": {"type": "string"}, "remark": {"type": "string"}, "status": {"type": "integer"}, "endpoint": {"type": "string"}, "rootPath": {"type": "string"}, "accessKey": {"type": "string"}, "secretKey": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-386012601152311297	kb.search	检索知识库切片并返回引用（按调用者可见空间过滤，引用可回链）	{"type": "object", "required": ["query"], "properties": {"limit": {"type": "integer", "maximum": 20, "minimum": 1}, "query": {"type": "string"}, "spaceIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}}	\N	both	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-383250061062180865	tool.get	按 id 查询工具详情（含 schema）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 13:38:54.984924+00	2026-12-01 09:46:53.194989+00	f
-384743800825843712	file.text.create	将文本或 Markdown 内容保存为文件（单文件不超过 1MB；同一上传人相同内容复用已有文件）	{"type": "object", "required": ["name", "content"], "properties": {"mime": {"type": "string"}, "name": {"type": "string"}, "content": {"type": "string"}, "storageId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	{"type": "object", "properties": {"id": {"type": "string"}, "hash": {"type": "string"}, "mime": {"type": ["string", "null"]}, "name": {"type": "string"}, "size": {"type": "integer"}}}	both	\N	macro	0.1.0	registered	2026-11-27 16:34:30.303921+00	2026-12-01 09:46:53.194989+00	f
-383250061066375178	storage.delete	删除存储连接（默认连接或仍有文件引用时拒绝）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375179	storage.set_default	设为默认存储连接	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375180	storage.test	测试存储连接连通性	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 14:59:24.39463+00	2026-12-01 09:46:53.194989+00	f
-383250061066375181	storage.settings.update	修改全局上传设置（单文件上限，单位 MB，全部存储连接共用）	{"type": "object", "required": ["maxUploadMb"], "properties": {"maxUploadMb": {"type": "integer", "maximum": 1024, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-23 15:24:24.535491+00	2026-12-01 09:46:53.194989+00	f
-383250061066375182	config.list	分页查询配置参数（按参数键 / 名称筛选）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "status": {"enum": [0, 1], "type": "integer"}, "keyword": {"type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 03:30:10.572048+00	2026-12-01 09:46:53.194989+00	f
-383250061066375183	config.get	按 key 查询启用中的配置参数（读取命中缓存）	{"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 03:30:10.572048+00	2026-12-01 09:46:53.194989+00	f
-383250061066375184	config.create	新增配置参数（参数键唯一且创建后不可修改）	{"type": "object", "required": ["key", "name"], "properties": {"key": {"type": "string"}, "name": {"type": "string"}, "value": {"type": "string"}, "remark": {"type": "string"}, "status": {"enum": [0, 1], "type": "integer"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 03:30:10.572048+00	2026-12-01 09:46:53.194989+00	f
-383250061066375186	config.delete	删除配置参数（同时使该键缓存失效）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 03:30:10.572048+00	2026-12-01 09:46:53.194989+00	f
-383250061066375185	config.update	编辑配置参数（写成功后使该键缓存失效）	{"type": "object", "required": ["id", "name"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "value": {"type": "string"}, "remark": {"type": "string"}, "status": {"enum": [0, 1], "type": "integer"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 03:30:10.572048+00	2026-12-01 09:46:53.194989+00	f
-383512613696442369	message.push	向在线用户推送系统通知（全部在线或指定多个用户，经实时通道 system.notice 下发）	{"type": "object", "required": ["scope", "title", "content"], "properties": {"type": {"enum": [0, 1, 2], "type": "integer"}, "level": {"enum": ["info", "success", "warning", "error"], "type": "string"}, "scope": {"enum": ["all", "users"], "type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}, "userIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}}	\N	both	\N	macro	0.1.0	registered	2026-11-24 10:42:51.17267+00	2026-12-01 09:46:53.194989+00	f
-383816697469079552	llm.chat	与大模型对话（经实时通道 chat.message 发起，按 requestId 流式回填 chat.delta / chat.done；conversationId 缺省时新建会话并通过 chat.started 下发 id）	{"type": "object", "required": ["content"], "properties": {"content": {"type": "string"}, "conversationId": {"type": "string"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-25 03:10:31.642743+00	2026-12-01 09:46:53.194989+00	f
-385302159681523712	prompt.list	查询提示词清单（按名称 / 编码与状态筛选）	{"type": "object", "properties": {"status": {"enum": [0, 1], "type": "integer"}, "keyword": {"type": "string"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385302159689912320	prompt.get	按 id 查询提示词详情与版本历史	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385302159689912321	prompt.create	新增提示词（生成 v1 与 create 历史）	{"type": "object", "required": ["code", "name"], "properties": {"code": {"type": "string"}, "name": {"type": "string"}, "postId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [0, 1], "type": "integer"}, "description": {"type": "string"}, "userContent": {"type": "string"}, "systemContent": {"type": "string"}, "toolWhitelist": {"type": "array", "items": {"type": "string"}}, "customVariables": {"type": "object"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385302159694106624	prompt.update	编辑提示词（body 带 versionNo 乐观锁，生成新版本）	{"type": "object", "required": ["id", "name", "versionNo"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "name": {"type": "string"}, "postId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [0, 1], "type": "integer"}, "versionNo": {"type": "integer"}, "description": {"type": "string"}, "userContent": {"type": "string"}, "systemContent": {"type": "string"}, "toolWhitelist": {"type": "array", "items": {"type": "string"}}, "customVariables": {"type": "object"}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-385302159706689536	prompt.eval	对提示词当前版本运行显式评测并归档报告	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-11-29 05:33:13.433205+00	2026-12-01 09:46:53.194989+00	f
-386012601156505600	kb.doc.create	在知识库目录下新建文档记录（正文解析与索引由摄取任务完成）	{"type": "object", "required": ["spaceId", "folderId", "title", "docType"], "properties": {"title": {"type": "string"}, "fileId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "docType": {"type": "string"}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386012601160699904	kb.doc.update	更新知识库文档标题与所属目录	{"type": "object", "required": ["spaceId", "docId", "folderId", "title"], "properties": {"docId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "title": {"type": "string"}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386012601160699905	kb.doc.delete	删除知识库文档并同步切片（需要空间管理等级）	{"type": "object", "required": ["spaceId", "docId"], "properties": {"docId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386012601164894208	kb.folder.manage	新建 / 移动 / 重命名 / 删除知识库目录（需要空间管理等级）	{"type": "object", "required": ["spaceId", "action"], "properties": {"name": {"type": "string"}, "sort": {"type": "integer"}, "action": {"enum": ["create", "update", "delete"], "type": "string"}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "parentId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386012601169088512	kb.ingest	上传文件并入库（前端确认后调用；不暴露给大模型，避免静默入库）	{"type": "object", "required": ["spaceId", "folderId", "fileId"], "properties": {"title": {"type": "string"}, "fileId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "docType": {"type": "string"}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386012601173282816	kb.space.manage	新建部门 / 公司空间、编辑空间设置与删除空间	{"type": "object", "required": ["action"], "properties": {"name": {"type": "string"}, "action": {"enum": ["create", "update", "status", "delete"], "type": "string"}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "status": {"enum": [1, 2], "type": "integer"}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "spaceType": {"enum": ["personal", "department", "company"], "type": "string"}, "description": {"type": "string"}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386012601173282817	kb.grant.manage	查询 / 整体替换知识空间授权（四档累计，角色为唯一授权来源）	{"type": "object", "required": ["spaceId"], "properties": {"grants": {"type": "array", "items": {"type": "object", "required": ["roleId", "grantLevel"], "properties": {"roleId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "grantLevel": {"enum": [1, 2, 3, 4], "type": "integer"}}}}, "spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-385440582450941952	finance.account.list	查询财务科目清单（收入 / 费用两类）	{"type": "object", "properties": {}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
-386024697336303617	agent.publish	发布 Agent 草稿版本或回滚到历史版本（复制为新版本号后发布）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "versionId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-01 09:46:53.194989+00	f
-386024697340497920	agent.disable	停用 Agent：阻止新 run，在途 run 继续	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-01 09:46:53.194989+00	f
-385440582463524864	finance.voucher.get	按 id 查询财务凭证详情（范围外按不存在返回）	{"type": "object", "required": ["id"], "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
-385440582467719168	finance.budget.list	查询部门预算（按调用者数据范围收窄；金额单位为元）	{"type": "object", "properties": {"deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
-386012601164894209	kb.summary.edit	编辑目录概要（llm_wiki 只生成草稿，人工可编辑）	{"type": "object", "required": ["spaceId", "folderId", "summary"], "properties": {"spaceId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "summary": {"type": "string"}, "folderId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 04:36:15.877137+00	2026-12-01 09:46:53.194989+00	f
-386024697327915008	agent.read	查询 Agent 清单、版本历史与当前发布版本	{"type": "object", "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-01 09:46:53.194989+00	f
-386024697336303616	agent.edit	创建 Agent 与草稿版本（不改变当前发布版本）	{"type": "object", "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "code": {"type": "string"}, "name": {"type": "string"}, "kbSpaceIds": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}, "description": {"type": "string"}, "modelConfig": {"type": "object"}, "toolWhitelist": {"type": "array", "items": {"type": "string"}}, "promptVersionId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}}	\N	api	\N	macro	0.1.0	registered	2026-12-01 05:24:19.829597+00	2026-12-01 09:46:53.194989+00	f
-385056636760363008	online.list	查询当前节点的实时连接用户（按用户聚合，含连接数、IP、User-Agent 与连接时间）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "keyword": {"type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	api	\N	macro	0.1.0	registered	2026-11-28 13:17:36.204862+00	2026-12-01 09:46:53.194989+00	f
-384743800825843713	util.compute	确定性计算与转换工具，op 选择具体操作：time.now / time.to_millis / time.format / calc.eval / json.pointer / regex.extract / regex.replace / codec.base64_encode / codec.base64_decode / codec.url_encode / codec.url_decode / codec.hex_encode / codec.hex_decode / hash.sha256 / uuid.v4	{"type": "object", "required": ["op"], "properties": {"op": {"enum": ["time.now", "time.to_millis", "time.format", "calc.eval", "json.pointer", "regex.extract", "regex.replace", "codec.base64_encode", "codec.base64_decode", "codec.url_encode", "codec.url_decode", "codec.hex_encode", "codec.hex_decode", "hash.sha256", "uuid.v4"], "type": "string"}, "count": {"type": "integer", "maximum": 100, "minimum": 1, "description": "uuid.v4 生成数量，缺省 1"}, "input": {"type": "string", "description": "主输入：表达式、文本、JSON 或毫秒时间戳"}, "format": {"type": "string", "description": "chrono 时间格式串，缺省 %Y-%m-%d %H:%M:%S"}, "pattern": {"type": "string", "description": "正则表达式（regex.* 必填）"}, "pointer": {"type": "string", "description": "RFC 6901 JSON Pointer（json.pointer 必填）"}, "replacement": {"type": "string", "description": "正则替换内容，支持 $1 分组引用"}, "offsetMinutes": {"type": "integer", "maximum": 840, "minimum": -720, "description": "时区偏移分钟，缺省 0（UTC）"}}}	{"type": "object", "description": "结果字段随 op 变化"}	both	\N	macro	0.1.0	registered	2026-11-27 16:34:30.303921+00	2026-12-01 09:46:53.194989+00	f
-385440582459330560	finance.voucher.list	分页查询财务凭证（按调用者数据范围收窄；金额单位为元）	{"type": "object", "properties": {"page": {"type": "integer", "minimum": 1}, "deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省不过滤"}, "category": {"enum": ["revenue", "expense"], "type": "string"}, "pageSize": {"type": "integer", "maximum": 100, "minimum": 1}}}	\N	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
-385440582471913472	finance.report.dept_summary	部门财务汇总（生成财务报告的首选工具）：按部门汇总指定期间的收入、费用、利润与预算执行，金额单位为元，自动按调用者数据范围收窄。每个部门行只统计该部门自身，不含下级；需要本部门及下级时不要传 deptId。	{"type": "object", "properties": {"deptId": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "period": {"type": "string", "description": "会计期间 YYYY-MM，缺省当前月"}}}	{"type": "object", "properties": {"unit": {"type": "string"}, "total": {"type": "object"}, "period": {"type": "string"}, "departments": {"type": "array", "items": {"type": "object"}}}}	both	\N	macro	0.1.0	registered	2026-11-29 14:43:15.993484+00	2026-12-01 09:46:53.194989+00	f
-910000000000000022	prompt.release	提示词灰度：按版本与比例放量，支持停止、转正与一键回滚	{"type": "object", "properties": {"id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "action": {"type": "string", "enum": ["start", "stop", "promote", "rollback"]}, "versionNo": {"type": "integer"}, "baselineVersionNo": {"type": "integer"}, "percent": {"type": "integer", "minimum": 1, "maximum": 99}}, "required": ["id", "action"]}	\N	api	\N	macro	0.1.0	registered	2026-12-03 00:00:00+00	2026-12-03 00:00:00+00	f
-\.
-INSERT INTO public.sys_tool (id, name, description, input_schema, output_schema, exposure, route, source, version, status, created_at, updated_at, super_only)
-SELECT id, name, description, input_schema, output_schema, exposure, route, source, version, status, created_at, updated_at, super_only
-FROM seed_sys_tool
-ON CONFLICT (name) DO NOTHING;
-UPDATE public.sys_tool t SET status = 'disabled', updated_at = now()
-WHERE t.source = 'macro' AND NOT EXISTS (SELECT 1 FROM seed_sys_tool s WHERE s.name = t.name);
-DROP TABLE seed_sys_tool;
-
--- 2. 提示词管理菜单：页面 + 按钮（按钮按工具名绑定，不产生授权）
-INSERT INTO public.sys_menu (id, pid, type, name, title, path, component_path, icon, sort, meta, status)
-SELECT 910000000000000010, (SELECT id FROM public.sys_menu WHERE name = 'setting' AND type = 'dir' LIMIT 1),
-       'menu', 'promptSetting', '提示词管理', '/setting/prompt', '/setting/prompt/index.vue', 'icon-park-outline:robot', 12, '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'setting' AND type = 'dir');
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000011, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptList', '查询提示词', 1,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.list' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptList')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.list' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.list' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000012, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptGet', '查询提示词详情', 2,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.get' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptGet')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.get' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.get' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000013, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptCreate', '新增提示词', 3,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.create' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptCreate')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.create' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.create' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000014, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptUpdate', '编辑提示词', 4,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.update' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptUpdate')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.update' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.update' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000015, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptDelete', '删除提示词', 5,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.delete' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptDelete')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.delete' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.delete' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000016, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptDefault', '设为默认', 6,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.default' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptDefault')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.default' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.default' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000017, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptStatus', '启停提示词', 7,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.status' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptStatus')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.status' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.status' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000018, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptRollback', '回滚版本', 8,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.rollback' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptRollback')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.rollback' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.rollback' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000019, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptPreview', '预览提示词', 9,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.preview' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptPreview')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.preview' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.preview' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000020, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptEval', '运行评测', 10,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.eval' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptEval')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.eval' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.eval' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000021, (SELECT id FROM public.sys_menu WHERE name = 'promptSetting' LIMIT 1),
-       'button', 'promptRelease', '灰度发布', 11,
-       (SELECT id FROM public.sys_tool WHERE name = 'prompt.release' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptRelease')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'prompt.release' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'promptSetting')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'prompt.release' LIMIT 1));
-
--- 3. 知识库菜单：目录 + 管理页 + 按钮（按钮按工具名绑定，不产生授权）
-INSERT INTO public.sys_menu (id, pid, type, name, title, path, icon, sort, meta, status)
-SELECT 910000000000000030, NULL, 'dir', 'knowledge', '知识库', '/knowledge', 'icon-park-outline:book-one', 20, '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledge');
-INSERT INTO public.sys_menu (id, pid, type, name, title, path, component_path, sort, meta, status)
-SELECT 910000000000000031, (SELECT id FROM public.sys_menu WHERE name = 'knowledge' AND type = 'dir' LIMIT 1),
-       'menu', 'knowledgeLibrary', '知识库管理', '/knowledge/library', '/knowledge/index.vue', 1, '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledge' AND type = 'dir');
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000032, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbRead', '查看知识库', 1,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.read' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbRead')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.read' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.read' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000033, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbAsk', '检索知识库', 2,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.ask' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbAsk')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.ask' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.ask' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000034, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbDocCreate', '新建文档', 3,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.doc.create' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbDocCreate')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.doc.create' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.doc.create' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000035, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbDocUpdate', '编辑文档', 4,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.doc.update' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbDocUpdate')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.doc.update' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.doc.update' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000036, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbDocDelete', '删除文档', 5,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.doc.delete' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbDocDelete')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.doc.delete' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.doc.delete' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000037, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbFolderManage', '目录管理', 6,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.folder.manage' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbFolderManage')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.folder.manage' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.folder.manage' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000038, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbSummaryEdit', '编辑目录概要', 7,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.summary.edit' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbSummaryEdit')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.summary.edit' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.summary.edit' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000039, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbIngest', '上传入库', 8,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.ingest' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbIngest')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.ingest' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.ingest' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000040, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbSpaceManage', '空间管理', 9,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.space.manage' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbSpaceManage')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.space.manage' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.space.manage' LIMIT 1));
-
-INSERT INTO public.sys_menu (id, pid, type, name, title, sort, tool_id, meta, status)
-SELECT 910000000000000041, (SELECT id FROM public.sys_menu WHERE name = 'knowledgeLibrary' LIMIT 1),
-       'button', 'kbGrantManage', '授权管理', 10,
-       (SELECT id FROM public.sys_tool WHERE name = 'kb.grant.manage' AND status = 'registered' LIMIT 1),
-       '{}'::jsonb, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'kbGrantManage')
-  AND EXISTS (SELECT 1 FROM public.sys_tool WHERE name = 'kb.grant.manage' AND status = 'registered')
-  AND EXISTS (SELECT 1 FROM public.sys_menu WHERE name = 'knowledgeLibrary')
-  AND NOT EXISTS (SELECT 1 FROM public.sys_menu WHERE tool_id = (SELECT id FROM public.sys_tool WHERE name = 'kb.grant.manage' LIMIT 1));
-
--- 4. 种子提示词与版本快照（is_default 保持与初始化快照一致）
-INSERT INTO public.sys_prompt (id, code, name, description, system_content, user_content, custom_variables, status, is_default, version_no, created_by, updated_by, created_at, updated_at, post_id, tool_whitelist)
-SELECT 910000000000000050, 'default', '默认助手', '系统初始化提示词',
-       '你是企业智能助手，请基于可用工具与知识库回答问题；不确定时明确说明，不要编造来源。',
-       '', '{}'::jsonb, 1, false, 1, NULL, NULL, now(), now(), NULL, NULL
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_prompt WHERE code = 'default');
-INSERT INTO public.sys_prompt_history (id, prompt_id, version_no, action, snapshot, operator_user_id, remark, created_at)
-SELECT 910000000000000051, p.id, 1, 'create',
-       '{"code": "default", "name": "默认助手", "postId": null, "status": 1, "isDefault": false, "versionNo": 1, "description": "系统初始化提示词", "userContent": "", "systemContent": "你是企业智能助手，请基于可用工具与知识库回答问题；不确定时明确说明，不要编造来源。", "toolWhitelist": null, "customVariables": {}}'::jsonb,
-       NULL, NULL, now()
-FROM public.sys_prompt p
-WHERE p.code = 'default'
-  AND NOT EXISTS (SELECT 1 FROM public.sys_prompt_history h WHERE h.prompt_id = p.id AND h.version_no = 1);
-
--- 5. 默认 Agent 与知识库 Agent（引用种子提示词版本，不复制正文）
-INSERT INTO public.llm_agent (id, code, name, description, status, current_version_id, created_by, created_at, updated_by, updated_at)
-SELECT 910000000000000060, 'default', '默认助手', '通用对话助手，不限制工具与知识空间', 1, NULL, 0, now(), 0, now()
-WHERE NOT EXISTS (SELECT 1 FROM public.llm_agent WHERE code = 'default');
-INSERT INTO public.llm_agent (id, code, name, description, status, current_version_id, created_by, created_at, updated_by, updated_at)
-SELECT 910000000000000062, 'llm-wiki', '知识库助手', '基于调用者可见空间检索知识库并返回引用', 1, NULL, 0, now(), 0, now()
-WHERE NOT EXISTS (SELECT 1 FROM public.llm_agent WHERE code = 'llm-wiki');
-INSERT INTO public.llm_agent_version (id, agent_id, version_no, prompt_version_id, tool_whitelist, kb_space_ids, model_config, status, published_by, published_at, created_by, created_at)
-SELECT 910000000000000061, a.id, 1,
-       (SELECT h.id FROM public.sys_prompt_history h JOIN public.sys_prompt p ON p.id = h.prompt_id WHERE p.code = 'default' AND h.version_no = 1 ORDER BY h.id DESC LIMIT 1),
-       NULL, NULL, '{}'::jsonb, 1, 0, now(), 0, now()
-FROM public.llm_agent a WHERE a.code = 'default'
-  AND EXISTS (SELECT 1 FROM public.sys_prompt_history h JOIN public.sys_prompt p ON p.id = h.prompt_id WHERE p.code = 'default' AND h.version_no = 1)
-  AND NOT EXISTS (SELECT 1 FROM public.llm_agent_version v WHERE v.agent_id = a.id AND v.version_no = 1);
-
-INSERT INTO public.llm_agent_version (id, agent_id, version_no, prompt_version_id, tool_whitelist, kb_space_ids, model_config, status, published_by, published_at, created_by, created_at)
-SELECT 910000000000000063, a.id, 1,
-       (SELECT h.id FROM public.sys_prompt_history h JOIN public.sys_prompt p ON p.id = h.prompt_id WHERE p.code = 'default' AND h.version_no = 1 ORDER BY h.id DESC LIMIT 1),
-       '["kb.search", "memory.save", "memory.search"]'::jsonb, NULL, '{}'::jsonb, 1, 0, now(), 0, now()
-FROM public.llm_agent a WHERE a.code = 'llm-wiki'
-  AND EXISTS (SELECT 1 FROM public.sys_prompt_history h JOIN public.sys_prompt p ON p.id = h.prompt_id WHERE p.code = 'default' AND h.version_no = 1)
-  AND NOT EXISTS (SELECT 1 FROM public.llm_agent_version v WHERE v.agent_id = a.id AND v.version_no = 1);
-
-UPDATE public.llm_agent a SET current_version_id = v.id, status = 1, updated_at = now()
-FROM public.llm_agent_version v
-WHERE a.code = 'default' AND v.agent_id = a.id AND v.version_no = 1 AND a.current_version_id IS NULL;
-UPDATE public.llm_agent a SET current_version_id = v.id, status = 1, updated_at = now()
-FROM public.llm_agent_version v
-WHERE a.code = 'llm-wiki' AND v.agent_id = a.id AND v.version_no = 1 AND a.current_version_id IS NULL;
-
--- 6. 默认本地存储与上传设置（root_path 与 max_upload_mb 需与 config/app.toml 保持一致）
-INSERT INTO public.sys_storage (id, name, driver, root_path, endpoint, region, bucket, access_key, secret_key, is_default, status, remark, created_at, updated_at)
-SELECT 910000000000000070, '本地存储', 'local', 'data/files', NULL, NULL, NULL, NULL, NULL,
-       NOT EXISTS (SELECT 1 FROM public.sys_storage WHERE is_default), 1, '系统初始化创建的本地存储连接', now(), now()
-WHERE NOT EXISTS (SELECT 1 FROM public.sys_storage WHERE name = '本地存储');
-INSERT INTO public.sys_storage_setting (id, max_upload_mb, update_by, updated_at)
-SELECT 1, 10, NULL, now() WHERE NOT EXISTS (SELECT 1 FROM public.sys_storage_setting);
-
--- 7. 站内信持久化（M13）：推送按接收人落库，供通知中心回看与未读数统计
-CREATE TABLE IF NOT EXISTS public.sys_message (
-    id bigint NOT NULL,
-    user_id bigint NOT NULL REFERENCES public.sys_user(id) ON DELETE CASCADE,
-    sender_id bigint,
-    category smallint DEFAULT 0 NOT NULL,
-    level character varying(16) DEFAULT 'info' NOT NULL,
-    title character varying(128) NOT NULL,
-    content text NOT NULL,
-    read_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_sys_message PRIMARY KEY (id),
-    CONSTRAINT ck_sys_message_category CHECK (category IN (0, 1, 2)),
-    CONSTRAINT ck_sys_message_level CHECK (level IN ('info', 'success', 'warning', 'error'))
-);
-
-COMMENT ON TABLE public.sys_message IS '站内信：推送按接收人落库，通知中心读取并维护已读状态';
-COMMENT ON COLUMN public.sys_message.id IS '消息主键（雪花 id）';
-COMMENT ON COLUMN public.sys_message.user_id IS '接收人 id；读取与已读操作强制按本人过滤';
-COMMENT ON COLUMN public.sys_message.sender_id IS '发送人 id；系统触发时为空';
-COMMENT ON COLUMN public.sys_message.category IS '分组：0=通知，1=消息，2=待办';
-COMMENT ON COLUMN public.sys_message.level IS '级别：info / success / warning / error';
-COMMENT ON COLUMN public.sys_message.title IS '标题';
-COMMENT ON COLUMN public.sys_message.content IS '正文';
-COMMENT ON COLUMN public.sys_message.read_at IS '已读时间；空表示未读';
-COMMENT ON COLUMN public.sys_message.created_at IS '创建时间';
-
-CREATE INDEX IF NOT EXISTS idx_sys_message_user_unread
-    ON public.sys_message (user_id, read_at);
-CREATE INDEX IF NOT EXISTS idx_sys_message_user_time
-    ON public.sys_message (user_id, created_at DESC);
-
--- 8. 模型元数据（R2/R3）：启动期加载为内存清单，按模型计价并支持降级链
---    provider / base_url / api_key_env 留空表示沿用 config/app.toml 的 [llm] 配置
-CREATE TABLE IF NOT EXISTS public.llm_model (
-    id bigint NOT NULL,
-    name character varying(128) NOT NULL,
-    provider character varying(32) DEFAULT '' NOT NULL,
-    base_url text DEFAULT '' NOT NULL,
-    api_key_env character varying(64) DEFAULT '' NOT NULL,
-    price_input_micros bigint DEFAULT 0 NOT NULL,
-    price_output_micros bigint DEFAULT 0 NOT NULL,
-    fallback_order integer DEFAULT 0 NOT NULL,
-    status smallint DEFAULT 1 NOT NULL,
-    remark text,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_llm_model PRIMARY KEY (id),
-    CONSTRAINT uk_llm_model_name UNIQUE (name),
-    CONSTRAINT ck_llm_model_status CHECK (status IN (0, 1)),
-    CONSTRAINT ck_llm_model_price CHECK (price_input_micros >= 0 AND price_output_micros >= 0)
-);
-
-COMMENT ON TABLE public.llm_model IS '模型元数据：启动期加载为内存清单，按模型单价计费并供多模型路由降级';
-COMMENT ON COLUMN public.llm_model.id IS '主键（雪花 id）';
-COMMENT ON COLUMN public.llm_model.name IS '模型名，作为路由键；须与请求或默认模型一致';
-COMMENT ON COLUMN public.llm_model.provider IS '提供方标识；空表示沿用 [llm].provider';
-COMMENT ON COLUMN public.llm_model.base_url IS '自定义端点；空表示沿用 [llm].base_url';
-COMMENT ON COLUMN public.llm_model.api_key_env IS 'API Key 环境变量名；空表示沿用 [llm].api_key_env';
-COMMENT ON COLUMN public.llm_model.price_input_micros IS '输入单价：每百万 token 的微元数';
-COMMENT ON COLUMN public.llm_model.price_output_micros IS '输出单价：每百万 token 的微元数';
-COMMENT ON COLUMN public.llm_model.fallback_order IS '降级顺序：数值小的优先，相同时按名称排序';
-COMMENT ON COLUMN public.llm_model.status IS '启用状态：1=启用，0=停用；停用模型不参与路由';
-
--- 默认模型种子：与 config/app.toml 的 [llm].model 保持一致；提供方与端点沿用配置
-INSERT INTO public.llm_model
-    (id, name, provider, base_url, api_key_env,
-     price_input_micros, price_output_micros, fallback_order, status, remark, created_at, updated_at)
-SELECT 910000000000000080, 'Qwen/Qwen3.8-27B', '', '', '',
-       500000, 2000000, 0, 1, '默认模型：提供方与端点沿用 [llm] 配置', now(), now()
-WHERE NOT EXISTS (SELECT 1 FROM public.llm_model WHERE name = 'Qwen/Qwen3.8-27B');

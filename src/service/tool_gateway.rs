@@ -443,6 +443,7 @@ mod pg_tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "test-secret".into(),
+            allow_private_endpoint: false,
         }
     }
 

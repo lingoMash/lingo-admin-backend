@@ -35,6 +35,8 @@ pub struct StoragePolicy {
     pub public_base_url: String,
     /// 本地存储临时链接签名密钥（与令牌密钥域分离使用）
     pub url_secret: String,
+    /// 是否允许 S3 端点使用私网地址；回环、链路本地与云元数据始终拒绝
+    pub allow_private_endpoint: bool,
 }
 
 impl StoragePolicy {
@@ -50,6 +52,7 @@ impl StoragePolicy {
                 .trim_end_matches('/')
                 .to_string(),
             url_secret: config.auth.jwt_secret.clone(),
+            allow_private_endpoint: config.storage.allow_private_endpoint,
         }
     }
 
@@ -219,7 +222,7 @@ impl<'a> FileService<'a> {
             return self.build_view(&existing, &existing_storage).await;
         }
 
-        let driver = storage::build(&storage)?;
+        let driver = storage::build(&storage, self.policy.allow_private_endpoint)?;
         let key = storage::object_key(&content_hash);
         if !driver.exists(&key).await? {
             driver.put(&key, &draft.content, Some(&mime)).await?;
@@ -278,7 +281,7 @@ impl<'a> FileService<'a> {
             return Ok(());
         }
         if let Some(storage) = self.storages.find(record.storage_id).await?
-            && let Ok(driver) = storage::build(&storage)
+            && let Ok(driver) = storage::build(&storage, self.policy.allow_private_endpoint)
             && let Err(error) = driver
                 .delete(&storage::object_key(&record.content_hash))
                 .await
@@ -296,7 +299,7 @@ impl<'a> FileService<'a> {
             .await?
             .ok_or_else(|| AppError::not_found("file.not_found", "文件不存在"))?;
         let storage = self.storage_of(&record).await?;
-        let driver = storage::build(&storage)?;
+        let driver = storage::build(&storage, self.policy.allow_private_endpoint)?;
         let bytes = driver
             .read(&storage::object_key(&record.content_hash))
             .await?;
@@ -340,7 +343,7 @@ impl<'a> FileService<'a> {
         }
 
         let storage = self.storage_of(&record).await?;
-        let driver = storage::build(&storage)?;
+        let driver = storage::build(&storage, self.policy.allow_private_endpoint)?;
         let bytes = driver
             .read(&storage::object_key(&record.content_hash))
             .await?;
@@ -476,7 +479,7 @@ pub async fn signed_url(
 ) -> anyhow::Result<(String, i64)> {
     let expires_at = Utc::now().timestamp_millis() + policy.presign_ttl_seconds * 1000;
     let url = if storage.driver == "s3" {
-        let driver = storage::build(storage)?;
+        let driver = storage::build(storage, policy.allow_private_endpoint)?;
         let force_download = crate::utils::mime::inline_image_mime(mime).is_none();
         driver
             .presign_get(
@@ -1067,6 +1070,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
         let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
@@ -1108,6 +1112,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
         let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
@@ -1152,6 +1157,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
         let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
@@ -1207,6 +1213,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
         let service =
             FileService::new(&files, &storages, &GrantedTools, &AlwaysReferenced, &policy);
@@ -1261,6 +1268,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
 
         let (url, expires_at) = signed_url(&policy, &storage, 7, "hash", None)
@@ -1291,6 +1299,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
         let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);
@@ -1380,6 +1389,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         };
         let service = FileService::new(&files, &storages, &GrantedTools, &NoReferences, &policy);
         let owner = caller(7);

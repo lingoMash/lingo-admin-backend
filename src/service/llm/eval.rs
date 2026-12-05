@@ -1109,6 +1109,7 @@ async fn finance_report_baseline() {
         presign_ttl_seconds: 900,
         public_base_url: String::new(),
         url_secret: "finance-eval".to_string(),
+        allow_private_endpoint: false,
     });
     let audit = Arc::new(AuditService::new(system));
     let invoker: Arc<dyn crate::service::llm::tool_bridge::ToolInvoker> = Arc::new(

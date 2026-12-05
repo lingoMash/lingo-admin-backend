@@ -1230,6 +1230,26 @@ mod tests {
         assert_eq!(exposed[0].name, "system.reset");
     }
 
+    #[tokio::test]
+    async fn super_cannot_execute_high_risk_when_policy_disabled() {
+        let tools = vec![tool("user.delete", "both", false)];
+        let invoker = Arc::new(StubInvoker::default());
+        let bridge = bridge(
+            Vec::new(),
+            tools,
+            invoker.clone(),
+            true,
+            ToolLimits::default(),
+        );
+
+        let results = bridge.execute(&[call("user.delete", json!({}))]).await;
+        assert!(results[0].output.contains("工具不可用"));
+        assert!(
+            invoker.calls().is_empty(),
+            "高危开关关闭时超管会话也不得执行删除"
+        );
+    }
+
     fn progressive_bridge(
         authorized: Vec<Tool>,
         invoker: Arc<dyn ToolInvoker>,

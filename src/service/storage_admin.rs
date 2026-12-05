@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use crate::config::MAX_UPLOAD_MB;
 use crate::domain::{Storage, StorageInput, StorageRepository, StorageSetting, ToolRepository};
 use crate::error::AppError;
-use crate::infra::storage;
+use crate::infra::{outbound, storage};
 use crate::service::access::{CallerContext, ensure_tool};
 use crate::service::file::StoragePolicy;
 use crate::utils::time::unix_millis;
@@ -221,7 +221,7 @@ impl<'a> StorageService<'a> {
             .find(id)
             .await?
             .ok_or_else(|| AppError::not_found("storage.not_found", "存储连接不存在"))?;
-        let driver = storage::build(&storage)?;
+        let driver = storage::build(&storage, self.policy.allow_private_endpoint)?;
         driver.health().await.map_err(|error| {
             AppError::bad_request("common.invalid_param", format!("连接测试失败: {error}"))
         })
@@ -349,12 +349,10 @@ impl<'a> StorageService<'a> {
         common: &NormalizedCommon,
     ) -> Result<StorageInput, AppError> {
         let endpoint = required(draft.endpoint.as_deref(), "对象存储端点")?;
-        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-            return Err(AppError::bad_request(
-                "storage.endpoint_invalid",
-                "对象存储端点必须以 http:// 或 https:// 开头",
-            ));
-        }
+        // 统一出站校验：协议、userinfo、回环、链路本地与云元数据地址在此拒绝；
+        // 私网地址仅在显式开启内网端点时放行。
+        outbound::validate_endpoint(&endpoint, self.policy.allow_private_endpoint)
+            .map_err(|message| AppError::bad_request("storage.endpoint_invalid", message))?;
         let bucket = required(draft.bucket.as_deref(), "存储桶名称")?;
         let access_key = required(draft.access_key.as_deref(), "AccessKey")?;
         if common.secret_key.is_none() && existing.is_none() {
@@ -520,6 +518,7 @@ mod tests {
             presign_ttl_seconds: 900,
             public_base_url: String::new(),
             url_secret: "secret".into(),
+            allow_private_endpoint: false,
         }
     }
 
@@ -561,7 +560,7 @@ mod tests {
         let mut value = draft("s3");
         assert!(service.normalize(&value, None).is_err());
 
-        value.endpoint = Some("http://127.0.0.1:9000".into());
+        value.endpoint = Some("https://s3.example.com".into());
         value.bucket = Some("lingo".into());
         value.access_key = Some("ak".into());
         value.secret_key = Some("sk".into());
@@ -571,6 +570,22 @@ mod tests {
 
         value.endpoint = Some("ftp://127.0.0.1".into());
         assert!(service.normalize(&value, None).is_err());
+
+        value.endpoint = Some("http://127.0.0.1:9000".into());
+        assert!(
+            service.normalize(&value, None).is_err(),
+            "回环地址必须始终拒绝"
+        );
+        value.endpoint = Some("http://169.254.169.254".into());
+        assert!(
+            service.normalize(&value, None).is_err(),
+            "云元数据地址必须始终拒绝"
+        );
+        value.endpoint = Some("https://user:pass@s3.example.com".into());
+        assert!(
+            service.normalize(&value, None).is_err(),
+            "带 userinfo 的端点必须拒绝"
+        );
     }
 
     fn super_caller() -> CallerContext {
@@ -615,7 +630,7 @@ mod tests {
             name: "旧连接".into(),
             driver: "s3".into(),
             root_path: None,
-            endpoint: Some("http://127.0.0.1:9000".into()),
+            endpoint: Some("https://s3.example.com".into()),
             region: Some("us-east-1".into()),
             bucket: Some("lingo".into()),
             access_key: Some("ak".into()),
@@ -627,7 +642,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let mut value = draft("s3");
-        value.endpoint = Some("http://127.0.0.1:9000".into());
+        value.endpoint = Some("https://s3.example.com".into());
         value.bucket = Some("lingo".into());
         value.access_key = Some("ak".into());
         let input = service.normalize(&value, Some(&existing)).unwrap();

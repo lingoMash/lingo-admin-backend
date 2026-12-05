@@ -433,6 +433,11 @@ pub struct StorageConfig {
     pub presign_ttl_seconds: i64,
     /// 本地存储预签名链接的外部基地址；留空时返回相对路径
     pub public_base_url: String,
+    /// 是否允许 S3 端点使用私网地址（内网 MinIO 等）
+    ///
+    /// 回环、链路本地与云元数据地址始终拒绝，不受该项影响。
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
 }
 
 /// 雪花 id 节点配置。

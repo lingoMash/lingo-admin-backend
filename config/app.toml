@@ -110,6 +110,9 @@ max_upload_mb = 10
 presign_ttl_seconds = 900
 # 本地文件预签名链接的外部基地址；留空返回相对路径
 public_base_url = "http://127.0.0.1:8080"
+# 是否允许 S3 端点使用私网地址（内网 MinIO 等）；默认关闭
+# 回环、链路本地、云元数据与未指定地址始终拒绝，不受该项影响
+allow_private_endpoint = false
 
 [llm]
 # 是否启用模型调用；启动脚本已全量编译 llm-genai，此处只控制运行期开关

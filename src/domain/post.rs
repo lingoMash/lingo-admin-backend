@@ -48,7 +48,7 @@ pub trait PostRepository: Send + Sync {
     /// 岗位名称是否已存在。
     async fn name_exists(&self, name: &str, exclude_id: Option<i64>) -> anyhow::Result<bool>;
 
-    /// 岗位下用户数（含已删除账号），删除前校验。
+    /// 岗位下未删除用户数，删除前校验。
     async fn count_users(&self, id: i64) -> anyhow::Result<i64>;
 
     /// 创建岗位。

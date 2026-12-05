@@ -137,6 +137,18 @@ pub(crate) async fn init_test_database(pool: &PgPool) -> anyhow::Result<()> {
              WHERE table_schema = 'public'
                AND table_name = 'sys_user'
                AND column_name = 'must_change_password'
+         )
+         OR NOT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'sys_role'
+               AND column_name = 'owner_dept_id'
+         )
+         OR NOT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'sys_role'
+               AND column_name = 'visibility_scope'
          )",
     )
     .fetch_one(pool)

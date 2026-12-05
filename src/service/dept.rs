@@ -132,16 +132,25 @@ impl<'a> DeptService<'a> {
             .ok_or_else(|| AppError::not_found("dept.not_found", "部门不存在"))
     }
 
-    /// 删除部门，存在下级节点或用户时拒绝。
+    /// 删除部门，存在下级节点或未删除用户时拒绝。
     pub async fn delete(&self, caller: &CallerContext, id: i64) -> Result<(), AppError> {
         ensure_tool(caller, self.tools, "dept.delete").await?;
-        if self.depts.find(id).await?.is_none() {
-            return Err(AppError::not_found("dept.not_found", "部门不存在"));
-        }
+        let existing = self
+            .depts
+            .find(id)
+            .await?
+            .ok_or_else(|| AppError::not_found("dept.not_found", "部门不存在"))?;
         if !caller.is_super && !in_dept_subtree(caller, id) {
             return Err(AppError::forbidden(
                 "dept.forbidden_delete",
                 "无权删除该部门",
+            ));
+        }
+        // 主根部门是系统默认归属锚点，删除会使默认归属与角色归属失去落点
+        if existing.pid.is_none() && self.depts.root_id().await? == Some(id) {
+            return Err(AppError::bad_request(
+                "dept.root_forbidden",
+                "根部门不允许删除",
             ));
         }
         if self.depts.count_children(id).await? > 0 {
@@ -153,7 +162,7 @@ impl<'a> DeptService<'a> {
         if self.depts.count_users(id).await? > 0 {
             return Err(AppError::bad_request(
                 "dept.has_users",
-                "该部门下仍有用户（含已删除账号），请先调整用户归属",
+                "该部门下仍有用户，请先调整用户归属",
             ));
         }
         if !self.depts.delete(id).await? {
@@ -166,7 +175,7 @@ impl<'a> DeptService<'a> {
             if self.depts.count_users(id).await? > 0 {
                 return Err(AppError::bad_request(
                     "dept.has_users",
-                    "该部门下仍有用户（含已删除账号），请先调整用户归属",
+                    "该部门下仍有用户，请先调整用户归属",
                 ));
             }
             return Err(AppError::not_found("dept.not_found", "部门不存在"));
