@@ -21,6 +21,17 @@ A Rust / axum admin backend with authentication, RBAC, data permissions, tool re
 - PostgreSQL 16 (the first initialization requires the pgvector extension)
 - Optional: Redis (cache backend), NATS (message bus)
 
+## Full-stack demo (backend + PC)
+
+To try the whole stack without installing Rust, Node, or PostgreSQL, run the demo compose in [`deploy/demo`](deploy/demo):
+
+```bash
+cd deploy/demo
+docker compose up -d --build
+```
+
+Open <http://localhost:9980>. The demo creates two roles and two knowledge spaces that cannot see each other, and does not require a model key. See [`deploy/demo/README.md`](deploy/demo/README.md) for demo accounts, reset commands, and the optional AI chat setup.
+
 ## Minimal Quickstart
 
 Unless stated otherwise, run the commands below from the root of this repository. They assume Linux or macOS with bash. On Windows PowerShell, replace `cp` with `Copy-Item`; the `psql` and `cargo` commands stay the same.
@@ -63,17 +74,6 @@ cargo run --features nats-bus,llm-genai
 The server listens on `0.0.0.0:8080` by default. The health check is `GET /api/health`, which probes the cache and database and returns 503 when the database is unavailable. For containers, run `docker compose up -d --build`; see “Docker Compose” below.
 
 At startup the application only verifies that the required tables and key snapshot columns exist; it does not create tables or write seeds. Missing tables or schema drift fail fast with a repair hint. The initialization snapshot no longer embeds any fixed password. On first startup the initial `admin` password comes from the `INITIAL_ADMIN_PASSWORD` environment variable; when unset, a random password is generated and printed once to the startup log. The first login is still forced to the password change page. Existing databases that still use the legacy default password can set `admin.password_hash` to the placeholder `!initial-password` and restart to trigger re-initialization. New users and users whose password was reset must also change it first. Redis and NATS are optional. A missing LLM or embedding API key degrades at call time or returns an error, without blocking the minimal startup.
-
-## Full-stack demo (backend + PC)
-
-To try the whole stack without installing Rust, Node, or PostgreSQL, run the demo compose in [`deploy/demo`](deploy/demo):
-
-```bash
-cd deploy/demo
-docker compose up -d --build
-```
-
-Open <http://localhost:9980>. The demo creates two roles and two knowledge spaces that cannot see each other, and does not require a model key. See [`deploy/demo/README.md`](deploy/demo/README.md) for demo accounts, reset commands, and the optional AI chat setup.
 
 ## Screenshots
 

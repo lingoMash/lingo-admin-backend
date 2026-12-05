@@ -21,6 +21,17 @@ Rust / axum 后台管理基座：认证、RBAC、数据权限、工具注册、�
 - PostgreSQL 16（首次初始化需要 pgvector 扩展）
 - 可选：Redis（缓存后端）、NATS（消息总线）
 
+## 全栈演示（后端 + PC）
+
+不想安装 Rust、Node 与 PostgreSQL 时，可直接运行 [`deploy/demo`](deploy/demo) 的演示 compose：
+
+```bash
+cd deploy/demo
+docker compose up -d --build
+```
+
+打开 <http://localhost:9980>。演示内置两个互相看不到对方知识空间的岗位，且不依赖模型 Key；演示账号、重置命令与可选的 AI 对话配置见 [`deploy/demo/README.md`](deploy/demo/README.md)。
+
 ## 最小 Quickstart
 
 以下命令除特别说明外均在本仓根目录执行，默认使用 Linux / macOS 的 bash。Windows PowerShell 只需把 `cp` 换成 `Copy-Item`，其余 `psql` 与 `cargo` 命令相同。
@@ -61,17 +72,6 @@ cargo run --features nats-bus,llm-genai
 默认监听 `0.0.0.0:8080`，健康检查 `GET /api/health`（含缓存与数据库探活，数据库不可用返回 503）。使用容器时可直接 `docker compose up -d --build`，见下文「Docker Compose」。
 
 启动时只校验必需表与快照关键列是否存在，不执行建表或种子写入；缺表或结构不一致会直接失败并提示修复命令。初始化快照不再内置任何固定口令：初始管理员 `admin` 的口令在首次启动时由 `INITIAL_ADMIN_PASSWORD` 环境变量设置，未设置则随机生成并在启动日志中打印一次；首次登录会被强制跳转到改密页。存量库若仍在使用历史默认口令，可将 `admin` 的 `password_hash` 置为占位值 `!initial-password` 后重启，由启动流程重新初始化。新用户与管理员重置密码后的用户同样需要先修改初始密码。Redis 与 NATS 均为可选依赖；LLM 或嵌入 API Key 缺失时会在调用阶段降级或返回错误，不影响最小启动。
-
-## 全栈演示（后端 + PC）
-
-不想安装 Rust、Node 与 PostgreSQL 时，可直接运行 [`deploy/demo`](deploy/demo) 的演示 compose：
-
-```bash
-cd deploy/demo
-docker compose up -d --build
-```
-
-打开 <http://localhost:9980>。演示内置两个互相看不到对方知识空间的岗位，且不依赖模型 Key；演示账号、重置命令与可选的 AI 对话配置见 [`deploy/demo/README.md`](deploy/demo/README.md)。
 
 ## 截屏
 
