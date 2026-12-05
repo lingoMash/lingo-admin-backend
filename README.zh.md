@@ -92,9 +92,10 @@ docker compose up -d --build
 | 查看结果 | `cargo run --bin lingo-admin-migrate -- --status` |
 | CI / 启动前检查 | `cargo run --bin lingo-admin-migrate -- --check`（结构不符以非零码退出） |
 
-- 启动阶段只校验快照必需列是否存在（清单见 `sql/schema_check.sql`），不执行任何 DDL。
+- 启动阶段只校验快照必需列是否存在且类型一致（清单见 `sql/schema_check.sql`），不执行任何 DDL。
+- 存量库对齐 SQL 按 `YYYYMMDD_描述.sql` 留存于 `sql/upgrade/`，仅人工执行，不接入启动流程。
 - 旧库残留的 `_sqlx_migrations` 表已不再被读取，可用 `cargo run --bin lingo-admin-migrate -- --drop-legacy-records` 清理。
-- 结构变更须同步更新 `sql/lingomesh_init.sql` 与 `sql/schema_check.sql`；已部署实例升级前必须备份并人工执行对齐 SQL。
+- 结构变更须同步更新 `sql/lingomesh_init.sql`、`sql/schema_check.sql` 与 `sql/upgrade/` 对齐脚本；已部署实例升级前必须备份。
 - `--baseline` 仅用于当前迁移目录缺失了数据库已记录版本时的人工接管，正常升级不需要。
 
 ## OpenAPI 契约

@@ -94,9 +94,10 @@ Open <http://localhost:9980>. The demo creates two roles and two knowledge space
 | Result | `cargo run --bin lingo-admin-migrate -- --status` |
 | CI / pre-start check | `cargo run --bin lingo-admin-migrate -- --check` (non-zero exit when the schema differs) |
 
-- Startup only verifies that the columns required by the snapshot exist (list in `sql/schema_check.sql`); it never runs DDL.
+- Startup only verifies that the required columns exist with matching types (list in `sql/schema_check.sql`); it never runs DDL.
+- Alignment SQL for existing databases is kept in `sql/upgrade/` as `YYYYMMDD_description.sql`; it is run manually and never wired into startup.
 - The legacy `_sqlx_migrations` table is no longer read; remove it with `cargo run --bin lingo-admin-migrate -- --drop-legacy-records`.
-- Schema changes must update both `sql/lingomesh_init.sql` and `sql/schema_check.sql`; upgrading a deployed instance requires a backup and manual alignment SQL.
+- Schema changes must update `sql/lingomesh_init.sql`, `sql/schema_check.sql`, and the alignment script under `sql/upgrade/`; back up before upgrading a deployed instance.
 - `--baseline` is only for manually adopting an existing database whose recorded versions are missing from the current migration directory; normal upgrades do not need it.
 
 ## OpenAPI contract

@@ -137,3 +137,34 @@ async fn startup_guard_rejects_stale_snapshot_columns() {
 
     drop_database(&url, pool).await;
 }
+
+#[tokio::test]
+async fn startup_guard_rejects_column_type_drift() {
+    let Some((url, pool)) = temp_database("type").await else {
+        return;
+    };
+    crate::infra::db::init_test_database(&pool)
+        .await
+        .expect("导入初始化快照");
+
+    // 模拟类型漂移：灰度比例由 smallint 扩成 integer。
+    sqlx::raw_sql("ALTER TABLE public.sys_prompt ALTER COLUMN release_percent TYPE integer;")
+        .execute(&pool)
+        .await
+        .expect("构造类型漂移");
+
+    let error = crate::migrations::ensure_current(&pool)
+        .await
+        .expect_err("类型漂移应被启动校验拒绝");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("sys_prompt.release_percent"),
+        "错误信息应指出类型漂移列: {message}"
+    );
+    assert!(
+        message.contains("int4"),
+        "错误信息应包含实际类型: {message}"
+    );
+
+    drop_database(&url, pool).await;
+}
