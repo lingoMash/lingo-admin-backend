@@ -21,7 +21,7 @@ psql "postgres://<user>:<password>@localhost:5432/lingo_admin" -f sql/lingomesh_
 cp .env.example .env
 # 设置 DATABASE_URL、JWT_SECRET、SM2_PRIVATE_KEY（cargo run --bin sm2-keygen）
 
-# 4. 版本化迁移
+# 4. 快照结构校验
 cargo run --bin lingo-admin-migrate
 
 # 5. 启动
@@ -68,7 +68,7 @@ cargo run --bin openapi-export
 - 修复缺陷附复现步骤；涉及权限、数据范围、工具网关、加密或数据库迁移时说明安全影响。
 - 不提交密钥、真实客户数据、内部地址或未公开的模型端点。
 - 新增依赖说明用途与许可证，禁止引入 GPL / AGPL 依赖。
-- 数据库迁移只向前，新增模块同时更新 `migrations/` 与 `sql/lingomesh_init.sql`。
+- 不维护版本化迁移：结构变更同时更新 `sql/lingomesh_init.sql` 与 `sql/schema_check.sql`，已部署实例升级前必须备份。
 
 ## 许可
 

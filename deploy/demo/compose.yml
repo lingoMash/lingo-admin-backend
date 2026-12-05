@@ -32,7 +32,7 @@ services:
       timeout: 3s
       retries: 30
 
-  # 一次性迁移：数据库健康后执行版本化迁移，成功后 app 才启动
+  # 一次性预检：数据库健康后校验结构与快照一致，通过后 app 才启动
   migrate:
     build:
       context: ../..

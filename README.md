@@ -48,7 +48,7 @@ cargo run --bin sm2-keygen
 
 Write the printed `SM2_PRIVATE_KEY` into `.env` in this repository, and the matching `VITE_CRYPTO_PUBLIC_KEY` into `.env` in the `lingo-admin-pc` repository. The two values must be paired, and the real private key must never be committed. `crypto.enabled=true` by default; a missing private key prevents startup.
 
-5. Run the versioned migrations (required for both fresh and existing databases):
+5. Verify the schema against the init snapshot (required for both fresh and existing databases):
 
 ```bash
 cargo run --bin lingo-admin-migrate
@@ -83,21 +83,20 @@ Open <http://localhost:9980>. The demo creates two roles and two knowledge space
 
 ![Tool registry](docs/screenshots/tools.png)
 
-## Versioned migrations
+## Init snapshot and schema check
 
-`sql/lingomesh_init.sql` is only for a fresh empty database. Existing databases upgrade through `migrations/`; never re-import the snapshot.
+`sql/lingomesh_init.sql` is the single source of the schema: import it into a fresh database; for existing databases, align the structure with the snapshot manually and confirm it with the read-only check. The repository no longer keeps versioned migration files.
 
 | Scenario | Action |
 | --- | --- |
-| Fresh install | Import `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` |
-| Existing database | Back up → replace the binary → `cargo run --bin lingo-admin-migrate` → start |
-| Status | `cargo run --bin lingo-admin-migrate -- --status` |
-| CI / pre-start check | `cargo run --bin lingo-admin-migrate -- --check` (non-zero exit when behind) |
-| First adoption of an old database | Run the migration directly; history below the baseline version is adopted automatically |
+| Fresh install | Import `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` to verify |
+| Existing database | Back up → replace the binary → align the structure with the new snapshot → `cargo run --bin lingo-admin-migrate` → start |
+| Result | `cargo run --bin lingo-admin-migrate -- --status` |
+| CI / pre-start check | `cargo run --bin lingo-admin-migrate -- --check` (non-zero exit when the schema differs) |
 
-- Startup verifies that migrations are up to date; pending versions fail fast so code cannot start before the schema.
-- Migrations only move forward and cannot be downgraded automatically. Back up before upgrading; roll back by restoring the backup.
-- Published migration files must never be edited (sqlx verifies checksums). New modules require a new migration and a matching update to `lingomesh_init.sql` for fresh installs.
+- Startup only verifies that the columns required by the snapshot exist (list in `sql/schema_check.sql`); it never runs DDL.
+- The legacy `_sqlx_migrations` table is no longer read; remove it with `cargo run --bin lingo-admin-migrate -- --drop-legacy-records`.
+- Schema changes must update both `sql/lingomesh_init.sql` and `sql/schema_check.sql`; upgrading a deployed instance requires a backup and manual alignment SQL.
 - `--baseline` is only for manually adopting an existing database whose recorded versions are missing from the current migration directory; normal upgrades do not need it.
 
 ## OpenAPI contract
@@ -125,13 +124,13 @@ sudo chown -R 10001:10001 data logs   # the container runs as uid 10001
 docker compose up -d --build
 ```
 
-- The stack uses `pgvector/pgvector:pg16`. The data volume imports `sql/lingomesh_init.sql` on first creation; the one-shot `migrate` service runs versioned migrations, and `app` starts only after it succeeds.
+- The stack uses `pgvector/pgvector:pg16`. The data volume imports `sql/lingomesh_init.sql` on first creation; the one-shot `migrate` service then runs the snapshot schema check, and `app` starts only after it succeeds.
 - `./data`, `./logs`, and the `pgdata` volume persist files, logs, and the database. The database port is mapped to `127.0.0.1` only by default; remove that mapping for external deployments.
-- The image includes `ca-certificates`, a health check, and graceful shutdown on `SIGTERM`. It also contains `lingo-admin-migrate`, so you can run `docker compose run --rm migrate --status` to inspect migration status.
+- The image includes `ca-certificates`, a health check, and graceful shutdown on `SIGTERM`. It also contains `lingo-admin-migrate`, so you can run `docker compose run --rm migrate --status` to inspect the schema check result.
 
 ### Linux systemd
 
-For a long-running production service, write a systemd unit yourself: point `ExecStart` to `lingo-admin-backend` and `EnvironmentFile` to the backend `.env`. After upgrading the binary, run `lingo-admin-migrate` from the same directory before restarting; the service refuses to start when migrations fail.
+For a long-running production service, write a systemd unit yourself: point `ExecStart` to `lingo-admin-backend` and `EnvironmentFile` to the backend `.env`. After upgrading the binary, run `lingo-admin-migrate` from the same directory to confirm the schema matches before restarting; the service refuses to start when the schema check fails.
 
 ### Reverse proxy
 

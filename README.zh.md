@@ -46,7 +46,7 @@ cargo run --bin sm2-keygen
 ```
 
 将输出的 `SM2_PRIVATE_KEY` 写入本仓根目录的 `.env`，并将同次输出的 `VITE_CRYPTO_PUBLIC_KEY` 写入 `lingo-admin-pc` 仓根目录的 `.env`。两者必须配对，真实私钥不得提交。默认 `crypto.enabled=true`，缺少私钥会阻止启动。
-5. 执行版本化迁移（全新库与存量库都执行）：
+5. 校验初始化快照结构（全新库与存量库都执行）：
 
 ```bash
 cargo run --bin lingo-admin-migrate
@@ -81,21 +81,20 @@ docker compose up -d --build
 
 ![工具注册表](docs/screenshots/tools.png)
 
-## 版本化迁移
+## 初始化快照与结构校验
 
-`sql/lingomesh_init.sql` 只负责全新空库；存量库升级统一走 `migrations/`，禁止重新导入快照。
+`sql/lingomesh_init.sql` 是唯一 schema 来源：全新空库直接导入；存量库的结构变更按快照人工对齐后用只读校验确认。仓库不再维护版本化迁移文件。
 
 | 场景 | 操作 |
 | --- | --- |
-| 全新安装 | 导入 `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` |
-| 存量升级 | 先备份 → 替换二进制 → `cargo run --bin lingo-admin-migrate` → 启动 |
-| 查看状态 | `cargo run --bin lingo-admin-migrate -- --status` |
-| CI / 启动前检查 | `cargo run --bin lingo-admin-migrate -- --check`（未追平以非零码退出） |
-| 旧库首次接入 | 直接执行迁移；低于基线版本的历史记录会自动接管 |
+| 全新安装 | 导入 `sql/lingomesh_init.sql` → `cargo run --bin lingo-admin-migrate` 校验 |
+| 存量升级 | 先备份 → 替换二进制 → 按新快照人工对齐结构 → `cargo run --bin lingo-admin-migrate` 校验 → 启动 |
+| 查看结果 | `cargo run --bin lingo-admin-migrate -- --status` |
+| CI / 启动前检查 | `cargo run --bin lingo-admin-migrate -- --check`（结构不符以非零码退出） |
 
-- 启动阶段会校验迁移是否追平；存在待执行版本时直接失败，避免代码先于 schema 启动。
-- 迁移只向前，不支持自动降级；升级前必须备份，回滚以恢复备份为准。
-- 迁移文件一经发布不得修改（sqlx 校验 checksum）；新增模块必须新增迁移文件，并同步更新 `lingomesh_init.sql` 供全新安装使用。
+- 启动阶段只校验快照必需列是否存在（清单见 `sql/schema_check.sql`），不执行任何 DDL。
+- 旧库残留的 `_sqlx_migrations` 表已不再被读取，可用 `cargo run --bin lingo-admin-migrate -- --drop-legacy-records` 清理。
+- 结构变更须同步更新 `sql/lingomesh_init.sql` 与 `sql/schema_check.sql`；已部署实例升级前必须备份并人工执行对齐 SQL。
 - `--baseline` 仅用于当前迁移目录缺失了数据库已记录版本时的人工接管，正常升级不需要。
 
 ## OpenAPI 契约
@@ -123,13 +122,13 @@ sudo chown -R 10001:10001 data logs   # 容器以 uid 10001 运行
 docker compose up -d --build
 ```
 
-- 使用 `pgvector/pgvector:pg16`，数据卷首次创建时自动导入 `sql/lingomesh_init.sql`；`migrate` 一次性服务随后执行版本化迁移，成功后 `app` 才启动。
+- 使用 `pgvector/pgvector:pg16`，数据卷首次创建时自动导入 `sql/lingomesh_init.sql`；`migrate` 一次性服务随后执行快照结构校验，通过后 `app` 才启动。
 - `./data`、`./logs` 与 `pgdata` 卷分别持久化文件、日志与数据库；数据库端口默认只映射到 `127.0.0.1`，对外部署请删除该映射。
-- 镜像内已内置 `ca-certificates`、健康检查与 `SIGTERM` 优雅退出；同时包含 `lingo-admin-migrate`，可单独执行 `docker compose run --rm migrate --status` 查看迁移状态。
+- 镜像内已内置 `ca-certificates`、健康检查与 `SIGTERM` 优雅退出；同时包含 `lingo-admin-migrate`，可单独执行 `docker compose run --rm migrate --status` 查看结构校验结果。
 
 ### Linux systemd
 
-生产常驻建议用 systemd 自行编写单元文件：`ExecStart` 指向 `lingo-admin-backend`，`EnvironmentFile` 指向后端 `.env`。升级二进制后先执行同目录的 `lingo-admin-migrate`，再重启服务；迁移失败时服务会因版本校验不通过而拒绝启动。
+生产常驻建议用 systemd 自行编写单元文件：`ExecStart` 指向 `lingo-admin-backend`，`EnvironmentFile` 指向后端 `.env`。升级二进制后先执行同目录的 `lingo-admin-migrate` 确认结构一致，再重启服务；结构校验失败时服务会拒绝启动。
 
 ### 反向代理
 

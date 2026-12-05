@@ -1,4 +1,4 @@
-//! 迁移双路径测试：全新快照安装与旧库增量升级。
+//! 初始化快照校验测试：schema 由 `sql/lingomesh_init.sql` 单一承载。
 //!
 //! 测试库不可达时与其他集成测试一致，直接跳过。
 
@@ -19,7 +19,7 @@ async fn temp_database(label: &str) -> Option<(String, PgPool)> {
     let (_, query) = split_database_query(rest);
     let query = query.map(|query| format!("?{query}")).unwrap_or_default();
     let name = format!(
-        "lingomesh_mig_{label}_{}",
+        "lingomesh_schema_{label}_{}",
         chrono::Utc::now().timestamp_millis()
     );
 
@@ -34,7 +34,7 @@ async fn temp_database(label: &str) -> Option<(String, PgPool)> {
         .await;
     maintenance.close().await;
     if let Err(error) = created {
-        eprintln!("跳过迁移测试：临时库创建失败（{error}）");
+        eprintln!("跳过快照校验测试：临时库创建失败（{error}）");
         return None;
     }
 
@@ -77,127 +77,63 @@ fn split_database_query(value: &str) -> (&str, Option<&str>) {
     }
 }
 
-async fn run_migrations(pool: &PgPool) {
-    let mut migrator = sqlx::migrate!("./migrations");
-    // 临时库由快照创建，不存在历史迁移记录；保留宽松校验便于复用真实测试库。
-    migrator.set_ignore_missing(true);
-    migrator.run(pool).await.expect("执行迁移失败");
-}
-
-async fn column_exists(pool: &PgPool, table: &str, column: &str) -> bool {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
-        )",
-    )
-    .bind(table)
-    .bind(column)
-    .fetch_one(pool)
-    .await
-    .expect("查询列是否存在")
-}
-
 #[tokio::test]
-async fn fresh_snapshot_then_migrations_apply_all_versions() {
+async fn snapshot_passes_startup_check() {
     let Some((url, pool)) = temp_database("fresh").await else {
         return;
     };
     crate::infra::db::init_test_database(&pool)
         .await
         .expect("导入初始化快照");
-    run_migrations(&pool).await;
 
-    let versions: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM public._sqlx_migrations ORDER BY version")
-            .fetch_all(&pool)
-            .await
-            .expect("读取迁移版本");
-    let expected: Vec<i64> = sqlx::migrate!("./migrations")
-        .iter()
-        .map(|migration| migration.version)
-        .collect();
-    assert_eq!(versions, expected);
-
-    assert!(column_exists(&pool, "llm_memory", "source_ids").await);
-    assert!(column_exists(&pool, "sys_prompt", "release_percent").await);
+    crate::migrations::ensure_current(&pool)
+        .await
+        .expect("快照应通过启动校验");
 
     drop_database(&url, pool).await;
 }
 
 #[tokio::test]
-async fn startup_guard_blocks_unmigrated_database() {
-    let Some((url, pool)) = temp_database("guard").await else {
+async fn startup_guard_rejects_uninitialized_database() {
+    let Some((url, pool)) = temp_database("empty").await else {
         return;
     };
-    crate::infra::db::init_test_database(&pool)
-        .await
-        .expect("导入初始化快照");
 
     let error = crate::migrations::ensure_current(&pool)
         .await
-        .expect_err("未迁移的数据库应被启动校验拒绝");
+        .expect_err("空库应被启动校验拒绝");
+    let message = format!("{error:#}");
     assert!(
-        error.to_string().contains("迁移记录表"),
-        "错误信息应提示缺少迁移记录: {error}"
+        message.contains("llm_memory.source_ids"),
+        "错误信息应指出缺失列: {message}"
     );
-
-    run_migrations(&pool).await;
-    crate::migrations::ensure_current(&pool)
-        .await
-        .expect("迁移完成后启动校验应通过");
 
     drop_database(&url, pool).await;
 }
 
 #[tokio::test]
-async fn legacy_database_is_upgraded_by_migrations() {
-    let Some((url, pool)) = temp_database("legacy").await else {
+async fn startup_guard_rejects_stale_snapshot_columns() {
+    let Some((url, pool)) = temp_database("stale").await else {
         return;
     };
     crate::infra::db::init_test_database(&pool)
         .await
         .expect("导入初始化快照");
 
-    // 模拟旧库：删除最近增量对应的列与索引。
-    sqlx::raw_sql(
-        "DROP INDEX IF EXISTS public.idx_llm_memory_source_ids;
-         ALTER TABLE public.llm_memory DROP COLUMN IF EXISTS source_ids;
-         ALTER TABLE public.sys_prompt
-             DROP COLUMN IF EXISTS output_schema,
-             DROP COLUMN IF EXISTS tool_mode,
-             DROP COLUMN IF EXISTS release_version_no,
-             DROP COLUMN IF EXISTS release_baseline_version_no,
-             DROP COLUMN IF EXISTS release_percent;
-         ALTER TABLE public.sys_user DROP COLUMN IF EXISTS must_change_password;",
-    )
-    .execute(&pool)
-    .await
-    .expect("构造旧库结构");
+    // 模拟旧库：缺少历史结构演进引入的关键列。
+    sqlx::raw_sql("ALTER TABLE public.sys_user DROP COLUMN IF EXISTS must_change_password;")
+        .execute(&pool)
+        .await
+        .expect("构造旧库结构");
 
-    assert!(!column_exists(&pool, "llm_memory", "source_ids").await);
-    run_migrations(&pool).await;
-    assert!(column_exists(&pool, "llm_memory", "source_ids").await);
-    assert!(column_exists(&pool, "sys_prompt", "release_percent").await);
-    assert!(column_exists(&pool, "sys_user", "must_change_password").await);
-
-    let admin_must_change: bool =
-        sqlx::query_scalar("SELECT must_change_password FROM sys_user WHERE user_name = 'admin'")
-            .fetch_one(&pool)
-            .await
-            .expect("查询 admin 改密标记");
-    assert!(admin_must_change, "内置 admin 升级后应强制改密");
-
-    let index_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM pg_indexes
-            WHERE schemaname = 'public' AND indexname = 'idx_llm_memory_source_ids'
-        )",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("查询索引是否存在");
-    assert!(index_exists);
+    let error = crate::migrations::ensure_current(&pool)
+        .await
+        .expect_err("缺少快照列应被启动校验拒绝");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("sys_user.must_change_password"),
+        "错误信息应指出缺失列: {message}"
+    );
 
     drop_database(&url, pool).await;
 }

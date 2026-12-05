@@ -1,9 +1,9 @@
 --
 -- LingoMesh 空库初始化脚本（由清理后的 lingomesh_admin 快照生成）
 --
--- 用途：仅用于全新空库。脚本会先删除同名表，再重建结构与系统基线数据。
--- 存量库升级：不要重新导入本脚本；请执行 lingo-admin-migrate（见 backend/migrations/）。
--- 新增模块时：新增迁移文件供存量库升级，并同步更新本快照供全新安装使用。
+-- 用途：本脚本是唯一 schema 来源，仅用于全新空库；脚本会先删除同名表，再重建结构与系统基线数据。
+-- 存量库：不要重新导入本脚本；结构变更需按本脚本人工对齐，启动时由 lingo-admin-migrate 做只读校验。
+-- 结构变更时：同步更新本快照与必需列清单 sql/schema_check.sql，不维护版本化迁移文件。
 --
 -- 结构 / 注释 / 索引 / 约束全量保留；数据仅保留系统基线：
 -- 部门、岗位、角色及其菜单/工具授权、菜单、字典、工具、存储配置、
@@ -3310,18 +3310,39 @@ COMMENT ON COLUMN public.sys_prompt.post_id IS '绑定岗位；为空表示全�
 
 COMMENT ON COLUMN public.sys_prompt.tool_whitelist IS '工具白名单数组；为空表示不限制，空数组表示无工具';
 
--- 存量库增量补齐：输出契约（可选 JSON Schema）与工具策略
-ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS output_schema jsonb;
-ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS tool_mode character varying(16) DEFAULT 'auto'::character varying NOT NULL;
+
+--
+-- Name: COLUMN sys_prompt.output_schema; Type: COMMENT; Schema: public; Owner: -
+--
+
 COMMENT ON COLUMN public.sys_prompt.output_schema IS '最终回复需满足的 JSON Schema；为空表示不校验';
+
+
+--
+-- Name: COLUMN sys_prompt.tool_mode; Type: COMMENT; Schema: public; Owner: -
+--
+
 COMMENT ON COLUMN public.sys_prompt.tool_mode IS '工具策略：auto=按授权暴露，none=不向模型暴露工具';
 
--- 存量库增量补齐：灰度发布（目标版本 / 对照版本 / 比例）
-ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS release_version_no integer;
-ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS release_baseline_version_no integer;
-ALTER TABLE public.sys_prompt ADD COLUMN IF NOT EXISTS release_percent smallint DEFAULT 0 NOT NULL;
+
+--
+-- Name: COLUMN sys_prompt.release_version_no; Type: COMMENT; Schema: public; Owner: -
+--
+
 COMMENT ON COLUMN public.sys_prompt.release_version_no IS '灰度目标版本号；为空表示没有进行中的灰度';
+
+
+--
+-- Name: COLUMN sys_prompt.release_baseline_version_no; Type: COMMENT; Schema: public; Owner: -
+--
+
 COMMENT ON COLUMN public.sys_prompt.release_baseline_version_no IS '灰度对照组版本号；与目标版本一起生效';
+
+
+--
+-- Name: COLUMN sys_prompt.release_percent; Type: COMMENT; Schema: public; Owner: -
+--
+
 COMMENT ON COLUMN public.sys_prompt.release_percent IS '灰度比例（1–99，命中目标版本的百分比）';
 
 

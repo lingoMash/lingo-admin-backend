@@ -82,7 +82,7 @@ jobs:
 
       - run: cargo test
 
-      - name: 迁移双路径测试（全新快照 / 旧库升级）
+      - name: 快照结构校验测试
         run: cargo test migration_tests -- --nocapture
 
   coverage:
