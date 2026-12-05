@@ -1,6 +1,6 @@
 [package]
 name = "lingo-admin-backend"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # xberg 1.5.x 的最低编译要求；本地、CI 与 Docker 构建工具链不得低于该版本
 rust-version = "1.99"
