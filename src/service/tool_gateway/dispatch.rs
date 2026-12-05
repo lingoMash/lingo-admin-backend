@@ -26,7 +26,9 @@ use crate::service::finance::{
 use crate::service::knowledge_search::{KnowledgeSearchService, search_result_json};
 use crate::service::menu::MenuService;
 use crate::service::post::PostService;
-use crate::service::role::{RoleConfigDraft, RoleDraft, RoleEditDraft, RoleService};
+use crate::service::role::{
+    DEFAULT_VISIBILITY_SCOPE, RoleConfigDraft, RoleDraft, RoleEditDraft, RoleService,
+};
 use crate::service::storage_admin::{StorageService, setting_json, storage_json};
 use crate::service::tool_admin::{TOOL_TEST, ToolAdminService, tool_json, tool_page_json};
 use crate::service::user::{UserCreateDraft, UserEditDraft, UserListItem, UserService};
@@ -441,6 +443,8 @@ impl ToolGateway<'_> {
                     code: required_str(params, "code")?,
                     name: required_str(params, "name")?,
                     data_scope: opt_str(params, "dataScope")?.unwrap_or_else(|| "self".to_string()),
+                    visibility_scope: opt_str(params, "visibilityScope")?
+                        .unwrap_or_else(|| DEFAULT_VISIBILITY_SCOPE.to_string()),
                     status: opt_i16(params, "status")?.unwrap_or(1),
                     remark: opt_str(params, "remark")?,
                 };
@@ -454,6 +458,8 @@ impl ToolGateway<'_> {
                 let draft = RoleEditDraft {
                     code: required_str(params, "code")?,
                     name: required_str(params, "name")?,
+                    visibility_scope: opt_str(params, "visibilityScope")?
+                        .unwrap_or_else(|| DEFAULT_VISIBILITY_SCOPE.to_string()),
                     status: opt_i16(params, "status")?.unwrap_or(1),
                     remark: opt_str(params, "remark")?,
                 };

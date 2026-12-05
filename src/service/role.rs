@@ -13,6 +13,10 @@ pub const SUPER_ROLE_CODE: &str = "super";
 pub const BUILTIN_ROLE_CODES: [&str; 3] = ["super", "admin", "user"];
 /// 数据范围取值
 pub const DATA_SCOPES: [&str; 5] = ["all", "dept", "dept_and_children", "self", "custom"];
+/// 可见范围取值：谁能看到并选用该角色本身
+pub const VISIBILITY_SCOPES: [&str; 3] = ["all", "dept", "dept_and_children"];
+/// 新建角色的默认可见范围：本部门及以下，鼓励下级复用、避免重复建角
+pub const DEFAULT_VISIBILITY_SCOPE: &str = "dept_and_children";
 
 const CODE_MAX: usize = 32;
 const NAME_MAX: usize = 32;
@@ -27,6 +31,8 @@ pub struct RoleDraft {
     pub name: String,
     /// 数据范围取值，限于 DATA_SCOPES
     pub data_scope: String,
+    /// 可见范围取值，限于 VISIBILITY_SCOPES
+    pub visibility_scope: String,
     /// 状态：1 启用，0 停用
     pub status: i16,
     /// 备注，可为空
@@ -40,6 +46,8 @@ pub struct RoleEditDraft {
     pub code: String,
     /// 角色名称
     pub name: String,
+    /// 可见范围取值，限于 VISIBILITY_SCOPES；归属部门不可变更
+    pub visibility_scope: String,
     /// 状态：1 启用，0 停用
     pub status: i16,
     /// 备注，可为空
@@ -153,10 +161,10 @@ impl<'a> RoleService<'a> {
         }
     }
 
-    /// 调用者可见的角色集合（不越权过滤）。
+    /// 调用者可见的角色集合（不越权过滤 + 可见范围过滤）。
     pub async fn list(&self, caller: &CallerContext) -> Result<Vec<RoleView>, AppError> {
         ensure_tool(caller, self.tools, "role.list").await?;
-        visible_roles(self.roles, caller).await
+        visible_roles(self.roles, self.depts, caller).await
     }
 
     /// 按 id 查询角色详情；不可见或越权按不存在处理。
@@ -170,13 +178,13 @@ impl<'a> RoleService<'a> {
         if !caller.is_super && role.code == SUPER_ROLE_CODE {
             return Err(AppError::not_found("role.not_found", "角色不存在"));
         }
-        if !role_visible(self.roles, caller, &role).await? {
+        if !role_visible(self.roles, self.depts, caller, &role).await? {
             return Err(AppError::not_found("role.not_found", "角色不存在"));
         }
 
         let grants = self.roles.grants(id).await?;
         Ok(RoleView {
-            editable: role.code != SUPER_ROLE_CODE,
+            editable: role_editable(caller, &role),
             role,
             menu_count: grants.menu_ids.len(),
             tool_count: grants.tool_ids.len(),
@@ -196,6 +204,7 @@ impl<'a> RoleService<'a> {
         let code = draft.code.trim().to_string();
         let name = draft.name.trim().to_string();
         let data_scope = draft.data_scope.trim().to_string();
+        let visibility_scope = draft.visibility_scope.trim().to_string();
 
         if code == SUPER_ROLE_CODE && !caller.is_super {
             return Err(AppError::forbidden(
@@ -207,6 +216,13 @@ impl<'a> RoleService<'a> {
             return Err(AppError::forbidden(
                 "role.scope_exceed",
                 "不能创建数据范围超过自身的角色",
+            ));
+        }
+        // 仅超管可把角色设为全部部门可见，防止下级把本部门角色扩散到全公司
+        if !caller.is_super && visibility_scope == "all" {
+            return Err(AppError::forbidden(
+                "role.visibility_exceed",
+                "只有超级管理员可创建全部可见的角色",
             ));
         }
         if self.roles.code_exists(&code, None).await? {
@@ -247,9 +263,11 @@ impl<'a> RoleService<'a> {
                     code,
                     name,
                     data_scope,
+                    visibility_scope,
                     status: draft.status,
                     remark: normalize_optional(draft.remark.as_deref()),
                 },
+                caller.dept_id,
                 &clean_menus,
                 &clean_tools,
                 &clean_depts,
@@ -278,10 +296,20 @@ impl<'a> RoleService<'a> {
             ));
         }
         self.ensure_visible(caller, &existing).await?;
+        // 共享角色仅归属部门或超管可编辑，下级只能查看与分配
+        self.ensure_editable(caller, &existing)?;
 
         validate_role_edit(draft)?;
         let code = draft.code.trim().to_string();
         let name = draft.name.trim().to_string();
+        let visibility_scope = draft.visibility_scope.trim().to_string();
+        // 仅超管可把角色改为全部部门可见
+        if !caller.is_super && visibility_scope == "all" {
+            return Err(AppError::forbidden(
+                "role.visibility_exceed",
+                "只有超级管理员可设置全部可见的角色",
+            ));
+        }
 
         if code != existing.code {
             if BUILTIN_ROLE_CODES.contains(&existing.code.as_str()) {
@@ -334,6 +362,7 @@ impl<'a> RoleService<'a> {
             code,
             name,
             data_scope: final_scope,
+            visibility_scope,
             status: draft.status,
             remark: normalize_optional(draft.remark.as_deref()),
         };
@@ -378,6 +407,7 @@ impl<'a> RoleService<'a> {
             ));
         }
         self.ensure_visible(caller, &role).await?;
+        self.ensure_editable(caller, &role)?;
         if self.roles.count_users(id).await? > 0 {
             return Err(AppError::bad_request(
                 "role.assigned",
@@ -428,7 +458,7 @@ impl<'a> RoleService<'a> {
         let dept_tree = self.dept_tree(caller).await?;
 
         Ok(RoleGrantsView {
-            editable: !is_super_role,
+            editable: role_editable(caller, &role),
             role,
             menus: build_menu_tree(candidate.display_menus),
             menu_ids,
@@ -459,6 +489,7 @@ impl<'a> RoleService<'a> {
             ));
         }
         self.ensure_visible(caller, &role).await?;
+        self.ensure_editable(caller, &role)?;
 
         let (clean_menus, clean_tools) = self.validate_grants(caller, menu_ids, tool_ids).await?;
 
@@ -489,6 +520,7 @@ impl<'a> RoleService<'a> {
             ));
         }
         self.ensure_visible(caller, &role).await?;
+        self.ensure_editable(caller, &role)?;
 
         let data_scope = data_scope.trim();
         let clean_depts = self.validate_scope(caller, data_scope, dept_ids).await?;
@@ -504,10 +536,23 @@ impl<'a> RoleService<'a> {
         if caller.is_super {
             return Ok(());
         }
-        if role.code == SUPER_ROLE_CODE || !role_visible(self.roles, caller, role).await? {
+        if role.code == SUPER_ROLE_CODE
+            || !role_visible(self.roles, self.depts, caller, role).await?
+        {
             return Err(AppError::forbidden("role.forbidden", "无权操作该角色"));
         }
         Ok(())
+    }
+
+    /// 校验调用者可编辑该角色（归属部门或超管）；共享角色对非归属部门只读。
+    fn ensure_editable(&self, caller: &CallerContext, role: &Role) -> Result<(), AppError> {
+        if role_editable(caller, role) {
+            return Ok(());
+        }
+        Err(AppError::forbidden(
+            "role.not_owner",
+            "仅角色归属部门或超级管理员可编辑该角色",
+        ))
     }
 
     /// 授予者自身的候选授权集合。
@@ -711,9 +756,10 @@ impl<'a> RoleService<'a> {
     }
 }
 
-/// 调用者可见角色：授权集合不超过自身，且数据范围不宽于自身。
+/// 调用者可见角色：授权集合不超过自身、数据范围不宽于自身，且角色声明的可见范围覆盖调用者部门。
 pub async fn visible_roles(
     roles: &dyn RoleRepository,
+    depts: &dyn DeptRepository,
     caller: &CallerContext,
 ) -> Result<Vec<RoleView>, AppError> {
     let all = roles.list_all().await?;
@@ -723,6 +769,12 @@ pub async fn visible_roles(
         None
     } else {
         Some(caller_grant_sets(roles, caller).await?)
+    };
+    // 预计算调用者祖先集合（含自身），供「部门以下可见」判定逐角色 O(1) 使用。
+    let caller_ancestors = if caller.is_super {
+        HashSet::new()
+    } else {
+        caller_ancestor_set(depts, caller).await?
     };
     let mut views = Vec::new();
 
@@ -744,26 +796,28 @@ pub async fn visible_roles(
         let Some(caller_sets) = caller_sets.as_ref() else {
             continue;
         };
-        if !role_visible_with_grants(caller, &role, &grants, caller_sets) {
+        if !role_visible_with_grants(caller, &role, &grants, caller_sets, &caller_ancestors) {
             continue;
         }
+        let editable = role_editable(caller, &role);
         views.push(RoleView {
             role,
             menu_count: grants.menu_ids.len(),
             tool_count: grants.tool_ids.len(),
-            editable: true,
+            editable,
         });
     }
 
     Ok(views)
 }
 
-/// 用户管理可分配的角色 id：super 全量，其余为不越权且启用的角色。
+/// 用户管理可分配的角色 id：super 全量，其余为不越权、可见范围内且启用的角色。
 pub async fn assignable_role_ids(
     roles: &dyn RoleRepository,
+    depts: &dyn DeptRepository,
     caller: &CallerContext,
 ) -> Result<HashSet<i64>, AppError> {
-    let views = visible_roles(roles, caller).await?;
+    let views = visible_roles(roles, depts, caller).await?;
     Ok(views
         .into_iter()
         .filter(|view| view.role.status == 1)
@@ -807,6 +861,7 @@ async fn caller_grant_sets(
 
 async fn role_visible(
     roles: &dyn RoleRepository,
+    depts: &dyn DeptRepository,
     caller: &CallerContext,
     role: &Role,
 ) -> Result<bool, AppError> {
@@ -815,11 +870,13 @@ async fn role_visible(
     }
     let grants = roles.grants(role.id).await?;
     let caller_sets = caller_grant_sets(roles, caller).await?;
+    let caller_ancestors = caller_ancestor_set(depts, caller).await?;
     Ok(role_visible_with_grants(
         caller,
         role,
         &grants,
         &caller_sets,
+        &caller_ancestors,
     ))
 }
 
@@ -828,6 +885,7 @@ fn role_visible_with_grants(
     role: &Role,
     grants: &crate::domain::RoleGrants,
     caller_sets: &CallerGrantSets,
+    caller_ancestors: &HashSet<i64>,
 ) -> bool {
     if caller.is_super {
         return true;
@@ -848,7 +906,62 @@ fn role_visible_with_grants(
         .dept_ids
         .iter()
         .all(|id| caller_sets.depts.contains(id));
-    menu_ok && tool_ok && dept_ok
+    // 不越权过滤通过后，叠加角色声明的可见范围（AND 关系）：
+    // 可见范围放宽不会突破权限底线，收窄则让本来可见的角色对调用者隐藏。
+    menu_ok && tool_ok && dept_ok && visibility_visible(role, caller.dept_id, caller_ancestors)
+}
+
+/// 调用者是否可编辑该角色：超管可编辑除 super 外的全部角色；
+/// 非超管仅能编辑本部门创建（归属部门匹配）的角色，共享角色只读。
+fn role_editable(caller: &CallerContext, role: &Role) -> bool {
+    if caller.is_super {
+        return role.code != SUPER_ROLE_CODE;
+    }
+    caller.dept_id.is_some() && caller.dept_id == role.owner_dept_id
+}
+
+/// 角色声明的可见范围是否覆盖调用者部门。
+/// - all：任意部门可见；
+/// - dept：仅归属部门自身可见；
+/// - dept_and_children：归属部门及其子树可见（即 owner 是 caller 的祖先或自身）。
+///
+/// 调用者无部门（dept_id=None）或角色无归属（owner=None 且非 all）时不可见。
+fn visibility_visible(
+    role: &Role,
+    caller_dept_id: Option<i64>,
+    caller_ancestors: &HashSet<i64>,
+) -> bool {
+    match role.visibility_scope.as_str() {
+        "all" => true,
+        "dept" => caller_dept_id.is_some() && caller_dept_id == role.owner_dept_id,
+        "dept_and_children" => role
+            .owner_dept_id
+            .is_some_and(|owner| caller_ancestors.contains(&owner)),
+        _ => false,
+    }
+}
+
+/// 加载全量部门，构建调用者部门的祖先集合（含自身）。
+/// 用于判定「部门以下可见」角色：owner 出现在该集合中即表示调用者在 owner 子树内。
+/// 调用者无部门时返回空集（仅 all 角色可见）。
+async fn caller_ancestor_set(
+    depts: &dyn DeptRepository,
+    caller: &CallerContext,
+) -> Result<HashSet<i64>, AppError> {
+    let Some(root) = caller.dept_id else {
+        return Ok(HashSet::new());
+    };
+    let all = depts.list_all().await?;
+    let parent_of: HashMap<i64, Option<i64>> = all.iter().map(|d| (d.id, d.pid)).collect();
+    let mut ancestors = HashSet::new();
+    let mut current = Some(root);
+    while let Some(id) = current {
+        if !ancestors.insert(id) {
+            break; // 数据异常出现环时终止，避免死循环
+        }
+        current = parent_of.get(&id).copied().flatten();
+    }
+    Ok(ancestors)
 }
 
 /// 补齐全量菜单中给定节点的祖先，保证展示树的父级完整。
@@ -913,6 +1026,7 @@ pub fn validate_role(draft: &RoleDraft) -> Result<(), AppError> {
             "数据范围只能为 all / dept / dept_and_children / self / custom",
         ));
     }
+    validate_visibility_scope(&draft.visibility_scope)?;
     validate_status(draft.status)?;
     validate_remark(draft.remark.as_deref())
 }
@@ -921,8 +1035,19 @@ pub fn validate_role(draft: &RoleDraft) -> Result<(), AppError> {
 pub fn validate_role_edit(draft: &RoleEditDraft) -> Result<(), AppError> {
     validate_code(&draft.code)?;
     validate_name(&draft.name)?;
+    validate_visibility_scope(&draft.visibility_scope)?;
     validate_status(draft.status)?;
     validate_remark(draft.remark.as_deref())
+}
+
+fn validate_visibility_scope(scope: &str) -> Result<(), AppError> {
+    if !VISIBILITY_SCOPES.contains(&scope.trim()) {
+        return Err(AppError::bad_request(
+            "role.visibility_invalid",
+            "可见范围只能为 all / dept / dept_and_children",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_code(code: &str) -> Result<(), AppError> {
@@ -1005,6 +1130,7 @@ mod tests {
             code: code.into(),
             name: name.into(),
             data_scope: data_scope.into(),
+            visibility_scope: "all".into(),
             status: 1,
             remark: None,
         }
@@ -1085,11 +1211,14 @@ mod tests {
             tools: [5].into_iter().collect(),
             depts: [10, 11].into_iter().collect(),
         };
+        let caller_ancestors: HashSet<i64> = [10].into_iter().collect();
         let role = Role {
             id: 9,
             code: "ops".into(),
             name: "运营".into(),
             data_scope: "dept".into(),
+            owner_dept_id: None,
+            visibility_scope: "all".into(),
             status: 1,
             remark: None,
             created_at: chrono::Utc::now(),
@@ -1105,7 +1234,8 @@ mod tests {
             &caller,
             &role,
             &allowed,
-            &caller_sets
+            &caller_sets,
+            &caller_ancestors
         ));
 
         let menu_out_of_scope = crate::domain::RoleGrants {
@@ -1116,7 +1246,8 @@ mod tests {
             &caller,
             &role,
             &menu_out_of_scope,
-            &caller_sets
+            &caller_sets,
+            &caller_ancestors
         ));
 
         let wider_role = Role {
@@ -1127,8 +1258,159 @@ mod tests {
             &caller,
             &wider_role,
             &allowed,
-            &caller_sets
+            &caller_sets,
+            &caller_ancestors
         ));
+    }
+
+    fn role_with(owner_dept_id: Option<i64>, visibility_scope: &str) -> Role {
+        Role {
+            id: 9,
+            code: "ops".into(),
+            name: "运营".into(),
+            data_scope: "dept".into(),
+            owner_dept_id,
+            visibility_scope: visibility_scope.into(),
+            status: 1,
+            remark: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn caller_with(dept_id: Option<i64>) -> CallerContext {
+        CallerContext {
+            user_id: 1,
+            dept_id,
+            is_super: false,
+            scope: crate::domain::ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: rank_data_scope("all"),
+        }
+    }
+
+    #[test]
+    fn visibility_all_is_visible_to_any_dept() {
+        let ancestors: HashSet<i64> = [10, 11].into_iter().collect();
+        // all 角色忽略 owner，任意部门（含无部门）可见
+        assert!(visibility_visible(
+            &role_with(None, "all"),
+            Some(99),
+            &ancestors
+        ));
+        assert!(visibility_visible(
+            &role_with(Some(10), "all"),
+            Some(99),
+            &ancestors
+        ));
+        assert!(visibility_visible(
+            &role_with(None, "all"),
+            None,
+            &HashSet::new()
+        ));
+    }
+
+    #[test]
+    fn visibility_dept_only_matches_owner() {
+        let ancestors: HashSet<i64> = [10, 11].into_iter().collect();
+        let role = role_with(Some(10), "dept");
+        assert!(visibility_visible(&role, Some(10), &ancestors));
+        // 子部门不可见本部门角色
+        assert!(!visibility_visible(&role, Some(11), &ancestors));
+        // 无 owner 的 dept 角色不可见（安全兜底）
+        assert!(!visibility_visible(
+            &role_with(None, "dept"),
+            Some(10),
+            &ancestors
+        ));
+        // 无部门调用者不可见
+        assert!(!visibility_visible(&role, None, &HashSet::new()));
+    }
+
+    #[test]
+    fn visibility_dept_and_children_covers_subtree() {
+        // 部门树：1 -> 10 -> 11；调用者在 11，祖先集合含自身与全部祖先 {1, 10, 11}
+        let ancestors: HashSet<i64> = [1, 10, 11].into_iter().collect();
+        // owner 是祖先或自身 → 可见
+        assert!(visibility_visible(
+            &role_with(Some(1), "dept_and_children"),
+            Some(11),
+            &ancestors
+        ));
+        assert!(visibility_visible(
+            &role_with(Some(10), "dept_and_children"),
+            Some(11),
+            &ancestors
+        ));
+        assert!(visibility_visible(
+            &role_with(Some(11), "dept_and_children"),
+            Some(11),
+            &ancestors
+        ));
+        // owner 是平级 / 不在祖先链 → 不可见
+        assert!(!visibility_visible(
+            &role_with(Some(12), "dept_and_children"),
+            Some(11),
+            &ancestors
+        ));
+        // 上级调用者不能看到下级创建的部门以下角色
+        let caller_at_10: HashSet<i64> = [1, 10].into_iter().collect();
+        assert!(!visibility_visible(
+            &role_with(Some(11), "dept_and_children"),
+            Some(10),
+            &caller_at_10
+        ));
+        // 无 owner 不可见
+        assert!(!visibility_visible(
+            &role_with(None, "dept_and_children"),
+            Some(11),
+            &ancestors
+        ));
+    }
+
+    #[test]
+    fn visibility_unknown_scope_is_invisible() {
+        let ancestors: HashSet<i64> = [10].into_iter().collect();
+        assert!(!visibility_visible(
+            &role_with(Some(10), "bogus"),
+            Some(10),
+            &ancestors
+        ));
+    }
+
+    #[test]
+    fn role_editable_rules() {
+        let owned = role_with(Some(10), "dept_and_children");
+        let other_dept = role_with(Some(20), "dept_and_children");
+        // 非 super：仅归属部门匹配可编辑，共享角色只读
+        assert!(role_editable(&caller_with(Some(10)), &owned));
+        assert!(!role_editable(&caller_with(Some(10)), &other_dept));
+        assert!(!role_editable(&caller_with(None), &owned));
+        // super：可编辑除 super 外的全部角色
+        let super_caller = CallerContext {
+            is_super: true,
+            ..caller_with(None)
+        };
+        assert!(role_editable(&super_caller, &owned));
+        let super_role = Role {
+            code: SUPER_ROLE_CODE.into(),
+            ..owned
+        };
+        assert!(!role_editable(&super_caller, &super_role));
+    }
+
+    #[test]
+    fn validate_visibility_scope_accepts_known_rejects_unknown() {
+        for scope in VISIBILITY_SCOPES {
+            assert!(
+                validate_visibility_scope(scope).is_ok(),
+                "{scope} should be valid"
+            );
+        }
+        // 允许两端空白（trim 后判定）
+        assert!(validate_visibility_scope(" all ").is_ok());
+        assert!(validate_visibility_scope("everything").is_err());
+        assert!(validate_visibility_scope("").is_err());
     }
 }
 

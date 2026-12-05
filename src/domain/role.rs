@@ -16,6 +16,10 @@ pub struct Role {
     pub name: String,
     /// all | dept | dept_and_children | self | custom
     pub data_scope: String,
+    /// 归属部门 id（创建者部门），可见范围判定锚点；None 表示全局角色
+    pub owner_dept_id: Option<i64>,
+    /// all | dept | dept_and_children：谁能看到并选用该角色本身
+    pub visibility_scope: String,
     /// 1 启用 / 0 停用
     pub status: i16,
     /// 备注
@@ -35,6 +39,8 @@ pub struct RoleInput {
     pub name: String,
     /// all | dept | dept_and_children | self | custom
     pub data_scope: String,
+    /// all | dept | dept_and_children：谁能看到并选用该角色本身
+    pub visibility_scope: String,
     /// 1 启用 / 0 停用
     pub status: i16,
     /// 备注
@@ -87,9 +93,11 @@ pub trait RoleRepository: Send + Sync {
     async fn code_exists(&self, code: &str, exclude_id: Option<i64>) -> anyhow::Result<bool>;
 
     /// 创建角色并写入菜单 / 工具授权与自定义部门（同一事务）。
+    /// `owner_dept_id` 为角色归属部门（创建者部门），是可见范围判定锚点。
     async fn create_with_config(
         &self,
         input: &RoleInput,
+        owner_dept_id: Option<i64>,
         menu_ids: &[i64],
         tool_ids: &[i64],
         dept_ids: &[i64],

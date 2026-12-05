@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::service::role::{
-    MenuGrantNode, RoleConfigDraft, RoleConfigOptions, RoleDraft, RoleEditDraft, RoleGrantsView,
-    RoleService,
+    DEFAULT_VISIBILITY_SCOPE, MenuGrantNode, RoleConfigDraft, RoleConfigOptions, RoleDraft,
+    RoleEditDraft, RoleGrantsView, RoleService,
 };
 use crate::service::view;
 use crate::state::AppState;
@@ -23,6 +23,8 @@ pub struct RoleCreateRequest {
     name: String,
     #[serde(default = "default_data_scope")]
     data_scope: String,
+    #[serde(default = "default_visibility_scope")]
+    visibility_scope: String,
     #[serde(default = "default_status")]
     status: i16,
     #[serde(default)]
@@ -42,6 +44,7 @@ impl RoleCreateRequest {
                 code: self.code,
                 name: self.name,
                 data_scope: self.data_scope,
+                visibility_scope: self.visibility_scope,
                 status: self.status,
                 remark: self.remark,
             },
@@ -67,6 +70,8 @@ pub struct RoleUpdateRequest {
     remark: Option<String>,
     #[serde(default)]
     data_scope: Option<String>,
+    #[serde(default = "default_visibility_scope")]
+    visibility_scope: String,
     #[serde(default, deserialize_with = "id_json::deserialize_opt_ids")]
     menu_ids: Option<Vec<i64>>,
     #[serde(default, deserialize_with = "id_json::deserialize_opt_ids")]
@@ -81,6 +86,7 @@ impl RoleUpdateRequest {
             RoleEditDraft {
                 code: self.code,
                 name: self.name,
+                visibility_scope: self.visibility_scope,
                 status: self.status,
                 remark: self.remark,
             },
@@ -119,6 +125,10 @@ fn default_status() -> i16 {
 
 fn default_data_scope() -> String {
     "self".to_string()
+}
+
+fn default_visibility_scope() -> String {
+    DEFAULT_VISIBILITY_SCOPE.to_string()
 }
 
 /// 角色列表：GET /api/v1/system/roles

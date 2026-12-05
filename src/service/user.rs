@@ -507,7 +507,7 @@ impl<'a> UserService<'a> {
         if target_roles.is_empty() {
             return Ok(());
         }
-        let assignable = assignable_role_ids(self.roles, caller).await?;
+        let assignable = assignable_role_ids(self.roles, self.depts, caller).await?;
         if target_roles
             .iter()
             .any(|role| !assignable.contains(&role.id))
@@ -552,7 +552,7 @@ impl<'a> UserService<'a> {
         if role_ids.is_empty() {
             return Ok(());
         }
-        let assignable = assignable_role_ids(self.roles, caller).await?;
+        let assignable = assignable_role_ids(self.roles, self.depts, caller).await?;
         if role_ids.iter().any(|id| !assignable.contains(id)) {
             return Err(AppError::forbidden(
                 "user.roles_unassignable",

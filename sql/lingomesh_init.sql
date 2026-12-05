@@ -3446,11 +3446,14 @@ CREATE TABLE public.sys_role (
     code text NOT NULL,
     name text NOT NULL,
     data_scope text DEFAULT 'self'::text NOT NULL,
+    owner_dept_id bigint,
+    visibility_scope text DEFAULT 'all'::text NOT NULL,
     status smallint DEFAULT 1 NOT NULL,
     remark text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT sys_role_data_scope_check CHECK ((data_scope = ANY (ARRAY['all'::text, 'dept'::text, 'dept_and_children'::text, 'self'::text, 'custom'::text])))
+    CONSTRAINT sys_role_data_scope_check CHECK ((data_scope = ANY (ARRAY['all'::text, 'dept'::text, 'dept_and_children'::text, 'self'::text, 'custom'::text]))),
+    CONSTRAINT sys_role_visibility_scope_check CHECK ((visibility_scope = ANY (ARRAY['all'::text, 'dept'::text, 'dept_and_children'::text])))
 );
 
 
@@ -3487,6 +3490,20 @@ COMMENT ON COLUMN public.sys_role.name IS '角色名称';
 --
 
 COMMENT ON COLUMN public.sys_role.data_scope IS '数据范围：all 全部 / dept 本部门 / dept_and_children 本部门及以下 / self 本人 / custom 自定义部门';
+
+
+--
+-- Name: COLUMN sys_role.owner_dept_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_role.owner_dept_id IS '角色归属部门 id（创建者部门），可见范围判定锚点；NULL 表示全局角色';
+
+
+--
+-- Name: COLUMN sys_role.visibility_scope; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sys_role.visibility_scope IS '角色可见范围：all 全部部门 / dept 本部门 / dept_and_children 本部门及以下';
 
 
 --
@@ -4546,14 +4563,14 @@ COPY public.sys_prompt_history (id, prompt_id, version_no, action, snapshot, ope
 -- Data for Name: sys_role; Type: TABLE DATA; Schema: public; Owner: -
 --
 
-COPY public.sys_role (id, code, name, data_scope, status, remark, created_at, updated_at) FROM stdin;
-234599166771593217	super	超级管理员	all	1	内置角色，拥有全部授权	2026-11-23 04:20:44.736309+00	2026-11-23 04:20:44.736309+00
-234599166771593219	user	普通用户	self	1	内置角色	2026-11-23 04:20:44.736309+00	2026-11-23 13:44:08.326173+00
-234599166771593218	admin	管理员	dept_and_children	1	\N	2026-11-23 04:20:44.736309+00	2026-11-29 07:44:41.701092+00
-903001	finance_director	财务总监	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-903002	finance_analyst	财务分析师	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-903003	sales_manager	销售经理	dept_and_children	1	财务模块：本部门及下属部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
-903004	hr_manager	人力资源经理	dept	1	财务模块：本部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
+COPY public.sys_role (id, code, name, data_scope, owner_dept_id, visibility_scope, status, remark, created_at, updated_at) FROM stdin;
+234599166771593217	super	超级管理员	all	\N	all	1	内置角色，拥有全部授权	2026-11-23 04:20:44.736309+00	2026-11-23 04:20:44.736309+00
+234599166771593219	user	普通用户	self	\N	all	1	内置角色	2026-11-23 04:20:44.736309+00	2026-11-23 13:44:08.326173+00
+234599166771593218	admin	管理员	dept_and_children	\N	all	1	\N	2026-11-23 04:20:44.736309+00	2026-11-29 07:44:41.701092+00
+903001	finance_director	财务总监	all	\N	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
+903002	finance_analyst	财务分析师	all	\N	all	1	财务模块：全公司财务数据只读	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
+903003	sales_manager	销售经理	dept_and_children	\N	all	1	财务模块：本部门及下属部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
+903004	hr_manager	人力资源经理	dept	\N	all	1	财务模块：本部门	2026-11-29 14:44:07.225093+00	2026-11-29 14:44:07.225093+00
 \.
 
 

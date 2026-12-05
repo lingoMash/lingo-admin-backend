@@ -79,6 +79,8 @@ pub fn role_json(role: &Role) -> Value {
         "code": role.code,
         "name": role.name,
         "dataScope": role.data_scope,
+        "ownerDeptId": id_json::opt_id_text(role.owner_dept_id),
+        "visibilityScope": role.visibility_scope,
         "status": role.status,
         "remark": role.remark,
         "createdAt": unix_millis(role.created_at),

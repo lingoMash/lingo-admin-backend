@@ -15,6 +15,8 @@ struct RoleRow {
     code: String,
     name: String,
     data_scope: String,
+    owner_dept_id: Option<i64>,
+    visibility_scope: String,
     status: i16,
     remark: Option<String>,
     created_at: DateTime<Utc>,
@@ -28,6 +30,8 @@ impl From<RoleRow> for Role {
             code: row.code,
             name: row.name,
             data_scope: row.data_scope,
+            owner_dept_id: row.owner_dept_id,
+            visibility_scope: row.visibility_scope,
             status: row.status,
             remark: row.remark,
             created_at: row.created_at,
@@ -53,7 +57,7 @@ struct ScopeGrantRow {
 
 macro_rules! role_columns {
     () => {
-        "r.id, r.code, r.name, r.data_scope, r.status, r.remark, r.created_at, r.updated_at"
+        "r.id, r.code, r.name, r.data_scope, r.owner_dept_id, r.visibility_scope, r.status, r.remark, r.created_at, r.updated_at"
     };
 }
 
@@ -154,6 +158,7 @@ impl RoleRepository for PgStore {
     async fn create_with_config(
         &self,
         input: &RoleInput,
+        owner_dept_id: Option<i64>,
         menu_ids: &[i64],
         tool_ids: &[i64],
         dept_ids: &[i64],
@@ -162,14 +167,16 @@ impl RoleRepository for PgStore {
         let id = self.ids.next_id()?;
 
         let row = sqlx::query_as::<_, RoleRow>(
-            "INSERT INTO sys_role (id, code, name, data_scope, status, remark)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING id, code, name, data_scope, status, remark, created_at, updated_at",
+            "INSERT INTO sys_role (id, code, name, data_scope, owner_dept_id, visibility_scope, status, remark)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id, code, name, data_scope, owner_dept_id, visibility_scope, status, remark, created_at, updated_at",
         )
         .bind(id)
         .bind(&input.code)
         .bind(&input.name)
         .bind(&input.data_scope)
+        .bind(owner_dept_id)
+        .bind(&input.visibility_scope)
         .bind(input.status)
         .bind(&input.remark)
         .fetch_one(&mut *tx)
@@ -193,14 +200,15 @@ impl RoleRepository for PgStore {
 
         let row = sqlx::query_as::<_, RoleRow>(
             "UPDATE sys_role SET
-                code = $2, name = $3, data_scope = $4, status = $5, remark = $6, updated_at = now()
+                code = $2, name = $3, data_scope = $4, visibility_scope = $5, status = $6, remark = $7, updated_at = now()
              WHERE id = $1
-             RETURNING id, code, name, data_scope, status, remark, created_at, updated_at",
+             RETURNING id, code, name, data_scope, owner_dept_id, visibility_scope, status, remark, created_at, updated_at",
         )
         .bind(id)
         .bind(&input.code)
         .bind(&input.name)
         .bind(&input.data_scope)
+        .bind(&input.visibility_scope)
         .bind(input.status)
         .bind(&input.remark)
         .fetch_optional(&mut *tx)
@@ -320,7 +328,7 @@ impl RoleRepository for PgStore {
         let row = sqlx::query_as::<_, RoleRow>(
             "UPDATE sys_role SET data_scope = $2, updated_at = now()
              WHERE id = $1
-             RETURNING id, code, name, data_scope, status, remark, created_at, updated_at",
+             RETURNING id, code, name, data_scope, owner_dept_id, visibility_scope, status, remark, created_at, updated_at",
         )
         .bind(role_id)
         .bind(data_scope)
