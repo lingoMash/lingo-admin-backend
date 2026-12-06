@@ -203,6 +203,37 @@ impl<'a> PromptService<'a> {
         Ok(())
     }
 
+    /// 回滚目标快照能否落回主表：岗位仍存在且槽位未被其它启用项占用。
+    ///
+    /// 快照里的岗位绑定会随回滚恢复；若数据库唯一索引才发现冲突，
+    /// 会被兜底成「服务内部错误」，因此在写库前先给出明确的冲突提示。
+    async fn ensure_rollback_target(
+        &self,
+        prompt_id: i64,
+        target_version_no: i32,
+    ) -> Result<(), AppError> {
+        let target = self
+            .prompts
+            .versions(prompt_id)
+            .await?
+            .into_iter()
+            .find(|version| version.version_no == target_version_no)
+            .ok_or_else(|| {
+                AppError::not_found("prompt.target_version_missing", "提示词或目标版本不存在")
+            })?;
+        let Some(post_id) = target.snapshot.post_id else {
+            return Ok(());
+        };
+        if self.posts.find(post_id).await?.is_none() {
+            return Err(AppError::bad_request(
+                "prompt.post_missing",
+                "目标版本绑定的岗位不存在",
+            ));
+        }
+        self.ensure_post_slot(Some(post_id), target.snapshot.status, Some(prompt_id))
+            .await
+    }
+
     /// 编辑：带版本号乐观锁，生成新版本。
     ///
     /// 岗位绑定与工具白名单采用补丁语义：请求未携带时保留原值，
@@ -351,6 +382,7 @@ impl<'a> PromptService<'a> {
                 "回滚目标版本号不合法",
             ));
         }
+        self.ensure_rollback_target(id, target_version_no).await?;
         self.prompts
             .rollback(id, target_version_no, Some(caller.user_id))
             .await?
@@ -478,6 +510,7 @@ impl<'a> PromptService<'a> {
         let (target, _, _) = prompt
             .active_release()
             .ok_or_else(|| AppError::bad_request("prompt.release_missing", "没有进行中的灰度"))?;
+        self.ensure_rollback_target(id, target).await?;
         self.prompts
             .rollback(id, target, Some(caller.user_id))
             .await?
@@ -501,6 +534,7 @@ impl<'a> PromptService<'a> {
         let (_, baseline, _) = prompt
             .active_release()
             .ok_or_else(|| AppError::bad_request("prompt.release_missing", "没有进行中的灰度"))?;
+        self.ensure_rollback_target(id, baseline).await?;
         self.prompts
             .rollback(id, baseline, Some(caller.user_id))
             .await?
@@ -1706,6 +1740,96 @@ mod pg_tests {
         assert_eq!(after.system, "你是测试助手");
 
         PromptRepository::delete(&store, created.id, Some(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_into_occupied_post_slot_returns_conflict() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let post_id = ids.next_id().unwrap();
+        sqlx::query(
+            "INSERT INTO sys_post (id, name, description, sort, status)
+             VALUES ($1, $2, $3, 0, 1)",
+        )
+        .bind(post_id)
+        .bind(format!("回滚冲突岗位{post_id}"))
+        .bind("测试岗位说明")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // v1：绑定岗位并启用
+        let code = format!("pg_rb_post_{post_id}");
+        let mut bound = draft(&code);
+        bound.post_id = Some(post_id);
+        bound.status = 1;
+        let created = PromptRepository::create(&store, &bound, Some(1))
+            .await
+            .unwrap();
+
+        // v2：解除岗位并停用，腾出槽位
+        let mut unbound = draft(&code);
+        unbound.post_id = None;
+        unbound.status = 0;
+        PromptRepository::update(&store, created.id, &unbound, 1, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 另一条启用提示词占用同一岗位
+        let mut holder = draft(&format!("pg_rb_holder_{post_id}"));
+        holder.post_id = Some(post_id);
+        holder.status = 1;
+        let holder = PromptRepository::create(&store, &holder, Some(1))
+            .await
+            .unwrap();
+
+        let caller = CallerContext {
+            user_id: 1,
+            dept_id: None,
+            is_super: true,
+            scope: crate::domain::ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+        let service = PromptService::new(
+            &store,
+            &store,
+            &store,
+            &store,
+            &store,
+            crate::config::LlmEvalConfig::default(),
+        );
+        let error = service
+            .rollback(&caller, created.id, 1)
+            .await
+            .expect_err("岗位槽位被占用时回滚应返回冲突");
+        match error {
+            AppError::Conflict(message) => {
+                assert!(message.contains("该岗位已绑定"), "错误信息：{message}");
+            }
+            other => panic!("期望冲突错误，实际：{other:?}"),
+        }
+        let after = PromptRepository::find(&store, created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.version_no, 2, "冲突时不得写入新版本");
+
+        PromptRepository::delete(&store, holder.id, Some(1))
+            .await
+            .unwrap();
+        PromptRepository::delete(&store, created.id, Some(1))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sys_post WHERE id = $1")
+            .bind(post_id)
+            .execute(&pool)
             .await
             .unwrap();
     }
