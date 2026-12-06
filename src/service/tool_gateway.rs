@@ -1122,21 +1122,37 @@ mod pg_tests {
         )
         .await
         .unwrap();
+        // 名称与编码都不含关键词，只有描述命中
+        let mut described_draft =
+            prompt_draft(&format!("pg_gw_search_c_{suffix}"), "描述命中提示词");
+        described_draft.description = Some(format!("{keyword} 只在描述中出现"));
+        let described = PromptRepository::create(&store, &described_draft, Some(1))
+            .await
+            .unwrap();
 
-        // 关键词命中且只返回摘要，不返回完整正文
+        // 关键词命中名称 / 编码 / 描述，且只返回摘要，不返回完整正文
         let found = gateway
             .invoke(&caller, "prompt.search", &json!({"keyword": keyword}))
             .await
             .unwrap();
-        assert_eq!(found["total"], 2);
-        assert_eq!(found["returned"], 2);
+        assert_eq!(found["total"], 3);
+        assert_eq!(found["returned"], 3);
         let items = found["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| {
-            item["name"]
-                .as_str()
-                .is_some_and(|name| name.contains(&keyword))
-        }));
+        let codes: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item["code"].as_str())
+            .collect();
+        for expected in [
+            format!("pg_gw_search_a_{suffix}"),
+            format!("pg_gw_search_b_{suffix}"),
+            format!("pg_gw_search_c_{suffix}"),
+        ] {
+            assert!(codes.contains(&expected.as_str()), "缺少命中项 {expected}");
+        }
+        assert!(
+            !codes.contains(&format!("pg_gw_search_x_{suffix}").as_str()),
+            "无关提示词不应命中"
+        );
         assert!(items[0].get("systemSummary").is_some());
         assert!(
             items[0].get("systemContent").is_none(),
@@ -1152,7 +1168,7 @@ mod pg_tests {
             )
             .await
             .unwrap();
-        assert_eq!(limited["total"], 2);
+        assert_eq!(limited["total"], 3);
         assert_eq!(limited["returned"], 1);
 
         // 状态筛选：停用一条后只返回启用项
@@ -1169,14 +1185,18 @@ mod pg_tests {
             )
             .await
             .unwrap();
-        assert_eq!(enabled["total"], 1);
-        let expected_code = format!("pg_gw_search_a_{suffix}");
-        assert_eq!(
-            enabled["items"][0]["code"].as_str(),
-            Some(expected_code.as_str())
-        );
+        assert_eq!(enabled["total"], 2);
+        let enabled_codes: Vec<&str> = enabled["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["code"].as_str())
+            .collect();
+        assert!(enabled_codes.contains(&format!("pg_gw_search_a_{suffix}").as_str()));
+        assert!(enabled_codes.contains(&format!("pg_gw_search_c_{suffix}").as_str()));
+        assert!(!enabled_codes.contains(&format!("pg_gw_search_b_{suffix}").as_str()));
 
-        for id in [first.id, second.id, other.id] {
+        for id in [first.id, second.id, other.id, described.id] {
             PromptRepository::delete(&store, id, Some(1)).await.unwrap();
         }
     }

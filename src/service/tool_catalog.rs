@@ -875,7 +875,7 @@ fn prompt_tools() -> Vec<ToolSpec> {
         with_output(
             read_tool(
                 "prompt.search",
-                "按名称 / 编码模糊搜索提示词并返回摘要（只读，供大模型定位可复用提示词）",
+                "按名称 / 编码 / 描述模糊搜索提示词并返回摘要（只读，供大模型定位可复用提示词）",
                 json!({
                     "type": "object",
                     "properties": {
@@ -896,7 +896,7 @@ fn prompt_tools() -> Vec<ToolSpec> {
         ),
         api_tool(
             "prompt.list",
-            "查询提示词清单（按名称 / 编码与状态筛选）",
+            "查询提示词清单（按名称 / 编码 / 描述与状态筛选）",
             json!({
                 "type": "object",
                 "properties": {

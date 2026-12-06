@@ -315,7 +315,7 @@ pub struct PromptDraft {
 /// 列表筛选条件。
 #[derive(Debug, Clone, Default)]
 pub struct PromptQuery {
-    /// 名称 / 编码模糊匹配
+    /// 名称 / 编码 / 描述模糊匹配
     pub keyword: Option<String>,
     /// 状态筛选
     pub status: Option<i16>,

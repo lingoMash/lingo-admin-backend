@@ -196,7 +196,10 @@ impl PromptRepository for PgStore {
             "SELECT ",
             prompt_columns!(),
             " FROM sys_prompt
-             WHERE ($1::text IS NULL OR code ILIKE '%' || $1 || '%' OR name ILIKE '%' || $1 || '%')
+             WHERE ($1::text IS NULL
+                    OR code ILIKE '%' || $1 || '%'
+                    OR name ILIKE '%' || $1 || '%'
+                    OR description ILIKE '%' || $1 || '%')
                AND ($2::smallint IS NULL OR status = $2)
              ORDER BY updated_at DESC, id DESC"
         ))
