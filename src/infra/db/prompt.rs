@@ -320,6 +320,12 @@ impl PromptRepository for PgStore {
                 custom_variables = $6, post_id = $7, tool_whitelist = $8, status = $9,
                 output_schema = $10, tool_mode = $11,
                 is_default = CASE WHEN $9 = 1 AND $7 IS NULL THEN is_default ELSE false END,
+                release_version_no = CASE WHEN $9 = 1 AND status = 1
+                    THEN release_version_no ELSE NULL END,
+                release_baseline_version_no = CASE WHEN $9 = 1 AND status = 1
+                    THEN release_baseline_version_no ELSE NULL END,
+                release_percent = CASE WHEN $9 = 1 AND status = 1
+                    THEN release_percent ELSE 0 END,
                 version_no = version_no + 1, updated_by = $12, updated_at = now()
              WHERE id = $1 AND version_no = $13
              RETURNING ",
@@ -765,6 +771,41 @@ mod pg_tests {
             .unwrap();
         assert!(disabled.active_release().is_none());
         assert_eq!(disabled.release_percent, 0);
+
+        // 通过编辑表单停用（status=0）必须与启停接口一致，同步结束灰度
+        let enabled = store
+            .set_status(created.id, 1, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(enabled.active_release().is_none(), "重新启用不得恢复旧灰度");
+        store
+            .set_release(created.id, 2, 1, 20, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut disabled_edit = draft(&code);
+        disabled_edit.status = 0;
+        let disabled_edit = store
+            .update(created.id, &disabled_edit, 4, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(disabled_edit.status, 0);
+        assert!(
+            disabled_edit.active_release().is_none(),
+            "编辑停用后灰度必须结束"
+        );
+        assert_eq!(disabled_edit.release_percent, 0);
+        let reenabled = store
+            .set_status(created.id, 1, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reenabled.active_release().is_none(),
+            "重新启用不得恢复已结束的灰度"
+        );
 
         store.delete(created.id, Some(1)).await.unwrap();
     }
