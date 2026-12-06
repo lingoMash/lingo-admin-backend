@@ -20,7 +20,8 @@ use crate::domain::llm::{
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
     FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
-    PostRepository, RoleRepository, StorageRepository, Tool, ToolRepository, UserRepository,
+    PostRepository, PromptRepository, RoleRepository, StorageRepository, Tool, ToolRepository,
+    UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::CallerContext;
@@ -151,6 +152,7 @@ pub struct GatewayInvoker {
     configs: Arc<dyn ConfigRepository>,
     finance: Arc<dyn FinanceRepository>,
     knowledge: Arc<dyn KnowledgeRepository>,
+    prompts: Arc<dyn PromptRepository>,
     kb_embedder: Option<Arc<dyn KbEmbedder>>,
     kb_retrieval: crate::config::RetrievalMode,
     kb_min_similarity: f64,
@@ -196,6 +198,7 @@ impl GatewayInvoker {
             configs: repos.configs.clone(),
             finance: repos.finance.clone(),
             knowledge: repos.knowledge.clone(),
+            prompts: repos.prompts.clone(),
             kb_embedder: None,
             kb_retrieval: crate::config::RetrievalMode::Hybrid,
             kb_min_similarity: 0.5,
@@ -232,6 +235,7 @@ impl ToolInvoker for GatewayInvoker {
             kb_embedder: self.kb_embedder.as_deref(),
             kb_retrieval: self.kb_retrieval,
             kb_min_similarity: self.kb_min_similarity,
+            prompts: self.prompts.as_ref(),
             cache: self.cache.as_ref(),
             storage_policy: self.storage_policy.as_ref(),
             audit: self.audit.as_ref(),

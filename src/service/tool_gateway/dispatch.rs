@@ -6,8 +6,8 @@
 use serde_json::{Value, json};
 
 use crate::domain::{
-    ConfigPageQuery, FilePageQuery, FinVoucherQuery, LoginLogQuery, OperLogQuery, ToolPageQuery,
-    ToolQuery, UserPageQuery,
+    ConfigPageQuery, FilePageQuery, FinVoucherQuery, LoginLogQuery, OperLogQuery, PromptQuery,
+    ToolPageQuery, ToolQuery, UserPageQuery,
 };
 use crate::error::AppError;
 use crate::service::access::CallerContext;
@@ -69,6 +69,7 @@ impl ToolGateway<'_> {
             "config" => self.dispatch_config(caller, name, params).await,
             "finance" => self.dispatch_finance(caller, name, params).await,
             "kb" => self.dispatch_kb(caller, name, params).await,
+            "prompt" => self.dispatch_prompt(caller, name, params).await,
             "util" => util::compute(params),
             "online" => Err(AppError::bad_request(
                 "tool.online_use_dedicated_api",
@@ -956,6 +957,39 @@ impl ToolGateway<'_> {
                     )
                     .await?;
                 Ok(search_result_json(&result))
+            }
+            _ => Err(unmapped(name)),
+        }
+    }
+
+    /// 提示词域：只读检索，供大模型定位可复用提示词；管理写操作走专用 REST 接口。
+    async fn dispatch_prompt(
+        &self,
+        _caller: &CallerContext,
+        name: &str,
+        params: &Value,
+    ) -> Result<Value, AppError> {
+        match name {
+            "prompt.search" => {
+                let limit = opt_i32(params, "limit")?.unwrap_or(10).clamp(1, 20);
+                let prompts = self
+                    .prompts
+                    .list(&PromptQuery {
+                        keyword: opt_str(params, "keyword")?,
+                        status: opt_i16(params, "status")?,
+                    })
+                    .await?;
+                let total = prompts.len();
+                let items: Vec<Value> = prompts
+                    .iter()
+                    .take(limit as usize)
+                    .map(view::prompt_search_json)
+                    .collect();
+                Ok(json!({
+                    "total": total,
+                    "returned": items.len(),
+                    "items": items,
+                }))
             }
             _ => Err(unmapped(name)),
         }

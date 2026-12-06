@@ -226,6 +226,23 @@ pub fn prompt_summary_json(prompt: &Prompt) -> Value {
     })
 }
 
+/// 提示词检索结果 JSON：面向大模型的精简投影，只保留定位信息与摘要。
+pub fn prompt_search_json(prompt: &Prompt) -> Value {
+    json!({
+        "id": id_json::id_text(prompt.id),
+        "code": prompt.code,
+        "name": prompt.name,
+        "description": prompt.description,
+        "status": prompt.status,
+        "isDefault": prompt.is_default,
+        "postId": id_json::opt_id_text(prompt.post_id),
+        "versionNo": prompt.version_no,
+        "systemSummary": summarize(&prompt.system_content),
+        "userSummary": summarize(&prompt.user_content),
+        "updatedAt": unix_millis(prompt.updated_at),
+    })
+}
+
 /// 提示词详情 JSON：正文与自定义变量全量返回。
 pub fn prompt_json(prompt: &Prompt) -> Value {
     json!({

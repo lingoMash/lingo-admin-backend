@@ -868,9 +868,32 @@ fn platform_tools() -> Vec<ToolSpec> {
     ]
 }
 
-/// 提示词管理工具：仅面向管理接口，不暴露给大模型（避免模型改写自身指令）。
+/// 提示词工具：管理写操作仅面向管理接口，避免模型改写自身指令；
+/// `prompt.search` 是只读检索例外，作为稳定能力暴露给大模型。
 fn prompt_tools() -> Vec<ToolSpec> {
     vec![
+        with_output(
+            read_tool(
+                "prompt.search",
+                "按名称 / 编码模糊搜索提示词并返回摘要（只读，供大模型定位可复用提示词）",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "keyword": {"type": "string", "description": "名称或编码关键词，留空返回最近更新"},
+                        "status": {"type": "integer", "enum": [0, 1], "description": "启用状态筛选，缺省不限"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "返回条数，缺省 10"}
+                    }
+                }),
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "total": {"type": "integer"},
+                    "returned": {"type": "integer"},
+                    "items": {"type": "array", "items": {"type": "object"}}
+                }
+            }),
+        ),
         api_tool(
             "prompt.list",
             "查询提示词清单（按名称 / 编码与状态筛选）",
@@ -1476,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_tools_are_api_only() {
+    fn prompt_management_tools_are_api_only() {
         let tools = catalog();
         for name in [
             "prompt.list",
@@ -1497,6 +1520,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺少工具 {name}"));
             assert_eq!(tool.exposure, "api", "{name} 不应暴露给大模型");
         }
+    }
+
+    #[test]
+    fn prompt_search_is_exposed_to_model() {
+        let tool = catalog()
+            .into_iter()
+            .find(|tool| tool.name == "prompt.search")
+            .expect("缺少工具 prompt.search");
+        assert_eq!(tool.exposure, "both", "搜索能力应同时面向接口与大模型");
+        assert!(!tool.super_only, "prompt.search 应可经角色授权");
+        assert!(
+            tool.output_schema.is_some(),
+            "prompt.search 应声明出参 schema"
+        );
     }
 
     #[test]

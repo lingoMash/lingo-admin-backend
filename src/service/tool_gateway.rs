@@ -7,8 +7,8 @@ use crate::config::RetrievalMode;
 use crate::domain::{
     ConfigRepository, DeptRepository, DictRepository, FileReferenceGuard, FileRepository,
     FinanceRepository, KbEmbedder, KnowledgeRepository, LogRepository, MenuRepository,
-    OperLogEntry, PostRepository, RoleRepository, StorageRepository, ToolRepository,
-    UserRepository,
+    OperLogEntry, PostRepository, PromptRepository, RoleRepository, StorageRepository,
+    ToolRepository, UserRepository,
 };
 use crate::error::AppError;
 use crate::service::access::{CallerContext, ensure_tool};
@@ -64,6 +64,8 @@ pub struct ToolGateway<'a> {
     pub kb_retrieval: RetrievalMode,
     /// 知识库向量召回的最低相似度
     pub kb_min_similarity: f64,
+    /// 提示词仓储：只读检索（prompt.search）
+    pub prompts: &'a dyn PromptRepository,
     /// 缓存入口：参数读取走缓存，写后失效
     pub cache: &'a Cache,
     /// 存储策略：上传上限与预签名有效期
@@ -494,6 +496,7 @@ mod pg_tests {
             kb_embedder: None,
             kb_retrieval: RetrievalMode::Hybrid,
             kb_min_similarity: 0.5,
+            prompts: &store,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -700,6 +703,7 @@ mod pg_tests {
             kb_embedder: None,
             kb_retrieval: RetrievalMode::Hybrid,
             kb_min_similarity: 0.5,
+            prompts: &store,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -811,6 +815,7 @@ mod pg_tests {
             kb_embedder: None,
             kb_retrieval: RetrievalMode::Hybrid,
             kb_min_similarity: 0.5,
+            prompts: &store,
             cache: &cache,
             storage_policy: &policy,
             audit: &audit,
@@ -1029,5 +1034,150 @@ mod pg_tests {
             )
             .await
             .unwrap();
+    }
+
+    fn prompt_draft(code: &str, name: &str) -> crate::domain::PromptDraft {
+        crate::domain::PromptDraft {
+            code: Some(code.to_string()),
+            name: name.to_string(),
+            description: Some("网关提示词检索测试".to_string()),
+            system_content: "你是提示词检索测试助手".to_string(),
+            user_content: String::new(),
+            custom_variables: std::collections::BTreeMap::new(),
+            post_id: None,
+            tool_whitelist: None,
+            output_schema: None,
+            tool_mode: crate::domain::ToolMode::Auto,
+            status: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_search_returns_summaries_with_filter_and_limit() {
+        let Some(pool) = test_db::connect().await else {
+            return;
+        };
+        let ids = test_db::snowflake();
+        let store = PgStore::new(pool.clone(), ids.clone());
+        let channel = SystemChannel::new(pool.clone(), ids.clone());
+        channel
+            .reconcile_tools(&tool_catalog::catalog())
+            .await
+            .unwrap();
+        let audit = AuditService::new(channel);
+        let policy = storage_policy();
+        let cache = Cache::Memory(MemoryCache::new());
+        let gateway = ToolGateway {
+            tools: &store,
+            users: &store,
+            roles: &store,
+            menus: &store,
+            depts: &store,
+            posts: &store,
+            dicts: &store,
+            logs: &store,
+            files: &store,
+            file_refs: &store,
+            storages: &store,
+            configs: &store,
+            finance: &store,
+            knowledge: &store,
+            kb_embedder: None,
+            kb_retrieval: RetrievalMode::Hybrid,
+            kb_min_similarity: 0.5,
+            prompts: &store,
+            cache: &cache,
+            storage_policy: &policy,
+            audit: &audit,
+        };
+        let caller = CallerContext {
+            user_id: ids.next_id().unwrap(),
+            dept_id: None,
+            is_super: true,
+            scope: ScopeCondition::All,
+            dept_subtree: None,
+            scope_rank: 4,
+        };
+
+        let suffix = ids.next_id().unwrap();
+        let keyword = format!("网关检索{suffix}");
+        let first = PromptRepository::create(
+            &store,
+            &prompt_draft(&format!("pg_gw_search_a_{suffix}"), &format!("{keyword}A")),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let second = PromptRepository::create(
+            &store,
+            &prompt_draft(&format!("pg_gw_search_b_{suffix}"), &format!("{keyword}B")),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let other = PromptRepository::create(
+            &store,
+            &prompt_draft(&format!("pg_gw_search_x_{suffix}"), "无关提示词"),
+            Some(1),
+        )
+        .await
+        .unwrap();
+
+        // 关键词命中且只返回摘要，不返回完整正文
+        let found = gateway
+            .invoke(&caller, "prompt.search", &json!({"keyword": keyword}))
+            .await
+            .unwrap();
+        assert_eq!(found["total"], 2);
+        assert_eq!(found["returned"], 2);
+        let items = found["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|name| name.contains(&keyword))
+        }));
+        assert!(items[0].get("systemSummary").is_some());
+        assert!(
+            items[0].get("systemContent").is_none(),
+            "检索结果不得返回完整正文"
+        );
+
+        // limit 截断只影响返回条数，total 保留命中总数
+        let limited = gateway
+            .invoke(
+                &caller,
+                "prompt.search",
+                &json!({"keyword": keyword, "limit": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited["total"], 2);
+        assert_eq!(limited["returned"], 1);
+
+        // 状态筛选：停用一条后只返回启用项
+        sqlx::query("UPDATE sys_prompt SET status = 0 WHERE id = $1")
+            .bind(second.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let enabled = gateway
+            .invoke(
+                &caller,
+                "prompt.search",
+                &json!({"keyword": keyword, "status": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enabled["total"], 1);
+        let expected_code = format!("pg_gw_search_a_{suffix}");
+        assert_eq!(
+            enabled["items"][0]["code"].as_str(),
+            Some(expected_code.as_str())
+        );
+
+        for id in [first.id, second.id, other.id] {
+            PromptRepository::delete(&store, id, Some(1)).await.unwrap();
+        }
     }
 }

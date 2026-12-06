@@ -169,6 +169,7 @@ mod tests {
             ("file.read", ToolRisk::ReadOnly),
             ("file.text.create", ToolRisk::LowRisk),
             ("util.compute", ToolRisk::ReadOnly),
+            ("prompt.search", ToolRisk::ReadOnly),
         ];
         for (name, expected) in cases {
             assert_eq!(classify_risk(name), expected, "工具：{name}");
