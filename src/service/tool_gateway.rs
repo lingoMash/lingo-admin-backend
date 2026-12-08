@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::cache::Cache;
 use crate::config::RetrievalMode;
@@ -20,6 +20,7 @@ use crate::service::file::StoragePolicy;
 use crate::service::menu::MenuDraft;
 use crate::service::post::PostDraft;
 use crate::service::storage_admin::StorageDraft;
+use crate::utils::redact::mask_sensitive;
 
 mod dispatch;
 
@@ -140,6 +141,8 @@ impl ToolGateway<'_> {
         result: String,
         started: Instant,
     ) {
+        let mut params = params.clone();
+        mask_sensitive(&mut params);
         let entry = OperLogEntry {
             user_id: Some(caller.user_id),
             dept_id: caller.dept_id,
@@ -147,7 +150,7 @@ impl ToolGateway<'_> {
             action: name.to_string(),
             method: Some("POST".to_string()),
             path: Some(format!("/api/v1/tools/{name}")),
-            params: Some(redact_params(params)),
+            params: Some(params),
             result: Some(result),
             cost_ms: started.elapsed().as_millis() as i64,
         };
@@ -164,32 +167,6 @@ pub fn validate_params(schema: &Value, params: &Value) -> Result<(), String> {
     validator
         .validate(params)
         .map_err(|error| error.to_string())
-}
-
-/// 审计入参脱敏：密码与存储密钥不落库。
-fn redact_params(params: &Value) -> Value {
-    const SENSITIVE: [&str; 5] = [
-        "password",
-        "newPassword",
-        "oldPassword",
-        "confirmPassword",
-        "secretKey",
-    ];
-    match params {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| {
-                    if SENSITIVE.contains(&key.as_str()) {
-                        (key.clone(), json!("***"))
-                    } else {
-                        (key.clone(), redact_params(value))
-                    }
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(redact_params).collect()),
-        other => other.clone(),
-    }
 }
 
 fn error_result(error: &AppError) -> String {
@@ -383,24 +360,9 @@ fn opt_opt_ids(params: &Value, key: &str) -> Result<Option<Vec<i64>>, AppError> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn redacts_password_fields_recursively() {
-        let params = json!({
-            "userName": "alice",
-            "password": "p@ss",
-            "nested": {"newPassword": "x"},
-            "secretKey": "sk",
-            "list": [{"oldPassword": "y"}]
-        });
-        let redacted = redact_params(&params);
-        assert_eq!(redacted["password"], "***");
-        assert_eq!(redacted["secretKey"], "***");
-        assert_eq!(redacted["nested"]["newPassword"], "***");
-        assert_eq!(redacted["list"][0]["oldPassword"], "***");
-        assert_eq!(redacted["userName"], "alice");
-    }
+    use super::*;
 
     #[test]
     fn schema_rejects_missing_required_and_accepts_text_id() {

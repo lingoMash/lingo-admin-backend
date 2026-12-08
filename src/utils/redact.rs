@@ -49,6 +49,7 @@ mod tests {
             "password": "admin123",
             "refreshToken": "jwt",
             "nested": { "secretKey": "s3cr3t", "keep": "ok" },
+            "list": [{ "oldPassword": "old" }],
         });
         mask_sensitive(&mut value);
         assert_eq!(value["userName"], "admin");
@@ -56,6 +57,7 @@ mod tests {
         assert_eq!(value["refreshToken"], "***");
         assert_eq!(value["nested"]["secretKey"], "***");
         assert_eq!(value["nested"]["keep"], "ok");
+        assert_eq!(value["list"][0]["oldPassword"], "***");
     }
 
     #[test]
