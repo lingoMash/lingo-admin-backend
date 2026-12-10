@@ -324,7 +324,7 @@
   "info": {
     "description": "后台管理基座 API 契约。由 src/openapi_spec.rs 的路由表生成；新增接口必须先登记路由表。",
     "title": "LingoMesh Admin API",
-    "version": "0.1.1"
+    "version": "0.1.2"
   },
   "openapi": "3.1.0",
   "paths": {
